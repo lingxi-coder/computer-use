@@ -162,7 +162,7 @@ function seedSession(store: KeychainStore, session: OpenAiOAuthSession): string 
   return id;
 }
 
-function configureRequest(overrides: { reauthenticate?: boolean } = {}) {
+function configureRequest(overrides: { reauthenticate?: boolean; saved_session_only?: boolean } = {}) {
   return {
     provider_id: openAiOAuth.id,
     storage: 'keychain' as const,
@@ -232,6 +232,62 @@ test('purpose-approved reconnect reuses a saved OAuth session without browser lo
   }
 });
 
+test('saved-session-only reconnect uses the existing OAuth approval policy and never starts browser login', async () => {
+  const store = new KeychainStore();
+  const id = seedSession(store, accountSession(ACCESS_A, REFRESH_A));
+  const f = fixture({ store });
+  try {
+    await f.settings.initialize();
+    store.calls.length = 0;
+    await f.settings.configure(configureRequest({ saved_session_only: true }));
+
+    assert.deepEqual(f.events, ['consent:openai-chatgpt']);
+    assert.equal(f.loginCalls(), 0);
+    assert.deepEqual(store.calls, ['load']);
+    assert.equal(f.settings.snapshot.connections.find((connection) => connection.id === id)?.purposes[0], 's2_planning');
+    assert.equal(f.models.activations.length, 0);
+  } finally {
+    await f.settings.shutdown();
+  }
+});
+
+test('saved-session-only reconnect fails closed when no matching saved Keychain session exists', async () => {
+  const f = fixture();
+  try {
+    await f.settings.initialize();
+    f.store.calls.length = 0;
+    const before = structuredClone(f.settings.snapshot.connections);
+    await assert.rejects(f.settings.configure(configureRequest({ saved_session_only: true })), /could not be completed/i);
+
+    assert.deepEqual(f.events, []);
+    assert.equal(f.loginCalls(), 0);
+    assert.deepEqual(f.store.calls, []);
+    assert.deepEqual(f.settings.snapshot.connections, before);
+    assert.equal(f.models.activations.length, 0);
+  } finally {
+    await f.settings.shutdown();
+  }
+});
+
+test('saved-session-only reconnect fails closed when the matching Keychain item has no credential', async () => {
+  const store = new KeychainStore();
+  const id = seedSession(store, accountSession(ACCESS_A, REFRESH_A));
+  store.values.delete(id);
+  const f = fixture({ store });
+  try {
+    await f.settings.initialize();
+    store.calls.length = 0;
+    await assert.rejects(f.settings.configure(configureRequest({ saved_session_only: true })), /could not be completed/i);
+
+    assert.deepEqual(f.events, ['consent:openai-chatgpt']);
+    assert.equal(f.loginCalls(), 0);
+    assert.deepEqual(store.calls, ['load']);
+    assert.equal(f.models.activations.length, 0);
+  } finally {
+    await f.settings.shutdown();
+  }
+});
+
 test('near-expiry reconnect rotates the saved refresh session and gives Host access-only credentials', async () => {
   const store = new KeychainStore();
   const id = seedSession(store, accountSession(ACCESS_A, REFRESH_A, Math.floor(Date.now() / 1000) + 60));
@@ -246,11 +302,14 @@ test('near-expiry reconnect rotates the saved refresh session and gives Host acc
   });
   try {
     await f.settings.initialize();
+    store.calls.length = 0;
     const oldSavedValue = f.store.values.get(id);
-    await f.settings.configure(configureRequest());
+    await f.settings.configure(configureRequest({ saved_session_only: true }));
 
     assert.equal(refreshCalls, 1);
     assert.equal(f.loginCalls(), 0);
+    assert.deepEqual(f.events, ['consent:openai-chatgpt']);
+    assert.deepEqual(store.calls, ['load', 'save']);
     const persisted = JSON.parse(f.store.values.get(id) ?? 'null') as OpenAiOAuthSession | null;
     assert.equal(persisted?.access_token, ACCESS_B);
     assert.equal(persisted?.refresh_token, REFRESH_B);
@@ -289,7 +348,7 @@ test('Stop during a dispatched refresh saves rotation without marking the saved 
   try {
     await f.settings.initialize();
     store.calls.length = 0;
-    const operation = f.settings.configure(configureRequest());
+    const operation = f.settings.configure(configureRequest({ saved_session_only: true }));
     const rejected = assert.rejects(operation, /cancelled/i);
     await refreshStarted;
 
@@ -302,6 +361,7 @@ test('Stop during a dispatched refresh saves rotation without marking the saved 
     assert.equal(persisted?.access_token, ACCESS_B);
     assert.equal(persisted?.refresh_token, REFRESH_B);
     assert.deepEqual(store.calls, ['load', 'save']);
+    assert.deepEqual(f.events, ['consent:openai-chatgpt']);
     assert.equal(f.loginCalls(), 0);
     assert.equal(f.models.activations.length, 0);
     assert.equal(f.models.providerConnectionId, null);
@@ -312,6 +372,81 @@ test('Stop during a dispatched refresh saves rotation without marking the saved 
     assert.match(savedConnection?.reason ?? '', /reconnect|review/i);
     assert(!JSON.stringify(f.settings.snapshot).includes(ACCESS_B));
     assert(!JSON.stringify(f.settings.snapshot).includes(REFRESH_B));
+  } finally {
+    await f.settings.shutdown();
+  }
+});
+
+test('expired saved-only session without a refresh token leaves existing provider settings unchanged and never launches login', async () => {
+  const store = new KeychainStore();
+  const id = seedSession(store, accountSession(ACCESS_A, REFRESH_A));
+  const f = fixture({ store });
+  try {
+    await f.settings.initialize();
+    await f.settings.configure(configureRequest());
+    const before = structuredClone(f.settings.snapshot.connections.find((connection) => connection.id === id));
+    const expired: OpenAiOAuthSession = {
+      kind: 'openai_oauth', access_token: ACCESS_B, expires_at: Math.floor(Date.now() / 1000) - 1, fedramp: false,
+    };
+    store.values.set(id, JSON.stringify(expired));
+    f.events.length = 0;
+    store.calls.length = 0;
+
+    await assert.rejects(
+      f.settings.configure(configureRequest({ saved_session_only: true })),
+      /could not be completed/i,
+    );
+
+    assert.deepEqual(f.events, ['consent:openai-chatgpt']);
+    assert.equal(f.loginCalls(), 0);
+    assert.deepEqual(store.calls, ['load']);
+    assert.deepEqual(f.settings.snapshot.connections.find((connection) => connection.id === id), before);
+    assert.equal(f.models.activations.length, 0);
+  } finally {
+    await f.settings.shutdown();
+  }
+});
+
+test('saved-session-only rejects explicit reauthentication before consent, Keychain access or login', async () => {
+  const store = new KeychainStore();
+  const id = seedSession(store, accountSession(ACCESS_A, REFRESH_A));
+  const f = fixture({ store });
+  try {
+    await f.settings.initialize();
+    const before = structuredClone(f.settings.snapshot.connections.find((connection) => connection.id === id));
+    store.calls.length = 0;
+
+    await assert.rejects(f.settings.configure(configureRequest({ saved_session_only: true, reauthenticate: true })), /could not be completed/i);
+
+    assert.deepEqual(f.events, []);
+    assert.equal(f.loginCalls(), 0);
+    assert.deepEqual(store.calls, []);
+    assert.deepEqual(f.settings.snapshot.connections.find((connection) => connection.id === id), before);
+  } finally {
+    await f.settings.shutdown();
+  }
+});
+
+test('saved-session-only cannot include an API key or use memory storage', async () => {
+  const f = fixture();
+  try {
+    await f.settings.initialize();
+    f.store.calls.length = 0;
+
+    for (const patch of [
+      { api_key: 'must-not-be-used' },
+      { storage: 'memory' as const },
+    ]) {
+      await assert.rejects(
+        f.settings.configure({ ...configureRequest({ saved_session_only: true }), ...patch }),
+        /could not be completed/i,
+      );
+    }
+
+    assert.deepEqual(f.events, []);
+    assert.equal(f.loginCalls(), 0);
+    assert.deepEqual(f.store.calls, []);
+    assert.equal(f.models.activations.length, 0);
   } finally {
     await f.settings.shutdown();
   }

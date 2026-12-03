@@ -64,8 +64,8 @@ test('Main requires exact selected provider, S2 purposes and credential state be
 
 test('provider IPC refuses injected route/model/secret fields before invoking the vault', async () => {
   const f = fixture(), config = { provider_id: 'openai', storage: 'memory', purposes: ['s2_planning'] };
-  for (const v of [{ ...config, route }, { ...config, model: 'injected' }, { ...config, helper_path: '/tmp/evil' }, { ...config, refresh_token: 'must-not-cross-ipc' }, { ...config, reauthenticate: 'true' }]) {
-    assert.throws(() => f.call(Channels.configureProvider, v), /invalid provider (settings|reauthentication)/);
+  for (const v of [{ ...config, route }, { ...config, model: 'injected' }, { ...config, helper_path: '/tmp/evil' }, { ...config, refresh_token: 'must-not-cross-ipc' }, { ...config, reauthenticate: 'true' }, { ...config, saved_session_only: 'true' }]) {
+    assert.throws(() => f.call(Channels.configureProvider, v), /invalid provider (settings|reauthentication|saved-session)/);
   }
   assert.throws(() => f.call(Channels.selectTaskModel, { connection_id: 'connection', model: route.model, api_key: 'secret' }), /invalid task model/);
   assert.throws(() => f.call(Channels.providerSettings, 'extra'), /takes no arguments/);
@@ -73,7 +73,9 @@ test('provider IPC refuses injected route/model/secret fields before invoking th
   assert.equal(f.calls.length, 0);
   await f.call(Channels.configureProvider, config);
   const relogin = { provider_id: 'openai-chatgpt', storage: 'keychain', purposes: ['s2_planning'], reauthenticate: true };
+  const savedOnly = { provider_id: 'openai-chatgpt', storage: 'keychain', purposes: ['s2_planning'], saved_session_only: true };
   await f.call(Channels.configureProvider, relogin);
+  await f.call(Channels.configureProvider, savedOnly);
   await f.call(Channels.selectTaskModel, { connection_id: 'connection', model: route.model });
-  assert.deepEqual(f.calls, [config, relogin, { connection_id: 'connection', model: route.model }]);
+  assert.deepEqual(f.calls, [config, relogin, savedOnly, { connection_id: 'connection', model: route.model }]);
 });

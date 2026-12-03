@@ -101,6 +101,8 @@ export interface ConfigureProviderRequest {
   storage: 'memory' | 'keychain'; purposes: ModelPurpose[];
   /** Open a fresh OpenAI browser login instead of reusing a saved Keychain session. */
   reauthenticate?: boolean;
+  /** Connect only with an existing matching OpenAI OAuth Keychain session; never start browser login. */
+  saved_session_only?: boolean;
 }
 export interface TaskModelSelection { connection_id: string; model: string }
 

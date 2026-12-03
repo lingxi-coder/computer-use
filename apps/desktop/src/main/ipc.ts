@@ -350,14 +350,16 @@ export function registerIpc(ipc: IpcMainLike, bridge: HostBridge, trusted: Trust
       guard(event);
       if (args.length !== 1 || !isRecord(args[0])) throw new Error('refused: invalid provider settings');
       const value = args[0];
-      requireExactKeys(value, ['provider_id', 'storage', 'purposes'], ['api_key', 'reauthenticate'], 'provider settings');
+      requireExactKeys(value, ['provider_id', 'storage', 'purposes'], ['api_key', 'reauthenticate', 'saved_session_only'], 'provider settings');
       requireScopeText(value['provider_id'], 'provider identity', 128);
       if (value['storage'] !== 'memory' && value['storage'] !== 'keychain') throw new Error('refused: invalid provider storage');
       if (value['api_key'] !== undefined && (typeof value['api_key'] !== 'string' || Buffer.byteLength(value['api_key']) > 16384)) throw new Error('refused: invalid provider credential');
       if (value['reauthenticate'] !== undefined && typeof value['reauthenticate'] !== 'boolean') throw new Error('refused: invalid provider reauthentication flag');
+      if (value['saved_session_only'] !== undefined && typeof value['saved_session_only'] !== 'boolean') throw new Error('refused: invalid provider saved-session flag');
       return bridge.configureProvider({ provider_id: value['provider_id'], storage: value['storage'], purposes: modelPurposes(value['purposes']),
         ...(typeof value['api_key'] === 'string' ? { api_key: value['api_key'] } : {}),
-        ...(typeof value['reauthenticate'] === 'boolean' ? { reauthenticate: value['reauthenticate'] } : {}) });
+        ...(typeof value['reauthenticate'] === 'boolean' ? { reauthenticate: value['reauthenticate'] } : {}),
+        ...(typeof value['saved_session_only'] === 'boolean' ? { saved_session_only: value['saved_session_only'] } : {}) });
     },
     [Channels.refreshProviderModels]: (event, ...args) => {
       guard(event); if (args.length !== 1) throw new Error('refused: invalid provider identity');

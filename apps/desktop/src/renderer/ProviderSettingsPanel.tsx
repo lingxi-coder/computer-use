@@ -208,6 +208,9 @@ export function ProviderSettingsPanel({
     const request: ConfigureProviderRequest = keychainConfigureProviderRequest(provider.id, requestPurposes, {
       ...(provider.auth === 'openai_oauth' && reauthenticateOAuth ? { reauthenticate: true } : {}),
     });
+    if (provider.auth === 'openai_oauth' && savedOAuthConnection && !reauthenticateOAuth) {
+      request.saved_session_only = true;
+    }
     cancelRequested.current = false;
     const transaction = ++transactionGenerationRef.current;
     setError(null);

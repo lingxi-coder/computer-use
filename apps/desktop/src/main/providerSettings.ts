@@ -154,23 +154,26 @@ function validateProviderCatalog(value: unknown): ModelProviderDefinition[] {
 }
 
 function validateConfigureRequest(value: unknown): {
-  provider_id: string; storage: Storage; purposes: ModelPurpose[]; api_key?: string; reauthenticate?: boolean;
+  provider_id: string; storage: Storage; purposes: ModelPurpose[]; api_key?: string;
+  reauthenticate?: boolean; saved_session_only?: boolean;
 } {
   const invalid = () => new Error('Invalid provider configuration.');
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid();
   const row = value as Record<string, unknown>;
-  if (!exactKeys(row, ['provider_id', 'storage', 'purposes'], ['api_key', 'reauthenticate'])
+  if (!exactKeys(row, ['provider_id', 'storage', 'purposes'], ['api_key', 'reauthenticate', 'saved_session_only'])
     || !safeText(row.provider_id, 128) || (row.storage !== 'memory' && row.storage !== 'keychain')) throw invalid();
   let purposes: ModelPurpose[];
   try { purposes = modelPurposes(row.purposes); } catch { throw invalid(); }
   if (row.api_key !== undefined && typeof row.api_key !== 'string') throw invalid();
   if (row.reauthenticate !== undefined && typeof row.reauthenticate !== 'boolean') throw invalid();
+  if (row.saved_session_only !== undefined && typeof row.saved_session_only !== 'boolean') throw invalid();
   return {
     provider_id: row.provider_id,
     storage: row.storage,
     purposes,
     ...(typeof row.api_key === 'string' ? { api_key: row.api_key } : {}),
     ...(typeof row.reauthenticate === 'boolean' ? { reauthenticate: row.reauthenticate } : {}),
+    ...(typeof row.saved_session_only === 'boolean' ? { saved_session_only: row.saved_session_only } : {}),
   };
 }
 
@@ -490,6 +493,10 @@ export class ProviderSettings extends EventEmitter<Events> {
         if (request.reauthenticate === true && provider.auth !== 'openai_oauth') {
           throw new Error('Only OpenAI account sessions can be reauthenticated.');
         }
+        if (request.saved_session_only === true && (provider.auth !== 'openai_oauth'
+          || request.storage !== 'keychain' || request.api_key !== undefined || request.reauthenticate === true)) {
+          throw new Error('Saved-session-only configuration requires an existing OpenAI Keychain session.');
+        }
         if (request.storage === 'keychain' && !this.store.available) {
           throw new Error('Keychain storage is unavailable.');
         }
@@ -499,6 +506,12 @@ export class ProviderSettings extends EventEmitter<Events> {
         if (provider.auth === 'api_key' && request.api_key !== undefined) validateModelKey(request.api_key);
         const anchor = storageAnchor(provider);
         const existingKeychainId = request.storage === 'keychain' ? connectionId(anchor) : null;
+        const savedOnlyConnection = request.saved_session_only === true
+          ? this.savedMetadata.find((row) => row.id === existingKeychainId && sameRoute(row.route, anchor)) ?? null
+          : null;
+        if (request.saved_session_only === true && !savedOnlyConnection) {
+          throw new Error(UNAVAILABLE_REASON);
+        }
         const selectedRecord = this.selected ? this.records.get(this.selected.connection_id) : undefined;
         if (existingKeychainId && (this.selected?.connection_id === existingKeychainId
           || selectedRecord?.providerId === provider.id)) {
@@ -518,7 +531,7 @@ export class ProviderSettings extends EventEmitter<Events> {
         let storageId: string | null = null;
         let publicId: string;
         if (provider.auth === 'openai_oauth') {
-          const saved = this.savedMetadata.find((row) => sameRoute(row.route, anchor)) ?? null;
+          const saved = savedOnlyConnection ?? this.savedMetadata.find((row) => sameRoute(row.route, anchor)) ?? null;
           let previous: { route: SavedModelConnection['route']; api_key: string } | null = null;
           let session: OpenAiOAuthSession | null = null;
           try {
@@ -544,6 +557,7 @@ export class ProviderSettings extends EventEmitter<Events> {
               }
             }
             if (!session) {
+              if (request.saved_session_only === true) throw new Error(UNAVAILABLE_REASON);
               this.ensureCurrent(signal);
               const supplied = await this.loginProvider(structuredClone(provider), signal);
               try { credential = validateCredential(supplied, provider.auth); }
