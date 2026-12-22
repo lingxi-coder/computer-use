@@ -230,7 +230,7 @@ M1 已建立下列目录，全部基于模拟后端。一期用十个 Rust crate
 
 ```text
 computer-use/
-├── Cargo.toml / Cargo.lock / rust-toolchain.toml     # Rust 1.94.0、edition 2024
+├── Cargo.toml / Cargo.lock / rust-toolchain.toml     # Rust 1.95.0、edition 2024
 ├── package.json / package-lock.json                  # npm workspaces
 ├── apps/desktop/                                     # Electron 壳
 │   ├── src/main/        # supervisor、stop bridge、host bridge、decision relay、ipc 校验、入口

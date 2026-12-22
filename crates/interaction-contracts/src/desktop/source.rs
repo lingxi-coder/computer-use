@@ -1033,15 +1033,14 @@ impl FocusContext {
                     "composition not-applicable requires an explicitly known nontext role".into(),
                 );
             }
-            CompositionState::Marked { proof } | CompositionState::Unmarked { proof } => {
+            CompositionState::Marked { proof } | CompositionState::Unmarked { proof }
                 if proof.focused_instance != self.focused_instance
                     || proof.verified_source_sequence != self.verified_source_sequence
-                    || proof.verified_observed_ms != self.verified_observed_ms
-                {
-                    return Err(
-                        "composition proof must belong to this actual focused Source read".into(),
-                    );
-                }
+                    || proof.verified_observed_ms != self.verified_observed_ms =>
+            {
+                return Err(
+                    "composition proof must belong to this actual focused Source read".into(),
+                );
             }
             _ => {}
         }
