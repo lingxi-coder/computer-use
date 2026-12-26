@@ -42,4 +42,3 @@ test('schedule editor server render exposes accessible recurrence, preview, and 
   assert.match(html, /Trigger history/);
   assert.match(html, /Refresh history/);
 });
-

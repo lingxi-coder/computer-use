@@ -149,4 +149,3 @@ test('schedule history validates bounded filters', async () => {
     assert.throws(() => f.handlers.get(Channels.scheduleHistory)!(good, undefined, 101), /history limit/);
   } finally { f.registration.unregister(); }
 });
-

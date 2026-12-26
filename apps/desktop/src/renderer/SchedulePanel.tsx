@@ -387,4 +387,3 @@ export function SchedulePanel({ api }: { api: SchedulePanelApi }) {
     </section>
   );
 }
-

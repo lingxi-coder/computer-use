@@ -117,4 +117,3 @@ test('run identity and terminal snapshots cannot be rewritten and retained histo
   assert.equal(store.list().length, 128);
   assert.throws(() => store.list(129), /limit is invalid/);
 });
-

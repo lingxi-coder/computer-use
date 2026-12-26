@@ -1053,4 +1053,3 @@ func runRowPopupScopeWireTests() throws -> [String] {
             "row_popup_anchor_stamp_identity", "row_popup_anchor_exact_editor",
             "row_popup_menu_exact_ancestry", "row_popup_projection_one_stage"]
 }
-

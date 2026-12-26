@@ -57,4 +57,3 @@ export interface ScheduleCreateRequest {
 }
 
 export type SchedulePreviewRequest = ScheduleCreateRequest;
-

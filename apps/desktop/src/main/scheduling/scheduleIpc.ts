@@ -341,4 +341,3 @@ export function registerScheduleIpc(
     publish,
   };
 }
-

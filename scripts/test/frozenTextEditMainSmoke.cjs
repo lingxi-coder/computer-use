@@ -619,4 +619,3 @@ async function importNormalMain() {
 }
 
 void importNormalMain().catch(error => { void finalize(error, 'normal_main_import'); });
-

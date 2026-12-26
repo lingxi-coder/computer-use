@@ -859,4 +859,3 @@ export async function runTextEditMainFlow(port, selectionInput, options = {}) {
     return result;
   }
 }
-

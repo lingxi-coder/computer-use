@@ -118,4 +118,3 @@ test('Main receipt-chain digest matches the Rust serde declaration-order golden'
   assert.equal(golden.sha256, 'd5fe2cd5a84d01e6e011429424f9c2ecf30d1369e16a977f8d4744c17743f5a1');
   assert.equal(ownedFirstSaveReceiptChainSha256(golden.chain), golden.sha256);
 });
-
