@@ -206,6 +206,120 @@ impl NativeSubmitResponse {
     pub fn valid_for(&self, request: &NativeProbeRequest, epoch: u64) -> bool {
         let background_ax_request = request.execution_domain
             == Some(interaction_contracts::desktop::domain::ExecutionDomain::BackgroundAx);
+        let row_selection_claim = request.purpose
+            == Some(interaction_contracts::desktop::device::ObservationPurpose::RowSelection)
+            || request.action == "ax_set_selected_true"
+            || request.original_proof.supports_row_selection()
+            || request.current_proof.supports_row_selection()
+            || matches!(
+                &request.original_proof.continuity.scope,
+                interaction_contracts::desktop::binding::BindingProofScope::TableViewport { .. }
+            )
+            || matches!(
+                &request.current_proof.continuity.scope,
+                interaction_contracts::desktop::binding::BindingProofScope::TableViewport { .. }
+            )
+            || matches!(
+                &request.original_proof.device_context,
+                interaction_contracts::desktop::binding::DeviceContextWitness::TableViewportV1 { .. }
+            )
+            || matches!(
+                &request.current_proof.device_context,
+                interaction_contracts::desktop::binding::DeviceContextWitness::TableViewportV1 { .. }
+            )
+            || matches!(
+                &request.context_witness,
+                interaction_contracts::desktop::binding::DeviceContextWitness::TableViewportV1 { .. }
+            );
+        let row_viewport_scroll_claim = request.purpose
+            == Some(
+                interaction_contracts::desktop::device::ObservationPurpose::RowViewportScroll,
+            )
+            || request.purpose
+                == Some(
+                    interaction_contracts::desktop::device::ObservationPurpose::RowViewportScrollPrepare,
+                )
+            || matches!(
+                &request.original_proof.continuity.scope,
+                interaction_contracts::desktop::binding::BindingProofScope::TableViewportScroll {
+                    ..
+                }
+            )
+            || matches!(
+                &request.current_proof.continuity.scope,
+                interaction_contracts::desktop::binding::BindingProofScope::TableViewportScroll {
+                    ..
+                }
+            )
+            || matches!(
+                &request.context_witness,
+                interaction_contracts::desktop::binding::DeviceContextWitness::TableViewportScrollV1 {
+                    ..
+                }
+            );
+        let row_popup_edit_claim = matches!(
+            request.purpose,
+            Some(
+                interaction_contracts::desktop::device::ObservationPurpose::RowPopupEditOpen
+                    | interaction_contracts::desktop::device::ObservationPurpose::RowPopupEditChoice
+            )
+        ) || matches!(
+            &request.context_witness,
+            interaction_contracts::desktop::binding::DeviceContextWitness::RowPopupEditV1 { .. }
+        ) || matches!(
+            &request.original_proof.continuity.scope,
+            interaction_contracts::desktop::binding::BindingProofScope::RowPopupEdit { .. }
+        ) || matches!(
+            &request.current_proof.continuity.scope,
+            interaction_contracts::desktop::binding::BindingProofScope::RowPopupEdit { .. }
+        );
+        let row_revisit_navigation_claim = request.purpose
+            == Some(
+                interaction_contracts::desktop::device::ObservationPurpose::RowRevisitNavigation,
+            ) || matches!(
+                &request.context_witness,
+                interaction_contracts::desktop::binding::DeviceContextWitness::RowRevisitNavigationV1 {
+                    ..
+                }
+            ) || matches!(
+                &request.original_proof.device_context,
+                interaction_contracts::desktop::binding::DeviceContextWitness::RowRevisitNavigationV1 {
+                    ..
+                }
+            ) || matches!(
+                &request.current_proof.device_context,
+                interaction_contracts::desktop::binding::DeviceContextWitness::RowRevisitNavigationV1 {
+                    ..
+                }
+            ) || matches!(
+                &request.original_proof.continuity.scope,
+                interaction_contracts::desktop::binding::BindingProofScope::RowRevisitNavigationV1 {
+                    ..
+                }
+            ) || matches!(
+                &request.current_proof.continuity.scope,
+                interaction_contracts::desktop::binding::BindingProofScope::RowRevisitNavigationV1 {
+                    ..
+                }
+            );
+        let modal_claim = matches!(request.purpose,
+            Some(interaction_contracts::desktop::device::ObservationPurpose::ModalButton
+                | interaction_contracts::desktop::device::ObservationPurpose::ModalCategoryOpen
+                | interaction_contracts::desktop::device::ObservationPurpose::ModalCategoryChoice))
+            || matches!(
+                &request.context_witness,
+                interaction_contracts::desktop::binding::DeviceContextWitness::ModalSheetV1 { .. }
+            )
+            || request.original_proof.modal_scope.is_some()
+            || request.current_proof.modal_scope.is_some()
+            || matches!(
+                &request.original_proof.continuity.scope,
+                interaction_contracts::desktop::binding::BindingProofScope::ModalV1 { .. }
+            )
+            || matches!(
+                &request.current_proof.continuity.scope,
+                interaction_contracts::desktop::binding::BindingProofScope::ModalV1 { .. }
+            );
         let request_lane_valid = if background_ax_request {
             request.purpose
                 == Some(
@@ -227,6 +341,36 @@ impl NativeSubmitResponse {
                 && request.context_witness.supports_execution_domain(
                     interaction_contracts::desktop::domain::ExecutionDomain::BackgroundAx,
                 )
+        } else if row_selection_claim {
+            request.purpose
+                == Some(interaction_contracts::desktop::device::ObservationPurpose::RowSelection)
+                && request.execution_domain.is_none()
+                && request.coordinate_space.is_none()
+                // Reuse NativeProbeRequest's strict compact row proof serializer
+                // so the receipt lane cannot be selected by purpose alone.
+                && serde_json::to_vec(request).is_ok()
+        } else if row_revisit_navigation_claim {
+            request.execution_domain.is_none()
+                && request.coordinate_space.is_none()
+                && request.row_revisit_navigation_shape_valid()
+        } else if modal_claim {
+            request.modal_shape_valid()
+        } else if row_popup_edit_claim {
+            request.execution_domain.is_none()
+                && request.coordinate_space.is_none()
+                && request.matches_row_popup_edit_lane()
+        } else if request.purpose
+            == Some(
+                interaction_contracts::desktop::device::ObservationPurpose::RowViewportScrollPrepare,
+            )
+        {
+            request.execution_domain.is_none()
+                && request.coordinate_space.is_none()
+                && request.matches_row_viewport_scroll_prepare_lane()
+        } else if row_viewport_scroll_claim {
+            request.execution_domain.is_none()
+                && request.coordinate_space.is_none()
+                && request.matches_row_viewport_scroll_lane()
         } else {
             request.execution_domain.is_none()
                 && request.purpose.is_none()
@@ -249,27 +393,47 @@ impl NativeSubmitResponse {
             }
         };
         let ax_press = request.action == "ax_press";
-        let ax_trace_valid = match (&self.ax_trace, self.submitted, background_ax_request) {
-            (None, true, true) => false,
-            (None, _, _) => true,
-            (Some(_), _, false) if !ax_press => false,
-            (Some(trace), true, true) => {
-                trace.valid()
-                    && match self.outcome.as_str() {
-                        "applied" => trace.ax_call_count == 1 && trace.ax_error_code == Some(0),
-                        "unknown" => matches!(trace.ax_call_count, 0 | 1),
-                        _ => false,
-                    }
+        let row_revisit_navigation_request = request.purpose
+            == Some(
+                interaction_contracts::desktop::device::ObservationPurpose::RowRevisitNavigation,
+            );
+        let ax_trace_valid = if row_revisit_navigation_request {
+            match (&self.ax_trace, self.submitted) {
+                (None, false) => true,
+                (Some(trace), false) => trace.valid() && trace.ax_call_count == 0,
+                (Some(trace), true) => {
+                    trace.valid()
+                        && match self.outcome.as_str() {
+                            "applied" => trace.ax_call_count == 1 && trace.ax_error_code == Some(0),
+                            "unknown" => matches!(trace.ax_call_count, 0 | 1),
+                            _ => false,
+                        }
+                }
+                (None, true) => false,
             }
-            (Some(trace), submitted, _) => {
-                ax_press
-                    && trace.valid()
-                    && if submitted {
-                        trace.ax_call_count == 1
-                            && (self.outcome != "applied" || trace.ax_error_code == Some(0))
-                    } else {
-                        trace.ax_call_count == 0
-                    }
+        } else {
+            match (&self.ax_trace, self.submitted, background_ax_request) {
+                (None, true, true) => false,
+                (None, _, _) => true,
+                (Some(_), _, false) if !ax_press => false,
+                (Some(trace), true, true) => {
+                    trace.valid()
+                        && match self.outcome.as_str() {
+                            "applied" => trace.ax_call_count == 1 && trace.ax_error_code == Some(0),
+                            "unknown" => matches!(trace.ax_call_count, 0 | 1),
+                            _ => false,
+                        }
+                }
+                (Some(trace), submitted, _) => {
+                    ax_press
+                        && trace.valid()
+                        && if submitted {
+                            trace.ax_call_count == 1
+                                && (self.outcome != "applied" || trace.ax_error_code == Some(0))
+                        } else {
+                            trace.ax_call_count == 0
+                        }
+                }
             }
         };
         self.protocol_version == 1

@@ -90,3 +90,22 @@ test('task picker preserves demo planning only when no provider connection exist
   assert.match(html, /Demo planning/);
   assert.match(html, /no provider model is selected/);
 });
+
+test('compact task model properties retain connection identity and expose provider recovery', () => {
+  const html = renderToStaticMarkup(createElement(TaskModelPicker, {
+    snapshot, authorization: authorized, demoAvailable: false, disabled: false, pending: false,
+    error: null, loadError: null, compact: true, onOpenProviders: () => {}, onSelect: () => {},
+  }));
+  assert.match(html, /connection-first/);
+  assert.match(html, /connection-second/);
+  assert.match(html, /Manage models/);
+  assert.doesNotMatch(html, /api key|https:\/\/api\.openai\.com|open_ai_responses/i);
+  const unavailable = renderToStaticMarkup(createElement(TaskModelPicker, {
+    snapshot: { ...snapshot, connections: snapshot.connections.map(item => ({ ...item, available: false })) },
+    authorization: { ...authorized, phase: 'not_configured' }, demoAvailable: false, disabled: false, pending: false,
+    error: null, loadError: null, compact: true, onOpenProviders: () => {}, onSelect: () => {},
+  }));
+  assert.match(unavailable, /Connect provider/);
+  assert.match(unavailable, /Reconnect a provider to run this task/);
+  assert.equal((unavailable.match(/role="status"/g) ?? []).length, 1, 'one concise configuration status');
+});

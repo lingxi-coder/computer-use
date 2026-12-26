@@ -11,6 +11,7 @@ import type {
   BrowserControlHello,
   BrowserControlReply,
   BrowserControlSubmit,
+  BrowserTargetBinding,
 } from '@computer-use/desktop-api';
 import type { ChildProcess } from 'node:child_process';
 
@@ -135,6 +136,107 @@ test('FD3 starts by writing only the private bootstrap, acknowledges Hello, and 
   await port.retire('stopped');
   assert.equal(port.isReady(), false);
   assert.equal(port.isRetired(), true);
+  assert.equal(retired, 1);
+});
+
+test('text-input bootstrap accepts only the matching SetText action and binding', async () => {
+  const stream = new FakeFd3();
+  const device = new FakeDevice();
+  const profile = { kind: 'fixture_text_input' as const };
+  const submissions: BrowserControlSubmit[] = [];
+  let retired = 0;
+  const port = new DeviceBrowserPort({
+    stream,
+    device: device as unknown as ChildProcess,
+    scope: goldens.bootstrap.scope,
+    sessionEpoch: goldens.bootstrap.scope.context.session_epoch,
+    channelGeneration: goldens.bootstrap.channel_generation,
+    browserPageProfile: profile,
+    nowMs: () => 0,
+    resource: {
+      submit: async (value) => { submissions.push(value); return structuredClone(goldens.reply); },
+      retireNow: async () => { retired += 1; },
+    },
+  });
+
+  const ready = port.start();
+  const bootstrap = JSON.parse(body(stream.frames[0]!, BROWSER_CONTROL_BOOTSTRAP_MAGIC)) as BrowserControlBootstrap;
+  assert.deepEqual(bootstrap.browser_page_profile, profile);
+  stream.receive(frame(BROWSER_CONTROL_HELLO_MAGIC, {
+    ...goldens.hello,
+    token: bootstrap.token,
+    browser_page_profile: profile,
+  }));
+  await ready;
+
+  const submit = structuredClone(goldens.submit);
+  const checkboxBinding = submit.intent.evidence.binding as Extract<BrowserTargetBinding, { kind: 'checkbox' }>;
+  const prior = checkboxBinding.proof;
+  submit.intent.action = { type: 'set_text', value: 'typed through the fixed profile' };
+  submit.intent.evidence.binding = {
+    kind: 'text_input',
+    proof: {
+      snapshot_id: prior.snapshot_id,
+      source_sequence: prior.source_sequence,
+      observed_ms: prior.observed_ms,
+      read_finished_ms: prior.read_finished_ms,
+      clock_domain: prior.clock_domain,
+      context: structuredClone(prior.context),
+      target_context_hash: prior.target_context_hash,
+      ax_node_id: 'textbox-ax',
+      backend_dom_node_id: 18,
+      role: 'textbox',
+      name: 'Text entry',
+      disabled: 'false',
+      text_input: { kind: 'input_text', value: '', read_only: false },
+    },
+  };
+  submit.authority_evidence = structuredClone(submit.intent.evidence);
+  stream.receive(frame(BROWSER_CONTROL_SUBMIT_MAGIC, submit));
+
+  await waitFor(() => stream.frames.length === 3);
+  assert.equal(submissions.length, 1);
+  assert.equal(submissions[0]?.intent.action.type, 'set_text');
+  assert.equal(JSON.parse(body(stream.frames[2]!, BROWSER_CONTROL_REPLY_MAGIC)).outcome, 'completed');
+  await port.retire('stopped');
+  assert.equal(retired, 1);
+});
+
+test('text-input bootstrap rejects a checkbox action before reaching the source resource', async () => {
+  const stream = new FakeFd3();
+  const device = new FakeDevice();
+  const profile = { kind: 'fixture_text_input' as const };
+  let submitted = 0;
+  let retired = 0;
+  const port = new DeviceBrowserPort({
+    stream,
+    device: device as unknown as ChildProcess,
+    scope: goldens.bootstrap.scope,
+    sessionEpoch: goldens.bootstrap.scope.context.session_epoch,
+    channelGeneration: goldens.bootstrap.channel_generation,
+    browserPageProfile: profile,
+    nowMs: () => 0,
+    resource: {
+      submit: async () => { submitted += 1; return structuredClone(goldens.reply); },
+      retireNow: async () => { retired += 1; },
+    },
+  });
+  const ready = port.start();
+  const bootstrap = JSON.parse(body(stream.frames[0]!, BROWSER_CONTROL_BOOTSTRAP_MAGIC)) as BrowserControlBootstrap;
+  stream.receive(frame(BROWSER_CONTROL_HELLO_MAGIC, {
+    ...goldens.hello,
+    token: bootstrap.token,
+    browser_page_profile: profile,
+  }));
+  await ready;
+  stream.receive(frame(BROWSER_CONTROL_SUBMIT_MAGIC, goldens.submit));
+
+  await waitFor(() => stream.frames.length === 3);
+  const reply = JSON.parse(body(stream.frames[2]!, BROWSER_CONTROL_REPLY_MAGIC)) as BrowserControlReply;
+  assert.equal(reply.outcome, 'rejected');
+  assert.equal(reply.failure_code, 'source_invalid');
+  assert.equal(submitted, 0);
+  await port.retire('stopped');
   assert.equal(retired, 1);
 });
 

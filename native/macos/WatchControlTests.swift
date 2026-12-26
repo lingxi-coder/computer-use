@@ -167,6 +167,64 @@ func runWatchControlTests() throws -> [String] {
                                 "control preserves original deadlines beyond a native timeout")
     tests.append("control_schema_is_strict_without_shortening_deadline")
 
+    let firstSaveScope = try JSONDecoder().decode(OwnedFirstSaveScope.self, from: Data("""
+    {
+      "root_task_id":"root-first-save",
+      "task_revision":1,
+      "root_epoch":2,
+      "attempt_id":"attempt-first-save",
+      "session_epoch":7,
+      "task_id":"TEXTEDIT-01",
+      "untitled_registration_id":"12345678-1234-4234-8234-123456789abc",
+      "owner_process":{"pid":4321,"start_seconds":100,"start_micros":123},
+      "owner_window_id":"window-1",
+      "target_path_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "target_directory_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "requested_content_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "requested_content_byte_count":1
+    }
+    """.utf8))
+    func firstSaveControl(_ stage: OwnedFirstSaveStage) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "protocol_version": 1,
+            "command": "observe_owned_first_save_stage",
+            "scope": try JSONSerialization.jsonObject(with: JSONEncoder().encode(firstSaveScope)),
+            "stage": stage.rawValue,
+        ], options: [.sortedKeys])
+    }
+    let firstSaveMailbox = WatchControlMailbox(scope: scope, allowFirstSaveInstall: true)
+    let installRecord = try firstSaveControl(.editReceiver)
+    let decodedInstall = try decodeNativeWatchControl(installRecord, expected: scope,
+        allowFirstSaveInstall: true, firstSaveOnly: true)
+    guard case .ownedFirstSave(let install) = decodedInstall else {
+        throw NativeFailure("watch-control self-test failed: dynamic first-save install decode")
+    }
+    try requireWatchControlTest(firstSaveMailbox.offer(decodedInstall) == .accepted,
+        "only the first EditReceiver proof command installs first-save scope")
+    guard case .ownedFirstSave(let deliveredInstall)? = firstSaveMailbox.next() else {
+        throw NativeFailure("watch-control self-test failed: dynamic first-save install delivery")
+    }
+    try requireWatchControlTest(deliveredInstall == install
+        && firstSaveMailbox.isFirstSaveCancelled(install) == false,
+        "dynamic first-save mailbox latches the exact admitted scope")
+    firstSaveMailbox.finish(install.controlID)
+    let openPanelRecord = try firstSaveControl(.openSavePanel)
+    let decodeState = firstSaveMailbox.firstSaveDecodeState()
+    let decodedOpenPanel = try decodeNativeWatchControl(openPanelRecord, expected: scope,
+        expectedFirstSaveScope: decodeState.scope, allowFirstSaveInstall: decodeState.allowInstall,
+        firstSaveOnly: true)
+    try requireWatchControlTest(firstSaveMailbox.offer(decodedOpenPanel) == .accepted,
+        "dynamic first-save scope permits only the next ordered stage")
+    let wrongInitialStage = try firstSaveControl(.openSavePanel)
+    try requireWatchControlTest((try? decodeNativeWatchControl(wrongInitialStage, expected: scope,
+        allowFirstSaveInstall: true, firstSaveOnly: true)) == nil,
+        "dynamic first-save install rejects a later stage before EditReceiver")
+    let captureInFirstSaveMode = try watchCaptureRecord(scope: scope)
+    try requireWatchControlTest((try? decodeNativeWatchControl(captureInFirstSaveMode,
+        expected: scope, firstSaveOnly: true)) == nil,
+        "private first-save control reader rejects generic capture authority")
+    tests.append("dynamic_first_save_scope_installs_once_and_latches_ordered_controls")
+
     let utf8WithinLimit = String(repeating: "界", count: 85)
     let utf8OverLimit = String(repeating: "界", count: 86)
     let withinBytes = try watchCaptureRecord(scope: scope, requestID: utf8WithinLimit)

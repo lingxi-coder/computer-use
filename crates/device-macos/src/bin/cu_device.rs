@@ -6,7 +6,12 @@ use std::process::ExitCode;
 
 use desktop_ipc::browser_control::PendingBrowserControl;
 use desktop_ipc::link::{FramedReader, Link};
-use device_macos::{DeviceConfig, owned_document_bootstrap::OwnedDocumentBootstrap, shell};
+use device_macos::{
+    DeviceConfig,
+    owned_document_bootstrap::OwnedDocumentBootstrap,
+    owned_first_save_bootstrap::OwnedFirstSaveBootstrap,
+    shell,
+};
 use interaction_contracts::desktop::handshake::PeerRole;
 use interaction_contracts::desktop::message::Message;
 
@@ -23,10 +28,23 @@ fn read_owned_bootstrap(
     }
 }
 
+fn read_first_save_bootstrap(
+    args: &[String],
+    stdin: &mut impl Read,
+) -> Result<Option<OwnedFirstSaveBootstrap>, String> {
+    match args {
+        [arg] if arg == "--owned-first-save-bootstrap" => {
+            OwnedFirstSaveBootstrap::read(stdin).map(Some)
+        }
+        _ => Err("unsupported first-save startup arguments".into()),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrivateStartupMode {
     None,
     OwnedDocument,
+    OwnedFirstSave,
     BrowserControl,
 }
 
@@ -34,6 +52,9 @@ fn private_startup_mode(args: &[String]) -> Result<PrivateStartupMode, String> {
     match args {
         [] => Ok(PrivateStartupMode::None),
         [arg] if arg == "--owned-document-bootstrap" => Ok(PrivateStartupMode::OwnedDocument),
+        [arg] if arg == "--owned-first-save-bootstrap" => {
+            Ok(PrivateStartupMode::OwnedFirstSave)
+        }
         [arg] if arg == "--browser-control" => Ok(PrivateStartupMode::BrowserControl),
         _ => Err("unsupported startup arguments".into()),
     }
@@ -64,6 +85,17 @@ fn main() -> ExitCode {
     };
     let bootstrap = if startup_mode == PrivateStartupMode::OwnedDocument {
         match read_owned_bootstrap(&args, &mut stdin) {
+            Ok(bootstrap) => bootstrap,
+            Err(error) => {
+                eprintln!("cu-device: {error}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+    let first_save_bootstrap = if startup_mode == PrivateStartupMode::OwnedFirstSave {
+        match read_first_save_bootstrap(&args, &mut stdin) {
             Ok(bootstrap) => bootstrap,
             Err(error) => {
                 eprintln!("cu-device: {error}");
@@ -111,9 +143,14 @@ fn main() -> ExitCode {
         }
         None => None,
     };
-    let config_result = match browser_session {
-        Some(session) => DeviceConfig::from_configure_with_browser_control(&configure, session),
-        None => DeviceConfig::from_configure_with_owned_bootstrap(&configure, bootstrap),
+    let config_result = match (browser_session, first_save_bootstrap) {
+        (Some(session), None) => DeviceConfig::from_configure_with_browser_control(&configure, session),
+        (None, Some(bootstrap)) => DeviceConfig::from_configure_with_owned_first_save_bootstrap(
+            &configure,
+            Some(bootstrap),
+        ),
+        (None, None) => DeviceConfig::from_configure_with_owned_bootstrap(&configure, bootstrap),
+        (Some(_), Some(_)) => Err("browser and first-save startup scopes are mutually exclusive".into()),
     };
     let config = match config_result {
         Ok(config) => config,

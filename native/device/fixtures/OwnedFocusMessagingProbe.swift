@@ -6,6 +6,14 @@ import Darwin
 import Foundation
 import os
 
+private func allowedOwnedDocumentName(_ name: String) -> Bool {
+    if name == "document.txt" { return true }
+    guard name.hasPrefix("cu-mvp-textedit-"), name.hasSuffix(".txt") else { return false }
+    let digits = name.dropFirst("cu-mvp-textedit-".count).dropLast(".txt".count)
+    guard digits.count == 2, let index = Int(digits), (1...20).contains(index) else { return false }
+    return String(format: "cu-mvp-textedit-%02d.txt", index) == name
+}
+
 private struct Registration: Decodable, Sendable {
     let pid: UInt32, start_seconds: UInt64, start_micros: UInt64
     let executable_path: String, document_path: String, document_sha256: String
@@ -30,7 +38,7 @@ private struct Registration: Decodable, Sendable {
               path.withUnsafeBufferPointer({ String(cString: $0.baseAddress!) }) == executable_path,
               canonical == document_path,
               canonical.hasPrefix(temporary + "/"),
-              URL(fileURLWithPath: canonical).lastPathComponent == "document.txt" else { return false }
+              allowedOwnedDocumentName(URL(fileURLWithPath: canonical).lastPathComponent) else { return false }
         var file = stat(), directory = stat()
         guard lstat(canonical, &file) == 0,
               lstat((canonical as NSString).deletingLastPathComponent, &directory) == 0,

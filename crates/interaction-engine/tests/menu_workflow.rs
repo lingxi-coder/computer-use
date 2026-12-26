@@ -835,6 +835,13 @@ impl Harness {
                         ScriptedTeacher::default().decide(&request),
                     ))),
                     Output::Device { corr, command } => self.device(corr, *command),
+                    Output::OwnedFirstSavePromotionChallenge(_)
+                    | Output::OwnedFirstSaveWatchHandoff(_)
+                    | Output::OwnedFirstSaveRevisitChallenge(_) => {
+                        panic!(
+                            "private first-save controls require the dedicated integration harness"
+                        )
+                    }
                     Output::CancelDecision(_) | Output::CancelPlan(_) => {}
                     Output::Computer(_) => {
                         panic!("computer proposals must remain disabled in this fixture")
@@ -898,6 +905,9 @@ impl Harness {
                     versions: self.core.dependency_versions(),
                 })
             }
+            DeviceCommand::OwnedFirstSave(_) => {
+                panic!("private first-save execution requires the dedicated integration harness")
+            }
         };
         if self.hold_item_grant && is_item_grant {
             assert!(self.held_grant.is_none());
@@ -950,7 +960,7 @@ impl Harness {
         }
     }
     fn start(&mut self) {
-        self.send(Input::Operator(OperatorCommand::CreateTask {
+        self.send(Input::operator(OperatorCommand::CreateTask {
             text: "Set Locale to Second and verify after revisit".into(),
         }));
         self.until(|h| h.engine.root_state() == Some(RootState::AwaitingConfirmation));
@@ -963,7 +973,7 @@ impl Harness {
             .unwrap()
             .confirmation_id
             .clone();
-        self.send(Input::Operator(OperatorCommand::ConfirmGoal {
+        self.send(Input::operator(OperatorCommand::ConfirmGoal {
             confirmation_id,
             approved: true,
         }));
@@ -1613,7 +1623,7 @@ fn replaced_menu_context_invalidates_an_already_issued_item_permit() {
 fn unregistered_or_destructive_choice_semantics_never_authorize_input() {
     for class in [EffectClass::Unknown, EffectClass::Destructive] {
         let mut h = Harness::with_class(Fault::None, class);
-        h.send(Input::Operator(OperatorCommand::CreateTask {
+        h.send(Input::operator(OperatorCommand::CreateTask {
             text: "Set Locale to Second".into(),
         }));
         h.until(|h| h.engine.last_finished().is_some());

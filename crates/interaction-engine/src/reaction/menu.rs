@@ -1,9 +1,13 @@
 //! One anchored ShowMenu followed by one exact-label AXPress, never replayed.
 use interaction_contracts::desktop::binding::{
-    BindRequest, BindScope, BindingOutcome, TargetDescription, instance_fingerprint,
+    BindRequest, BindScope, BindingOutcome, BindingProofScope, MenuOpeningRef, RowPopupAnchor,
+    RowPopupBindingScope, TargetDescription, instance_fingerprint,
 };
 use interaction_contracts::desktop::ids::RequestId;
-use interaction_contracts::desktop::source::{MenuContext, MenuOpenerAnchor};
+use interaction_contracts::desktop::source::{
+    MenuContext, MenuOpenerAnchor, SourceState, StructureSnapshot, UiValue,
+};
+use interaction_contracts::desktop::task::TargetSpec;
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -57,6 +61,205 @@ impl MenuRun {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct RowPopupEditRun {
+    pub(super) scope: BindingProofScope,
+    pub(super) target: TargetSpec,
+    pub(super) attempt_id: interaction_contracts::desktop::ids::AttemptId,
+    pub(super) attempt_deadline_ms: u64,
+    pub(super) opener: Option<RowPopupAnchor>,
+    pub(super) opener_source_sequence: Option<u64>,
+    pub(super) opener_session_epoch: Option<u64>,
+    pub(super) opened_by: Option<MenuOpeningRef>,
+    pub(super) choice_source_sequence: Option<u64>,
+}
+
+impl RowPopupEditRun {
+    pub(super) fn new(
+        scope: BindingProofScope,
+        target: TargetSpec,
+        attempt_id: interaction_contracts::desktop::ids::AttemptId,
+        attempt_deadline_ms: u64,
+    ) -> Self {
+        Self {
+            scope,
+            target,
+            attempt_id,
+            attempt_deadline_ms,
+            opener: None,
+            opener_source_sequence: None,
+            opener_session_epoch: None,
+            opened_by: None,
+            choice_source_sequence: None,
+        }
+    }
+}
+
+fn row_popup_readback_matches(
+    snapshot: &StructureSnapshot,
+    target: &TargetSpec,
+    scope: &BindingProofScope,
+    expected: &str,
+    opener: Option<&RowPopupAnchor>,
+) -> bool {
+    let BindingProofScope::RowPopupEdit {
+        profile_id,
+        target: row_target,
+        value_column,
+        desired_choice,
+        ..
+    } = scope
+    else {
+        return false;
+    };
+    if expected != desired_choice
+        || target.row.as_ref() != Some(row_target)
+        || row_target.validate().is_err()
+        || row_target.conditions.len() != 1
+        || snapshot.app.bundle_id != "com.lingxi.computer-user.mvp-fixture"
+        || snapshot.menu_context.is_some()
+        || snapshot.observer_coverage.state == SourceState::Unavailable
+        || snapshot.windows.iter().any(|window| window.modal)
+        || snapshot.validate().is_err()
+        || crate::environment::row::row_scope_coverage(snapshot, &row_target.table_scope).is_err()
+    {
+        return false;
+    }
+    let Some(window_id) = focused_window_id(snapshot) else {
+        return false;
+    };
+    let Some(search) = snapshot.table_scope_search.as_ref().filter(|search| {
+        search.requested_scope == row_target.table_scope
+            && search.process_id == snapshot.app.pid
+            && search.window_id == window_id
+            && matches!(
+                &search.state,
+                interaction_contracts::desktop::table_scope::TableScopeSearchState::Complete
+            )
+    }) else {
+        return false;
+    };
+    if search.validate_against_snapshot(snapshot).is_err() {
+        return false;
+    }
+    let Some(projection) = search.row_popup_edit.as_ref().filter(|projection| {
+        projection.profile_id == *profile_id
+            && projection.anchor.is_some()
+            && projection.menu_context.is_none()
+            && projection
+                .validate_for_scope(
+                    &row_target.table_scope,
+                    snapshot.app.pid,
+                    window_id,
+                    snapshot.source_sequence,
+                    snapshot.observed_ms,
+                )
+                .is_ok()
+    }) else {
+        return false;
+    };
+    let Some(current_anchor) = projection.anchor.as_ref() else {
+        return false;
+    };
+    if current_anchor.validate().is_err()
+        || opener.is_some_and(|opener| {
+            opener.source_session_id != current_anchor.source_session_id
+                || opener.process != current_anchor.process
+                || opener.origin_window_id != current_anchor.origin_window_id
+                || opener.origin_window_frame != current_anchor.origin_window_frame
+                || opener.popup_fingerprint != current_anchor.popup_fingerprint
+                || opener.popup_frame != current_anchor.popup_frame
+        })
+    {
+        return false;
+    }
+    let Some(candidate) = search.unique_candidate() else {
+        return false;
+    };
+    let mut viewports = snapshot.table_viewports.iter().filter(|viewport| {
+        viewport.table_instance_ref == candidate.table_instance_ref
+            && viewport.scroll_container_instance_ref == candidate.scroll_container_instance_ref
+    });
+    let Some(viewport) = viewports.next() else {
+        return false;
+    };
+    let mut selector_columns = viewport.columns.iter().filter(|column| {
+        column.header.as_deref() == Some(row_target.conditions[0].column_name.as_str())
+            && column.ax_index.is_some()
+    });
+    let Some(selector_column) = selector_columns.next() else {
+        return false;
+    };
+    if selector_columns.next().is_some() {
+        return false;
+    }
+    let mut status_columns = viewport.columns.iter().filter(|column| {
+        column.header.as_deref() == Some(value_column.as_str()) && column.ax_index.is_some()
+    });
+    let Some(status_column) = status_columns.next() else {
+        return false;
+    };
+    if status_columns.next().is_some()
+        || viewports.next().is_some()
+        || !viewport.visible_rows_complete
+        || !viewport.columns_complete
+        || viewport.visible_rows.is_empty()
+    {
+        return false;
+    }
+    let Some(selector) = row_target.conditions.first() else {
+        return false;
+    };
+    let matching_rows: Vec<_> = viewport
+        .visible_rows
+        .iter()
+        .filter(|row| {
+            row.cells_complete
+                && row.ax_index.is_some()
+                && row.parent_instance_ref == viewport.table_instance_ref
+                && row.cells.iter().any(|cell| {
+                    cell.column_header.as_deref() == Some(selector.column_name.as_str())
+                        && cell.column_ax_index == selector_column.ax_index
+                        && match (&selector.value, &cell.value) {
+                            (
+                                interaction_contracts::desktop::task::ExpectedValue::Text {
+                                    value: expected,
+                                },
+                                Some(UiValue::Text(actual)),
+                            ) => actual == expected,
+                            _ => false,
+                        }
+                })
+        })
+        .collect();
+    let [row] = matching_rows.as_slice() else {
+        return false;
+    };
+    if row.selected != Some(true)
+        || viewport
+            .visible_rows
+            .iter()
+            .filter(|row| row.selected == Some(true))
+            .count()
+            != 1
+    {
+        return false;
+    }
+    let mut status_cells = row.cells.iter().filter(|cell| {
+        cell.column_header.as_deref() == Some(value_column.as_str())
+            && cell.row_ax_index == row.ax_index
+            && cell.column_ax_index == status_column.ax_index
+    });
+    let Some(cell) = status_cells.next() else {
+        return false;
+    };
+    status_cells.next().is_none()
+        && cell
+            .value
+            .as_ref()
+            .is_some_and(|value| value == &UiValue::Text(expected.to_owned()))
+}
+
 fn current_anchor<'a>(
     env: &'a EnvSnapshot,
     retained: &MenuOpenerAnchor,
@@ -86,6 +289,319 @@ fn current_anchor<'a>(
 }
 
 impl SkillRun {
+    pub(crate) fn row_popup_edit_choice_pending(&self) -> bool {
+        self.skill == Skill::SelectByLabel
+            && self.actions == 1
+            && self.row_popup_edit.as_ref().is_some_and(|edit| {
+                edit.opener.is_some()
+                    && edit.opened_by.is_some()
+                    && matches!(
+                        self.phase,
+                        Phase::Judging(Follow::OpenMenu, Known { unknown: false, .. })
+                    )
+            })
+    }
+
+    pub(crate) fn record_row_popup_edit_opening(&mut self, opening: MenuOpeningRef) -> bool {
+        let Some(edit) = self.row_popup_edit.as_mut() else {
+            return false;
+        };
+        if self.skill != Skill::SelectByLabel
+            || self.actions != 1
+            || edit.opened_by.is_some()
+            || edit.opener.is_none()
+            || edit.opener_source_sequence.is_none()
+            || opening.attempt_id != edit.attempt_id
+            || opening.attempt_deadline_ms != edit.attempt_deadline_ms
+            || !matches!(
+                self.phase,
+                Phase::AwaitingOutcome(Follow::OpenMenu)
+                    | Phase::Judging(Follow::OpenMenu, Known { unknown: false, .. })
+            )
+        {
+            return false;
+        }
+        edit.opened_by = Some(opening);
+        true
+    }
+
+    pub(super) fn advance_row_popup_edit(&mut self, view: &mut SkillView<'_>) -> SkillStep {
+        let Some(edit) = self.row_popup_edit.clone() else {
+            return fail(
+                FailureCode::EffectNotAuthorized,
+                "LIST-04 row popup action has no frozen typed scope",
+            );
+        };
+        let Some(menu) = self.menu.as_ref() else {
+            return fail(
+                FailureCode::EffectNotAuthorized,
+                "LIST-04 row popup action has no frozen literal choice",
+            );
+        };
+        let BindingProofScope::RowPopupEdit {
+            target: row_target,
+            desired_choice,
+            editor_semantic,
+            ..
+        } = &edit.scope
+        else {
+            return fail(
+                FailureCode::EffectNotAuthorized,
+                "LIST-04 row popup action does not have RowPopupEdit authority",
+            );
+        };
+        if self.skill != Skill::SelectByLabel
+            || menu.spec.validate().is_err()
+            || menu.spec.choice_label != *desired_choice
+            || self.target.as_str() != editor_semantic.as_str()
+            || !matches!(&self.desired, Some(ExpectedValue::Text { value }) if value == desired_choice)
+            || edit.target.row.as_ref() != Some(row_target)
+            || edit.attempt_deadline_ms <= view.now_ms
+        {
+            return fail(
+                FailureCode::EffectNotAuthorized,
+                "LIST-04 popup choice differs from its frozen target or deadline",
+            );
+        }
+
+        match self.phase.clone() {
+            Phase::Ended(result) => SkillStep::Done(result),
+            Phase::AwaitingOutcome(_) => fail(
+                FailureCode::ContextUnresolved,
+                "the previous LIST-04 input outcome has not been reported",
+            ),
+            Phase::Start => {
+                let Some(env) = view.state.latest() else {
+                    return SkillStep::AwaitEvidence {
+                        after_ms: self.input_floor.unwrap_or(0),
+                    };
+                };
+                if env.snapshot.observed_ms > view.now_ms
+                    || !view.state.row_scope_usable(
+                        &row_target.table_scope,
+                        view.now_ms,
+                        view.max_age_ms,
+                    )
+                {
+                    return SkillStep::AwaitEvidence {
+                        after_ms: env.snapshot.observed_ms.saturating_add(1),
+                    };
+                }
+                if row_popup_readback_matches(
+                    &env.snapshot,
+                    &edit.target,
+                    &edit.scope,
+                    desired_choice,
+                    None,
+                ) {
+                    return SkillStep::Done(SkillResult::AlreadyDone);
+                }
+                let projection = env
+                    .snapshot
+                    .table_scope_search
+                    .as_ref()
+                    .filter(|search| search.requested_scope == row_target.table_scope)
+                    .and_then(|search| search.row_popup_edit.as_ref())
+                    .filter(|projection| projection.menu_context.is_none());
+                let Some(anchor) = projection.and_then(|projection| projection.anchor.clone())
+                else {
+                    return fail(
+                        FailureCode::ContextUnresolved,
+                        "the selected Record has no current anchored Status popup",
+                    );
+                };
+                let dynamic_scope = RowPopupBindingScope::Opener {
+                    anchor: Box::new(anchor.clone()),
+                    attempt_deadline_ms: edit.attempt_deadline_ms,
+                };
+                let binding = match view.bindings.bind_row_popup_edit(
+                    env,
+                    &self.target,
+                    &edit.scope,
+                    &dynamic_scope,
+                    view.now_ms,
+                    view.max_age_ms,
+                ) {
+                    Ok(binding) => binding,
+                    Err(_) => {
+                        return fail(
+                            FailureCode::ContextUnresolved,
+                            "the current selected Record and standalone Status popup do not match the frozen editor proof",
+                        );
+                    }
+                };
+                let edit = self
+                    .row_popup_edit
+                    .as_mut()
+                    .expect("scope was just checked");
+                edit.opener = Some(anchor);
+                edit.opener_source_sequence = Some(env.snapshot.source_sequence);
+                edit.opener_session_epoch = Some(env.snapshot.session_epoch);
+                self.actions = 1;
+                self.last_path = Some(ExecutionPath::Ax);
+                self.phase = Phase::AwaitingOutcome(Follow::OpenMenu);
+                SkillStep::RowPopupEdit(Box::new(RowPopupEditActionPlan {
+                    binding,
+                    kind: RowPopupEditActionKind::Open,
+                    note: "open the one frozen selected-row Status popup once".into(),
+                }))
+            }
+            Phase::Judging(Follow::OpenMenu, known) => {
+                if known.unknown {
+                    return fail(
+                        FailureCode::EffectUnknown,
+                        "Status ShowMenu is unknown; no choice action will be replayed",
+                    );
+                }
+                let Some(opened_by) = edit.opened_by.clone() else {
+                    return fail(
+                        FailureCode::EffectUnknown,
+                        "Status ShowMenu has no exact completed opener receipt",
+                    );
+                };
+                let after_ms = known.end_ms.saturating_add(1);
+                let Some(env) = view.state.latest_since(after_ms) else {
+                    return SkillStep::AwaitEvidence { after_ms };
+                };
+                let (Some(opener), Some(open_sequence), Some(open_epoch)) = (
+                    edit.opener.as_ref(),
+                    edit.opener_source_sequence,
+                    edit.opener_session_epoch,
+                ) else {
+                    return fail(
+                        FailureCode::EffectUnknown,
+                        "Status ShowMenu lost its same-read opener identity",
+                    );
+                };
+                if env.snapshot.observed_ms <= known.end_ms
+                    || env.snapshot.source_sequence <= open_sequence
+                    || env.snapshot.session_epoch != open_epoch
+                    || !view.state.row_popup_ax_read_available(
+                        &row_target.table_scope,
+                        view.now_ms,
+                        view.max_age_ms,
+                    )
+                {
+                    return SkillStep::AwaitEvidence {
+                        after_ms: after_ms.max(env.snapshot.observed_ms.saturating_add(1)),
+                    };
+                }
+                let projection = env
+                    .snapshot
+                    .table_scope_search
+                    .as_ref()
+                    .filter(|search| search.requested_scope == row_target.table_scope)
+                    .and_then(|search| search.row_popup_edit.as_ref());
+                let Some(context) =
+                    projection.and_then(|projection| projection.menu_context.clone())
+                else {
+                    return fail(
+                        FailureCode::EffectUnknown,
+                        "Status ShowMenu completed without a current anchored menu",
+                    );
+                };
+                if !context.opener.same_identity(opener)
+                    || context.opener.verified_source_sequence != open_sequence
+                    || opened_by.attempt_id != edit.attempt_id
+                    || opened_by.attempt_deadline_ms != edit.attempt_deadline_ms
+                    || opened_by.attempt_deadline_ms <= known.end_ms
+                {
+                    return fail(
+                        FailureCode::ContextUnresolved,
+                        "the current Status menu is not the exact opened popup for this attempt",
+                    );
+                }
+                let dynamic_scope = RowPopupBindingScope::Item {
+                    context: Box::new(context),
+                    opened_by,
+                };
+                let binding = match view.bindings.bind_row_popup_edit(
+                    env,
+                    &self.target,
+                    &edit.scope,
+                    &dynamic_scope,
+                    view.now_ms,
+                    view.max_age_ms,
+                ) {
+                    Ok(binding) => binding,
+                    Err(_) => {
+                        return fail(
+                            FailureCode::ContextUnresolved,
+                            "the fresh menu does not prove the exact frozen Record, Status cell, and desired choice",
+                        );
+                    }
+                };
+                self.row_popup_edit
+                    .as_mut()
+                    .expect("scope was just checked")
+                    .choice_source_sequence = Some(env.snapshot.source_sequence);
+                self.actions = 2;
+                self.last_path = Some(ExecutionPath::Ax);
+                self.phase = Phase::AwaitingOutcome(Follow::ChooseMenuItem);
+                SkillStep::RowPopupEdit(Box::new(RowPopupEditActionPlan {
+                    binding,
+                    kind: RowPopupEditActionKind::Choice,
+                    note: "press only the exact desired Status item once".into(),
+                }))
+            }
+            Phase::Judging(Follow::ChooseMenuItem, known) => {
+                if known.unknown {
+                    return fail(
+                        FailureCode::EffectUnknown,
+                        "Status choice Press is unknown and will never be replayed",
+                    );
+                }
+                let after_ms = known.end_ms.saturating_add(1);
+                let Some(env) = view.state.latest_since(after_ms) else {
+                    return SkillStep::AwaitEvidence { after_ms };
+                };
+                let Some(choice_sequence) = edit.choice_source_sequence else {
+                    return fail(
+                        FailureCode::EffectUnknown,
+                        "Status choice lost the exact pre-input Source sequence",
+                    );
+                };
+                let Some(open_epoch) = edit.opener_session_epoch else {
+                    return fail(
+                        FailureCode::EffectUnknown,
+                        "Status choice lost its same-session opener identity",
+                    );
+                };
+                if env.snapshot.observed_ms <= known.end_ms
+                    || env.snapshot.source_sequence <= choice_sequence
+                    || env.snapshot.session_epoch != open_epoch
+                    || env.snapshot.observed_ms > view.now_ms
+                    || !view.state.row_popup_ax_read_available(
+                        &row_target.table_scope,
+                        view.now_ms,
+                        view.max_age_ms,
+                    )
+                {
+                    return SkillStep::AwaitEvidence {
+                        after_ms: after_ms.max(env.snapshot.observed_ms.saturating_add(1)),
+                    };
+                }
+                if !row_popup_readback_matches(
+                    &env.snapshot,
+                    &edit.target,
+                    &edit.scope,
+                    desired_choice,
+                    edit.opener.as_ref(),
+                ) {
+                    return fail(
+                        FailureCode::EffectUnknown,
+                        "a fresh exact row read did not verify the requested Status value",
+                    );
+                }
+                SkillStep::Done(SkillResult::Succeeded)
+            }
+            Phase::Judging(_, _) => fail(
+                FailureCode::ContextUnresolved,
+                "LIST-04 popup entered an invalid phase",
+            ),
+        }
+    }
+
     pub(crate) fn menu_target(&self) -> Option<&SemanticTargetRef> {
         (self.skill == Skill::SelectByLabel).then_some(&self.target)
     }
@@ -668,6 +1184,10 @@ mod tests {
         GlobalFocusObservation, KernelProcessIdentity, MenuAnchorContinuity, MenuDrawingWindow,
         ObservationFact, Rect, StructureSnapshot, UiValue,
     };
+    use interaction_contracts::desktop::task::{
+        ExpectedValue, RowColumnConditionSpec, RowContainerRole, RowContainerScope, RowTableScope,
+        RowTargetSpec, TargetSpec,
+    };
 
     struct Rig {
         env: EnvRig,
@@ -1188,5 +1708,101 @@ mod tests {
         assert_eq!(rig.run.actions(), 2);
         rig.admit(rig.snapshot(false, "Choice B", 4, 211));
         assert_eq!(rig.step(), SkillStep::Done(SkillResult::Succeeded));
+    }
+
+    #[test]
+    fn list04_unknown_show_menu_or_press_never_replays_or_falls_back_to_generic_menu() {
+        let row = RowTargetSpec {
+            table_scope: RowTableScope {
+                scroll_path: vec![
+                    RowContainerScope {
+                        role: RowContainerRole::AxScrollArea,
+                        label: "Preferences content".into(),
+                    },
+                    RowContainerScope {
+                        role: RowContainerRole::AxScrollArea,
+                        label: "Records".into(),
+                    },
+                ],
+                column_headers: vec!["Record".into(), "Status".into(), "Updated".into()],
+            },
+            conditions: vec![RowColumnConditionSpec {
+                column_name: "Record".into(),
+                value: ExpectedValue::Text {
+                    value: "North team record 01".into(),
+                },
+            }],
+        };
+        let target = TargetSpec {
+            semantic_target: SemanticTargetRef::new("record-row").unwrap(),
+            label: "North team record 01".into(),
+            group: None,
+            role_hint: Some("AXRow".into()),
+            row: Some(row.clone()),
+        };
+        let scope = BindingProofScope::RowPopupEdit {
+            application: "Interaction Fixture".into(),
+            profile_id: "list04-record-status-en-v1".into(),
+            target: row,
+            value_column: "Status".into(),
+            editor_semantic: SemanticTargetRef::new("record-status-en").unwrap(),
+            editor_label: "Status".into(),
+            allowed_choices: vec!["Open".into(), "Reviewed".into()],
+            desired_choice: "Reviewed".into(),
+            no_unrelated_rows: true,
+            no_unrelated_controls: true,
+        };
+        scope.validate().unwrap();
+
+        let mut env = EnvRig::new();
+        let make_run = || {
+            SkillRun::new(
+                Skill::SelectByLabel,
+                SemanticTargetRef::new("record-status-en").unwrap(),
+                Some(ExpectedValue::Text {
+                    value: "Reviewed".into(),
+                }),
+                BindingRef::new("record-status-en").unwrap(),
+            )
+            .with_select(SelectByLabelSpec {
+                choice_label: "Reviewed".into(),
+            })
+            .with_row_popup_edit(
+                scope.clone(),
+                target.clone(),
+                interaction_contracts::desktop::ids::AttemptId::new("list04-attempt").unwrap(),
+                1_000,
+            )
+        };
+
+        for (follow, action_count) in [(Follow::OpenMenu, 1), (Follow::ChooseMenuItem, 2)] {
+            let mut run = make_run();
+            run.actions = action_count;
+            run.phase = Phase::Judging(
+                follow,
+                Known {
+                    end_ms: 120,
+                    unknown: true,
+                },
+            );
+            let step = run.advance(&mut SkillView {
+                state: &env.state,
+                bindings: &mut env.bindings,
+                pack: &env.pack,
+                now_ms: 130,
+                max_age_ms: 2_000,
+            });
+            assert!(
+                matches!(
+                    step,
+                    SkillStep::Done(SkillResult::Failed {
+                        code: FailureCode::EffectUnknown,
+                        ..
+                    })
+                ),
+                "{follow:?} must fail closed after an unknown native result"
+            );
+            assert_eq!(run.actions(), action_count);
+        }
     }
 }

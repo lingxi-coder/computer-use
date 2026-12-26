@@ -15,7 +15,9 @@ import {
   OwnedBrowserActionOutcomeUnknown,
   chooseOwnedCheckboxTapPoint,
   inspectOwnedBrowserCheckboxSnapshot,
+  inspectOwnedBrowserTextInputSnapshot,
   type OwnedBrowserCheckboxAction,
+  type OwnedBrowserTextInputAction,
   type OwnedBrowserSession,
 } from '../src/main/headless/ownedBrowser.js';
 
@@ -33,6 +35,7 @@ function snapshot(
   options: {
     readonly documentUrl?: string;
     readonly checkedIndexes?: readonly number[] | null;
+    readonly textValues?: ReadonlyMap<number, string>;
     readonly duplicateBackendAt?: number;
     readonly danglingParentAt?: number;
     readonly duplicateLayoutAt?: number;
@@ -72,6 +75,23 @@ function snapshot(
     shadowRootType: { index: [], value: [] },
   };
   if (options.checkedIndexes !== null) nodeTree.inputChecked = { index: [...(options.checkedIndexes ?? [])] };
+  if (options.textValues) {
+    const inputValues: Array<{ index: number; value: number }> = [];
+    const textareaValues: Array<{ index: number; value: number }> = [];
+    for (const [index, value] of options.textValues) {
+      if (nodes[index]?.name === 'INPUT') inputValues.push({ index, value: stringIndex(value) });
+      else if (nodes[index]?.name === 'TEXTAREA') textareaValues.push({ index, value: stringIndex(value) });
+      else throw new Error('text snapshot value must point to a native input or textarea');
+    }
+    if (inputValues.length > 0) nodeTree.inputValue = {
+      index: inputValues.map((item) => item.index),
+      value: inputValues.map((item) => item.value),
+    };
+    if (textareaValues.length > 0) nodeTree.textValue = {
+      index: textareaValues.map((item) => item.index),
+      value: textareaValues.map((item) => item.value),
+    };
+  }
   return {
     documents: [{
       documentURL,
@@ -88,6 +108,16 @@ function simpleNodes(attributes: Readonly<Record<string, string>> = {}): Snapsho
     { name: 'HTML', parent: 0 },
     { name: 'BODY', parent: 1 },
     { name: 'INPUT', parent: 2, attributes: { type: 'checkbox', ...attributes } },
+  ];
+}
+
+function simpleTextInputNodes(attributes: Readonly<Record<string, string>> = {}): SnapshotNode[] {
+  return [
+    { name: '#document', parent: -1, type: 9 },
+    { name: 'HTML', parent: 0 },
+    { name: 'BODY', parent: 1 },
+    { name: 'INPUT', parent: 2, attributes: { type: 'checkbox' } },
+    { name: 'INPUT', parent: 2, attributes: { type: 'text', ...attributes } },
   ];
 }
 
@@ -233,6 +263,19 @@ function actionFor(deadlineMonotonicMs: number, sequence = 1): OwnedBrowserCheck
   };
 }
 
+function textActionFor(deadlineMonotonicMs: number, sequence = 1, expectedValue = '', desiredValue = 'hello'):
+  OwnedBrowserTextInputAction {
+  return {
+    expectedDocument,
+    backendDOMNodeId: 105,
+    expectedValue,
+    desiredValue,
+    expectedSourceSequence: sequence,
+    inputDeadlineMonotonicMs: deadlineMonotonicMs,
+    isSourceActive: () => true,
+  };
+}
+
 const testPngBase64 = Buffer.from([
   137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, 73, 69, 78, 68, 0, 0, 0, 0,
 ]).toString('base64');
@@ -271,6 +314,69 @@ async function answerActionCommand(
   harness.respond(command, result);
 }
 
+async function answerTextActionCommand(
+  harness: SessionPipeHarness,
+  command: Record<string, unknown>,
+  state: { focused: boolean; value: string; domValue?: string; omitAXValue?: boolean;
+    omitDOMValue?: boolean; readonly?: boolean; failInsertText?: boolean },
+): Promise<void> {
+  let result: Record<string, unknown>;
+  switch (command.method) {
+    case 'Page.getFrameTree':
+      result = { frameTree: { frame: { id: expectedDocument.frameId, loaderId: expectedDocument.loaderId,
+        url: expectedDocument.url } } };
+      break;
+    case 'DOMSnapshot.captureSnapshot':
+      result = snapshot(simpleTextInputNodes(state.readonly ? { readonly: '' } : {}), {
+        checkedIndexes: [],
+        ...(state.omitDOMValue ? {} : { textValues: new Map([[4, state.domValue ?? state.value]]) }),
+      }) as Record<string, unknown>;
+      break;
+    case 'Accessibility.getPartialAXTree':
+      result = { nodes: [{
+        nodeId: 'text-input-ax',
+        ignored: false,
+        frameId: expectedDocument.frameId,
+        backendDOMNodeId: 105,
+        role: { type: 'role', value: 'textbox' },
+        name: { type: 'computedString', value: 'Text entry' },
+        ...(state.omitAXValue ? {} : { value: { type: 'string', value: state.value } }),
+        properties: [
+          { name: 'disabled', value: { type: 'boolean', value: false } },
+          { name: 'focused', value: { type: 'boolean', value: state.focused } },
+        ],
+      }] };
+      break;
+    case 'Page.getLayoutMetrics':
+      result = ACTION_METRICS;
+      break;
+    case 'DOM.getContentQuads':
+      result = { quads: [[10, 10, 50, 10, 50, 30, 10, 30]] };
+      break;
+    case 'DOM.getNodeForLocation':
+      result = { backendNodeId: 105, frameId: expectedDocument.frameId, nodeId: 205 };
+      break;
+    case 'DOM.focus':
+      state.focused = true;
+      result = {};
+      break;
+    case 'Input.dispatchKeyEvent':
+      result = {};
+      break;
+    case 'Input.insertText':
+      if (state.failInsertText) result = { unexpected: true };
+      else {
+        state.value = String((command.params as Record<string, unknown>).text ?? '');
+        state.domValue = state.value;
+        result = {};
+      }
+      break;
+    default:
+      assert.fail(`unexpected fake text-input CDP command: ${String(command.method)}`);
+  }
+  harness.respond(command, result);
+}
+
 test('DOMSnapshot sparse inputChecked marks native false/true without inventing missing state', () => {
   const falseState = inspectOwnedBrowserCheckboxSnapshot(snapshot(simpleNodes(), { checkedIndexes: [] }), fixtureUrl, 104);
   assert.equal(falseState.nativeCheckbox, true);
@@ -281,6 +387,43 @@ test('DOMSnapshot sparse inputChecked marks native false/true without inventing 
 
   const missingState = inspectOwnedBrowserCheckboxSnapshot(snapshot(simpleNodes(), { checkedIndexes: null }), fixtureUrl, 104);
   assert.equal(missingState.checked, null);
+});
+
+test('text input DOM evidence is limited to visible native text controls and rejects read-only or password fields', () => {
+  const editable = inspectOwnedBrowserTextInputSnapshot(snapshot(simpleTextInputNodes()), fixtureUrl, 105);
+  assert.equal(editable.kind, 'input_text');
+  assert.equal(editable.nativeTextInput, true);
+  assert.equal(editable.value, null);
+  assert.equal(editable.valueEvidencePresent, false, 'missing native value data is not inferred as empty');
+  assert.equal(editable.disabled, false);
+  assert.equal(editable.readOnly, false);
+  assert.equal(editable.blocked, false);
+
+  const emptyValue = inspectOwnedBrowserTextInputSnapshot(
+    snapshot(simpleTextInputNodes(), { textValues: new Map([[4, '']]) }), fixtureUrl, 105,
+  );
+  assert.equal(emptyValue.value, '');
+  assert.equal(emptyValue.valueEvidencePresent, true, 'explicit DOMSnapshot empty string is valid value evidence');
+
+  const nonEmptyValue = inspectOwnedBrowserTextInputSnapshot(
+    snapshot(simpleTextInputNodes(), { textValues: new Map([[4, 'native value']]) }), fixtureUrl, 105,
+  );
+  assert.equal(nonEmptyValue.value, 'native value');
+
+  const readOnly = inspectOwnedBrowserTextInputSnapshot(
+    snapshot(simpleTextInputNodes({ readonly: '' })), fixtureUrl, 105,
+  );
+  assert.equal(readOnly.readOnly, true);
+
+  const password = inspectOwnedBrowserTextInputSnapshot(
+    snapshot(simpleTextInputNodes({ type: 'password' })), fixtureUrl, 105,
+  );
+  assert.equal(password.nativeTextInput, false);
+  assert.equal(password.disabled, true);
+
+  const ariaDisabled = simpleTextInputNodes();
+  ariaDisabled[2] = { ...ariaDisabled[2]!, attributes: { 'aria-disabled': 'true' } };
+  assert.equal(inspectOwnedBrowserTextInputSnapshot(snapshot(ariaDisabled), fixtureUrl, 105).blocked, true);
 });
 
 test('disabled fieldset honors its first legend exception and blocks other descendants', () => {
@@ -506,6 +649,149 @@ test('action accepts explicit false booleanOrUndefined AX values without treatin
   const result = await action;
   assert.equal(inputWritten, true);
   assert.equal(result.outcome, 'completed');
+});
+
+test('SetText revalidates exact document, native binding, value and focus before guarded replacement', async (t) => {
+  const fixture = ownedSessionFixture(t);
+  const state = { focused: false, value: '' };
+  const action = fixture.session.setText(textActionFor(performance.now() + 5_000));
+  const expectedMethods = [
+    'Page.getFrameTree', 'DOMSnapshot.captureSnapshot', 'Accessibility.getPartialAXTree',
+    'Page.getLayoutMetrics', 'DOM.getContentQuads', 'DOM.getNodeForLocation',
+    'DOMSnapshot.captureSnapshot', 'Accessibility.getPartialAXTree',
+    'Page.getLayoutMetrics', 'DOM.getContentQuads', 'DOM.getNodeForLocation',
+    'Page.getFrameTree', 'DOM.focus', 'DOMSnapshot.captureSnapshot', 'Accessibility.getPartialAXTree',
+    'Page.getFrameTree', 'Input.dispatchKeyEvent', 'Input.dispatchKeyEvent', 'Input.insertText',
+  ];
+  const observedMethods: string[] = [];
+  for (const expected of expectedMethods) {
+    const command = await fixture.pipeHarness.nextCommand();
+    observedMethods.push(String(command.method));
+    assert.equal(command.method, expected);
+    if (command.method === 'Input.dispatchKeyEvent') {
+      const params = command.params as Record<string, unknown>;
+      assert.equal(params.modifiers, 4, 'select-all is scoped to the macOS Command modifier');
+      assert.equal(params.key, 'a');
+      assert.equal(params.code, 'KeyA');
+    }
+    if (command.method === 'Input.insertText') assert.deepEqual(command.params, { text: 'hello' });
+    await answerTextActionCommand(fixture.pipeHarness, command, state);
+  }
+
+  const result = await action;
+  assert.deepEqual(observedMethods, expectedMethods);
+  assert.equal(state.value, 'hello');
+  assert.equal(result.outcome, 'completed');
+  assert.equal(fixture.child.killed, false);
+});
+
+test('SetText accepts a native DOMSnapshot empty value when the AX value field is absent', async (t) => {
+  const fixture = ownedSessionFixture(t);
+  const state = { focused: false, value: '', omitAXValue: true };
+  const action = fixture.session.setText(textActionFor(performance.now() + 5_000));
+  const expectedMethods = [
+    'Page.getFrameTree', 'DOMSnapshot.captureSnapshot', 'Accessibility.getPartialAXTree',
+    'Page.getLayoutMetrics', 'DOM.getContentQuads', 'DOM.getNodeForLocation',
+    'DOMSnapshot.captureSnapshot', 'Accessibility.getPartialAXTree',
+    'Page.getLayoutMetrics', 'DOM.getContentQuads', 'DOM.getNodeForLocation',
+    'Page.getFrameTree', 'DOM.focus', 'DOMSnapshot.captureSnapshot', 'Accessibility.getPartialAXTree',
+    'Page.getFrameTree', 'Input.dispatchKeyEvent', 'Input.dispatchKeyEvent', 'Input.insertText',
+  ];
+  for (const expected of expectedMethods) {
+    const command = await fixture.pipeHarness.nextCommand();
+    assert.equal(command.method, expected);
+    await answerTextActionCommand(fixture.pipeHarness, command, state);
+  }
+  const result = await action;
+  assert.equal(result.outcome, 'completed');
+  assert.equal(state.value, 'hello');
+});
+
+test('SetText refuses absent native value evidence instead of inferring an empty field', async (t) => {
+  const fixture = ownedSessionFixture(t);
+  const state = { focused: false, value: '', omitAXValue: true, omitDOMValue: true };
+  const action = fixture.session.setText(textActionFor(performance.now() + 5_000));
+
+  const identity = await fixture.pipeHarness.nextCommand();
+  assert.equal(identity.method, 'Page.getFrameTree');
+  await answerTextActionCommand(fixture.pipeHarness, identity, state);
+  const snapshotCommand = await fixture.pipeHarness.nextCommand();
+  assert.equal(snapshotCommand.method, 'DOMSnapshot.captureSnapshot');
+  await answerTextActionCommand(fixture.pipeHarness, snapshotCommand, state);
+
+  assert.deepEqual(await action, { outcome: 'rejected', failureCode: 'evidence_expired' });
+  assert.equal(fixture.child.killed, false, 'missing value evidence is a safe pre-input rejection');
+});
+
+test('SetText rejects when explicit AX value disagrees with native DOMSnapshot value before input', async (t) => {
+  const fixture = ownedSessionFixture(t);
+  const state = { focused: false, value: 'AX value', domValue: 'DOM value' };
+  const action = fixture.session.setText(textActionFor(performance.now() + 5_000, 1, 'DOM value', 'replacement'));
+  const expectedMethods = [
+    'Page.getFrameTree', 'DOMSnapshot.captureSnapshot', 'Accessibility.getPartialAXTree',
+  ];
+  for (const expected of expectedMethods) {
+    const command = await fixture.pipeHarness.nextCommand();
+    assert.equal(command.method, expected);
+    await answerTextActionCommand(fixture.pipeHarness, command, state);
+  }
+  await assert.rejects(action, (error: unknown) => error instanceof HeadlessBrowserError
+    && error.code === 'document_changed'
+    && error.diagnostic?.stage === 'text_input_ax'
+    && error.diagnostic.commandMethod === 'Accessibility.getPartialAXTree');
+});
+
+test('SetText clears with Backspace after select-all and never sends an empty insertText', async (t) => {
+  const fixture = ownedSessionFixture(t);
+  const state = { focused: false, value: 'existing value' };
+  const action = fixture.session.setText(textActionFor(performance.now() + 5_000, 1, 'existing value', ''));
+  const expectedMethods = [
+    'Page.getFrameTree', 'DOMSnapshot.captureSnapshot', 'Accessibility.getPartialAXTree',
+    'Page.getLayoutMetrics', 'DOM.getContentQuads', 'DOM.getNodeForLocation',
+    'DOMSnapshot.captureSnapshot', 'Accessibility.getPartialAXTree',
+    'Page.getLayoutMetrics', 'DOM.getContentQuads', 'DOM.getNodeForLocation',
+    'Page.getFrameTree', 'DOM.focus', 'DOMSnapshot.captureSnapshot', 'Accessibility.getPartialAXTree',
+    'Page.getFrameTree', 'Input.dispatchKeyEvent', 'Input.dispatchKeyEvent',
+    'Input.dispatchKeyEvent', 'Input.dispatchKeyEvent',
+  ];
+  const backspaceEvents: Array<Record<string, unknown>> = [];
+  for (const expected of expectedMethods) {
+    const command = await fixture.pipeHarness.nextCommand();
+    assert.equal(command.method, expected);
+    if (command.method === 'Input.dispatchKeyEvent') {
+      const params = command.params as Record<string, unknown>;
+      if (params.key === 'Backspace') backspaceEvents.push(params);
+    }
+    await answerTextActionCommand(fixture.pipeHarness, command, state);
+  }
+  const result = await action;
+  assert.equal(result.outcome, 'completed');
+  assert.deepEqual(backspaceEvents, [
+    { type: 'keyDown', key: 'Backspace', code: 'Backspace', modifiers: 0,
+      windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 0 },
+    { type: 'keyUp', key: 'Backspace', code: 'Backspace', modifiers: 0,
+      windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 0 },
+  ]);
+});
+
+test('an invalid text-input acknowledgement is Unknown after the first possible key event', async (t) => {
+  const fixture = ownedSessionFixture(t);
+  const state = { focused: false, value: '', failInsertText: true };
+  const action = fixture.session.setText(textActionFor(performance.now() + 5_000));
+  let insertAttempted = false;
+
+  for (let count = 0; count < 24; count += 1) {
+    const command = await fixture.pipeHarness.nextCommand();
+    if (command.method === 'Input.insertText') insertAttempted = true;
+    await answerTextActionCommand(fixture.pipeHarness, command, state);
+    if (insertAttempted) break;
+  }
+
+  assert.equal(insertAttempted, true);
+  await assert.rejects(action, (error: unknown) => error instanceof OwnedBrowserActionOutcomeUnknown
+    && error.submittedMonotonicMs > 0 && error.inputEndMonotonicMs !== null);
+  assert.equal(fixture.child.killed, true);
+  assert.ok(fixture.child.signals.includes('SIGKILL'));
 });
 
 test('action accepts omitted optional AX frameId while retaining the exact document and hit-frame checks', async (t) => {

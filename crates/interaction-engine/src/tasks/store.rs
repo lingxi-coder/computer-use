@@ -7,7 +7,8 @@ use interaction_contracts::desktop::effect::EffectClass;
 use interaction_contracts::desktop::ids::{AttemptId, DecisionId, RootTaskId};
 use interaction_contracts::desktop::planning::PlanBundle;
 use interaction_contracts::desktop::task::{
-    AllowedControlScope, AttemptQuota, AttemptState, FrozenTaskProfile, GoalSpec, RootState,
+    AllowedControlScope, AllowedModalScope, AllowedOwnedDocumentScope, AllowedRowEditScope,
+    AllowedRowScope, AttemptQuota, AttemptState, FrozenTaskProfile, GoalSpec, RootState,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -24,6 +25,15 @@ pub struct RootRow {
     pub allowed_scope: Option<AllowedControlScope>,
     /// The Host-resolved application bundle id bound to `allowed_scope`.
     pub allowed_scope_app: Option<String>,
+    /// Immutable Main-provided public row selector, separate from the planner goal.
+    pub allowed_row_scope: Option<AllowedRowScope>,
+    /// Immutable Main-provided LIST-04 row editor/value boundary, separate
+    /// from both the row selector and the compiled planner goal.
+    pub allowed_row_edit_scope: Option<AllowedRowEditScope>,
+    /// Immutable Host-provided MODAL action and background policy boundary.
+    pub allowed_modal_scope: Option<AllowedModalScope>,
+    /// Immutable Main-provided absent-file TextEdit task boundary.
+    pub allowed_owned_document_scope: Option<AllowedOwnedDocumentScope>,
     /// Immutable admission provenance; never read as planner or input authority.
     pub frozen_profile: Option<FrozenTaskProfile>,
     pub state: RootState,
@@ -224,8 +234,9 @@ impl TaskStore {
             "INSERT INTO root_tasks (root_id, seq, user_text, state, state_origin, task_revision,
                 root_epoch, draft_json, goal_json, plan_revision, plan_json, created_ms, frozen_ms,
                 deadline_ms, cancel_requested, cleanup, activation_seq, failure,
-                allowed_scope_json, allowed_scope_app, frozen_profile_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                allowed_scope_json, allowed_scope_app, frozen_profile_json, allowed_row_scope_json,
+                allowed_row_edit_scope_json, allowed_modal_scope_json, allowed_owned_document_scope_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 row.root_id.as_str(),
                 row.seq as i64,
@@ -248,6 +259,10 @@ impl TaskStore {
                 json(&row.allowed_scope)?,
                 row.allowed_scope_app,
                 json(&row.frozen_profile)?,
+                json(&row.allowed_row_scope)?,
+                json(&row.allowed_row_edit_scope)?,
+                json(&row.allowed_modal_scope)?,
+                json(&row.allowed_owned_document_scope)?,
             ],
         )?;
         Ok(())
@@ -258,7 +273,8 @@ impl TaskStore {
         let changed = tx.execute(
             "UPDATE root_tasks SET state = ?2, state_origin = ?3, task_revision = ?4, root_epoch = ?5,
                 draft_json = ?6, goal_json = ?7, plan_revision = ?8, plan_json = ?9, frozen_ms = ?10,
-                deadline_ms = ?11, cancel_requested = ?12, cleanup = ?13, activation_seq = ?14,
+                deadline_ms = ?11, cancel_requested = ?12, cleanup = ?13,
+                activation_seq = MAX(activation_seq, ?14),
                 failure = ?15
              WHERE root_id = ?1",
             params![
@@ -314,6 +330,10 @@ impl TaskStore {
             allowed_scope: unjson(row.get(18)?)?,
             allowed_scope_app: row.get(19)?,
             frozen_profile: unjson(row.get(20)?)?,
+            allowed_row_scope: unjson(row.get(21)?)?,
+            allowed_row_edit_scope: unjson(row.get(22)?)?,
+            allowed_modal_scope: unjson(row.get(23)?)?,
+            allowed_owned_document_scope: unjson(row.get(24)?)?,
         })
     }
 
@@ -321,7 +341,9 @@ impl TaskStore {
         "root_id, seq, user_text, state, state_origin, task_revision,
         root_epoch, draft_json, goal_json, plan_revision, plan_json, created_ms, frozen_ms,
         deadline_ms, cancel_requested, cleanup, activation_seq, failure, allowed_scope_json,
-        allowed_scope_app, frozen_profile_json";
+        allowed_scope_app, frozen_profile_json, allowed_row_scope_json,
+        allowed_row_edit_scope_json, allowed_modal_scope_json,
+        allowed_owned_document_scope_json";
 
     pub fn load_root(conn: &Connection, root_id: &str) -> Result<Option<RootRow>, StoreError> {
         let sql = format!(

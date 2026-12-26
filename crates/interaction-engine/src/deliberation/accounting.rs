@@ -214,6 +214,8 @@ mod tests {
             context: PlanningContext {
                 user_text: "inspect".into(),
                 allowed_scope: None,
+                allowed_row_edit_scope: None,
+                allowed_modal_scope: None,
                 unknown_items: vec![],
                 allowed_skills: vec![],
                 recent_failures: vec![],

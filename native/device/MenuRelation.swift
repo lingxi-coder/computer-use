@@ -262,6 +262,113 @@ private final class NativeMenuRelationReader {
             menus.count == 1 && (menus[0][kCGWindowNumber as String] as? NSNumber)?.uint32Value == context.drawing_window.window_id &&
             windowFrame(menus[0]) == context.menu_frame
     }
+
+    func rowPopupMatch(item: AXUIElement, menu: AXUIElement, opener: AXUIElement,
+                       root: AXUIElement, request: NativeProbe,
+                       context: NativeRowPopupMenuContext,
+                       items: [NativeDeviceContextRowPopupMenuItem], system: AXUIElement) -> Bool {
+        guard owner(item), owner(menu), owner(opener), owner(root),
+              attribute(item, kAXRoleAttribute) as? String == kAXMenuItemRole,
+              attribute(menu, kAXRoleAttribute) as? String == kAXMenuRole,
+              attribute(opener, kAXRoleAttribute) as? String == kAXPopUpButtonRole,
+              attribute(root, kAXRoleAttribute) as? String == kAXWindowRole,
+              attribute(root, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+              let itemParent = element(item, kAXParentAttribute), CFEqual(itemParent, menu),
+              let menuParent = element(menu, kAXParentAttribute), CFEqual(menuParent, opener),
+              contains(item, parent: menu, maximum: 16), contains(menu, parent: opener, maximum: 8),
+              let itemChildren = children(item, maximum: 1, allowMissing: true), itemChildren.isEmpty,
+              let openerChildren = children(opener, maximum: 8),
+              openerChildren.filter({ attribute($0, kAXRoleAttribute) as? String == kAXMenuRole }).count == 1,
+              frame(item) == request.original_proof.display_frame,
+              frame(menu) == context.menu_frame,
+              frame(opener) == context.opener.popup_frame,
+              frame(root) == context.opener.origin_window_frame,
+              let top = element(item, kAXTopLevelUIElementAttribute), CFEqual(top, root),
+              let openerWindow = element(opener, kAXWindowAttribute), CFEqual(openerWindow, root),
+              let modal = attribute(root, kAXModalAttribute) as? NSNumber, !modal.boolValue,
+              let enabled = attribute(item, kAXEnabledAttribute) as? NSNumber, enabled.boolValue,
+              let openerEnabled = attribute(opener, kAXEnabledAttribute) as? NSNumber, openerEnabled.boolValue,
+              let focusedAppRaw = rawSystem(system, kAXFocusedApplicationAttribute),
+              CFGetTypeID(focusedAppRaw) == AXUIElementGetTypeID() else { return false }
+        let focusedApp = focusedAppRaw as! AXUIElement
+        guard owner(focusedApp), let focusedRoot = element(focusedApp, kAXFocusedWindowAttribute),
+              CFEqual(focusedRoot, root), rowPopupVisibleWindowsMatch(context),
+              let rootID = UInt32(context.opener.origin_window_id.dropFirst("window-".count)) else { return false }
+        let popupReader = NativeBindingReader(pid: pid, bundle: bundle, windowID: rootID,
+            window: root, deadline: deadline, allowedRoles: [kAXPopUpButtonRole])
+        let menuReader = NativeBindingReader(pid: pid, bundle: bundle, windowID: rootID,
+            window: root, deadline: deadline, allowedRoles: [kAXMenuRole, kAXMenuItemRole])
+        guard popupReader.readRowPopup(opener, expected: context.opener.popup_fingerprint)
+                == context.opener.popup_fingerprint,
+              let actualMenu = menuReader.readMenuElement(menu),
+              NativeDeviceContextFingerprint(app: actualMenu.app, app_pid: actualMenu.app_pid,
+                  window_id: actualMenu.window_id, ancestor_roles: actualMenu.ancestor_roles,
+                  group: actualMenu.group, role: actualMenu.role, subrole: actualMenu.subrole,
+                  label: actualMenu.label, sibling_index: actualMenu.sibling_index,
+                  frame: actualMenu.frame).matchesRowPopupFingerprint(context.menu_fingerprint,
+                      nearestScrollContainer: nil),
+              let actualItem = menuReader.readMenuElement(item),
+              NativeDeviceContextFingerprint(app: actualItem.app, app_pid: actualItem.app_pid,
+                  window_id: actualItem.window_id, ancestor_roles: actualItem.ancestor_roles,
+                  group: actualItem.group, role: actualItem.role, subrole: actualItem.subrole,
+                  label: actualItem.label, sibling_index: actualItem.sibling_index,
+                  frame: actualItem.frame).matchesRowPopupFingerprint(request.original_proof.fingerprint,
+                      nearestScrollContainer: nil),
+              rowPopupMenuChildrenMatch(menu, reader: menuReader,
+                  expected: items, menuFrame: context.menu_frame),
+              owner(item), monotonicMS() < deadline else { return false }
+        var actions: CFArray?
+        guard AXUIElementCopyActionNames(item, &actions) == .success,
+              let names = actions as? [String], names.count <= 16,
+              names.contains(kAXPressAction), monotonicMS() < deadline else { return false }
+        return true
+    }
+
+    private func rowPopupVisibleWindowsMatch(_ context: NativeRowPopupMenuContext) -> Bool {
+        guard let windows = windows(),
+              let rootID = UInt32(context.opener.origin_window_id.dropFirst("window-".count)) else { return false }
+        let roots = windows.filter {
+            ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0
+                && ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == rootID
+                && windowFrame($0) == context.opener.origin_window_frame
+        }
+        let menus = windows.filter {
+            ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 101
+                && (($0[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0) > 0
+        }
+        guard roots.count == 1, menus.count == 1,
+              (menus[0][kCGWindowNumber as String] as? NSNumber)?.uint32Value == context.drawing_window.window_id,
+              windowFrame(menus[0]) == context.menu_frame else { return false }
+        return true
+    }
+
+    private func rowPopupMenuChildrenMatch(_ menu: AXUIElement,
+                                           reader: NativeBindingReader,
+                                           expected: [NativeDeviceContextRowPopupMenuItem],
+                                           menuFrame: HitRect) -> Bool {
+        guard let children = children(menu, maximum: 16), children.count == expected.count else { return false }
+        for (element, wanted) in zip(children, expected) {
+            guard owner(element),
+                  attribute(element, kAXRoleAttribute) as? String == kAXMenuItemRole,
+                  let current = reader.readMenuElement(element),
+                  let frame = self.frame(element),
+                  current.label == wanted.label, current.frame == wanted.frame.rounded,
+                  current.role == wanted.fingerprint.role,
+                  current.subrole == wanted.fingerprint.subrole,
+                  current.group == wanted.fingerprint.group,
+                  current.ancestor_roles == wanted.fingerprint.ancestor_roles,
+                  current.app == wanted.fingerprint.app,
+                  current.app_pid == wanted.fingerprint.app_pid,
+                  current.window_id == wanted.fingerprint.window_id,
+                  current.sibling_index == wanted.fingerprint.sibling_index,
+                  frame.matches(wanted.frame), wanted.direct_child, wanted.in_view,
+                  frame.rect.intersects(menuFrame.rect),
+                  ((attribute(element, kAXEnabledAttribute) as? NSNumber)?.boolValue ?? false) == wanted.enabled else {
+                return false
+            }
+        }
+        return true
+    }
     func match(item: AXUIElement, menu: AXUIElement, opener: AXUIElement, root: AXUIElement,
                request: NativeProbe, context: NativeMenuContext, system: AXUIElement) -> Bool {
         guard owner(item), owner(menu), owner(opener), owner(root),
@@ -362,6 +469,63 @@ func diagnosticMenuHitTest(_ ticket: NativeProbeTicket, epoch: UInt64,
           monotonicMS() < deadline else { return refusal("menu relation changed during final query") }
     onMatched?(final)
     var response = refusal("level-one menu relation and complete fingerprints matched; no input authorization", outcome: "matched")
+    response.binding_digest = request.binding_digest
+    return response
+}
+
+/// Independent current menu proof for the typed LIST-04 row Status editor.
+/// It does not opt into the generic menu scope or its opener policy.
+func diagnosticRowPopupMenuHitTest(_ ticket: NativeProbeTicket, epoch: UInt64,
+                                   onMatched: ((AXUIElement) -> Void)? = nil) -> HitResponse {
+    let request = ticket.request
+    func refusal(_ reason: String, outcome: String = "context_unresolved") -> HitResponse {
+        HitResponse(session_epoch: epoch, request_id: request.request_id, outcome: outcome, reason: reason)
+    }
+    guard request.valid, request.action == "ax_menu_press",
+          request.purpose == "row_popup_edit_choice", AXIsProcessTrusted(),
+          case .item(let context, _) = request.current_proof.row_popup_scope,
+          case .choice(_, let menuFrame, let drawing, let expectedItems)? = request.context_witness.rowPopupEdit?.stage,
+          context.menu_frame == menuFrame, context.drawing_window == drawing,
+          let hit = request.rowPopupHit,
+          let app = NSRunningApplication(processIdentifier: hit.pid), !app.isTerminated,
+          app.bundleIdentifier == hit.bundle_id,
+          DeviceProcessStamp.read(hit.pid) == context.opener.process.stamp else {
+        return refusal("row popup menu source or process context unavailable")
+    }
+    guard request.x == request.original_proof.display_frame.x + request.original_proof.display_frame.width / 2,
+          request.y == request.original_proof.display_frame.y + request.original_proof.display_frame.height / 2 else {
+        return refusal("row popup menu point is not the authorized item center", outcome: "rejected")
+    }
+    let deadline = min(ticket.deadline, monotonicMS() + 150)
+    let reader = NativeMenuRelationReader(pid: hit.pid, bundle: hit.bundle_id, deadline: deadline)
+    let system = AXUIElementCreateSystemWide()
+    guard AXUIElementSetMessagingTimeout(system, 0.025) == .success else {
+        return refusal("row popup menu query timeout unavailable")
+    }
+    func matchedItem() -> (item: AXUIElement, menu: AXUIElement, opener: AXUIElement, root: AXUIElement)? {
+        guard monotonicMS() < deadline else { return nil }
+        var raw: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(request.x), Float(request.y), &raw) == .success,
+              let item = raw, reader.owner(item),
+              let menu = reader.element(item, kAXParentAttribute),
+              let opener = reader.element(menu, kAXParentAttribute),
+              let root = reader.element(item, kAXTopLevelUIElementAttribute),
+              reader.rowPopupMatch(item: item, menu: menu, opener: opener, root: root,
+                  request: request, context: context, items: expectedItems, system: system) else { return nil }
+        return (item, menu, opener, root)
+    }
+    guard let initial = matchedItem(), monotonicMS() < deadline else {
+        return refusal("row popup menu item, popup, or drawing-window relation changed")
+    }
+    guard let final = matchedItem(), CFEqual(final.item, initial.item),
+          CFEqual(final.menu, initial.menu), CFEqual(final.opener, initial.opener),
+          CFEqual(final.root, initial.root),
+          DeviceProcessStamp.read(hit.pid) == context.opener.process.stamp,
+          AXIsProcessTrusted(), !app.isTerminated, monotonicMS() < deadline else {
+        return refusal("row popup menu relation changed during final query")
+    }
+    onMatched?(final.item)
+    var response = refusal("exact anchored row popup item matched; no input authorized", outcome: "matched")
     response.binding_digest = request.binding_digest
     return response
 }

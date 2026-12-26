@@ -11,8 +11,8 @@ use interaction_contracts::desktop::ids::{DecisionId, RootTaskId};
 use interaction_contracts::desktop::operator::{OperatorCommand, RunMode, StopStatus};
 use interaction_contracts::desktop::task::{GoalSpec, RootState};
 
-use super::{Engine, EngineError, RootRun};
-use crate::execution::{DeviceCommand, Expect};
+use super::{Engine, EngineError, Input, RootRun};
+use crate::execution::{DeviceCommand, DeviceNotice, Expect};
 use crate::memory::Memory;
 use crate::ports::DecisionLifecycle;
 use crate::tasks::{ConfirmOutcome, StopDirective, TaskError};
@@ -45,6 +45,30 @@ impl Engine {
                 allowed_scope,
                 profile,
             } => self.start_frozen_task(&objective, allowed_scope, profile),
+            OperatorCommand::CreateFrozenRowTask {
+                objective,
+                allowed_row_scope,
+                profile,
+            } => self.start_frozen_row_task(&objective, allowed_row_scope, profile),
+            OperatorCommand::CreateFrozenRowEditTask {
+                objective,
+                allowed_row_edit_scope,
+                profile,
+            } => self.start_frozen_row_edit_task(&objective, allowed_row_edit_scope, profile),
+            OperatorCommand::CreateFrozenModalTask {
+                objective,
+                allowed_modal_scope,
+                profile,
+            } => self.start_frozen_modal_task(&objective, allowed_modal_scope, profile),
+            OperatorCommand::CreateFrozenOwnedDocumentTask {
+                objective,
+                allowed_owned_document_scope,
+                profile,
+            } => self.start_frozen_owned_document_task(
+                &objective,
+                allowed_owned_document_scope,
+                profile,
+            ),
             OperatorCommand::ConfirmGoal {
                 confirmation_id,
                 approved,
@@ -130,6 +154,14 @@ impl Engine {
                 "the goal has no environment pack".into(),
             ))
         })?;
+        let original_browser_scope = if goal.execution_domain
+            == interaction_contracts::desktop::domain::ExecutionDomain::HeadlessBrowser
+            && goal.browser_page_profile == self.cfg.browser_page_profile
+        {
+            self.state.browser_scope().cloned()
+        } else {
+            None
+        };
         let frozen_ms = active.row.frozen_ms.unwrap_or(self.now_ms);
         if goal.execution_domain
             == interaction_contracts::desktop::domain::ExecutionDomain::BackgroundAx
@@ -154,6 +186,7 @@ impl Engine {
             window_activated: false,
             keyboard_result_context: None,
             verification: Verification::new(frozen_ms),
+            original_browser_scope,
             goal,
             pack,
             grant,
@@ -276,6 +309,12 @@ impl Engine {
     /// Forget every request that belonged to the root that is ending.
     pub(super) fn abandon_work(&mut self) -> Result<(), EngineError> {
         self.cancel_computer_lane("the root's current work was abandoned");
+        if let Some(runtime) = self.owned_first_save.as_mut() {
+            // Pause, Stop, and root replacement invalidate any unsent grant.
+            // Consumed stages are terminal and cannot be replayed.
+            runtime.state.terminate();
+            runtime.terminal = true;
+        }
         if let Some(cancel) = self
             .decisions
             .close(&mut self.storage, DecisionLifecycle::Superseded)?
@@ -283,10 +322,11 @@ impl Engine {
             self.emit(super::Output::CancelDecision(cancel));
         }
         if let Some(request) = self.planning.cancel() {
-            self.emit(super::Output::CancelPlan(request));
+            self.emit(super::Output::CancelPlan(Box::new(request)));
         }
         if let Some(run) = self.run.as_mut() {
             run.wait = None;
+            run.verification.revoke_modal_action_input();
         }
         self.end_attempt_cancelled()
     }
@@ -368,12 +408,16 @@ impl Engine {
             self.note("the resume names another task; it was ignored");
             return Ok(());
         }
-        if active.row.goal.as_ref().is_some_and(|goal| {
+        let browser_root = active.row.goal.as_ref().is_some_and(|goal| {
             goal.execution_domain
                 == interaction_contracts::desktop::domain::ExecutionDomain::HeadlessBrowser
-        }) {
+        });
+        if browser_root
+            && (!self.browser_preproof_scope_matches(root, false)
+                || !self.browser_resume_stop_latch_is_clear())
+        {
             self.note(
-                "the browser page scope is single-use; cancel this root, start a fresh browser session, and create a new task",
+                "the browser task cannot resume without its original pre-proof page scope and a confirmed Stop release",
             );
             return Ok(());
         }
@@ -396,14 +440,170 @@ impl Engine {
             RootState::NeedsRevalidation => {
                 self.clear_computer_block();
                 self.clear_confirmed_stop();
+                if browser_root {
+                    self.require_fresh_browser_read_after(self.now_ms);
+                }
                 if let Some(run) = self.run.as_mut() {
                     run.resume_authorized = true;
+                    run.revalidate_floor = None;
                 }
                 self.note("the operator resumed the task; it is being revalidated");
             }
             _ => self.note("the task is not paused"),
         }
         Ok(())
+    }
+
+    /// Keep a fixed browser Source scope across a pause or explicit resume
+    /// only when it is still the exact scope captured for this Root, and no
+    /// attempt, input, or unknown receipt has ever existed.
+    pub(super) fn browser_preproof_scope_matches(
+        &self,
+        root: &RootTaskId,
+        allow_active_state: bool,
+    ) -> bool {
+        let Some(active) = self.tasks.active() else {
+            return false;
+        };
+        let Some(run) = self.run.as_ref() else {
+            return false;
+        };
+        let Some(original_scope) = run.original_browser_scope.as_ref() else {
+            return false;
+        };
+        let Some(current_scope) = self.state.browser_scope() else {
+            return false;
+        };
+        let Some(profile) = run.goal.browser_page_profile else {
+            return false;
+        };
+        let state_is_allowed = if allow_active_state {
+            matches!(
+                active.row.state,
+                RootState::Running
+                    | RootState::WaitingEvidence
+                    | RootState::WaitingPlan
+                    | RootState::NeedsInput
+                    | RootState::Pausing
+            )
+        } else {
+            matches!(
+                active.row.state,
+                RootState::Suspended | RootState::NeedsRevalidation
+            )
+        };
+        let identity_matches = self.device.identity().is_some_and(|identity| {
+            identity.session_epoch == original_scope.context.session_epoch
+                && identity.surface.id == original_scope.context.page_target_id
+                && identity.surface.epoch == original_scope.context.session_epoch
+                && identity.clock_domain == original_scope.clock_domain
+        });
+        active.row.root_id.as_str() == root.as_str()
+            && state_is_allowed
+            && run.goal.execution_domain
+                == interaction_contracts::desktop::domain::ExecutionDomain::HeadlessBrowser
+            && self.cfg.browser_page_profile == Some(profile)
+            && run.goal.scope.app == profile.app()
+            && run.goal.target.semantic_target.as_str() == profile.semantic_target()
+            && active
+                .row
+                .deadline_ms
+                .is_some_and(|deadline| self.now_ms < deadline)
+            && original_scope == current_scope
+            && identity_matches
+            && run.attempt.is_none()
+            && run.last_attempt.is_none()
+            && run.reconcile.is_empty()
+            && run.reconciling.is_none()
+            && run.reconciled_input.is_empty()
+            && self
+                .tasks
+                .attempts(&self.storage)
+                .is_ok_and(|attempts| attempts.is_empty())
+    }
+
+    /// Browser pause/resume acknowledgements are part of the same explicit
+    /// lifecycle. Keep the scope only for this Root's original pre-proof page;
+    /// all other stop events still retire it.
+    pub(super) fn browser_scope_preservable_for_lifecycle(&self, input: &Input) -> bool {
+        use interaction_contracts::desktop::device::DeviceEventKind;
+        use interaction_contracts::desktop::device::{StopDisposition, StopScope, StopSource};
+
+        let root_scope_matches = |scope: &StopScope, allow_active_state: bool| {
+            let StopScope::Root { root_id } = scope else {
+                return false;
+            };
+            self.tasks.active().is_some_and(|active| {
+                active.row.root_id.as_str() == root_id
+                    && self.browser_preproof_scope_matches(&active.row.root_id, allow_active_state)
+            })
+        };
+
+        match input {
+            Input::Operator(command) => match command.as_ref() {
+                interaction_contracts::desktop::operator::OperatorCommand::PauseTask {
+                    root_task_id,
+                } => self.browser_preproof_scope_matches(root_task_id, true),
+                interaction_contracts::desktop::operator::OperatorCommand::ResumeTask {
+                    root_task_id,
+                } => self.browser_preproof_scope_matches(root_task_id, false),
+                _ => false,
+            },
+            Input::Device {
+                corr,
+                reply: crate::execution::DeviceReply::Stopped(ack),
+            } => {
+                self.device.expected_reply(*corr) == Some(&Expect::Stop)
+                    && ack.disposition == StopDisposition::Pause
+                    && ack.source == StopSource::Host
+                    && matches!(
+                        ack.cleanup,
+                        ReleaseStatus::Released | ReleaseStatus::NotNeeded
+                    )
+                    && (root_scope_matches(&ack.scope, true)
+                        || root_scope_matches(&ack.scope, false))
+            }
+            Input::DeviceNotice(DeviceNotice::Event(
+                interaction_contracts::desktop::device::DeviceEvent {
+                    event: DeviceEventKind::Stopped { ack },
+                    ..
+                },
+            )) if ack.disposition == StopDisposition::Pause
+                && ack.source == StopSource::Host
+                && matches!(
+                    ack.cleanup,
+                    ReleaseStatus::Released | ReleaseStatus::NotNeeded
+                ) =>
+            {
+                root_scope_matches(&ack.scope, true) || root_scope_matches(&ack.scope, false)
+            }
+            Input::Device {
+                corr,
+                reply: crate::execution::DeviceReply::Resumed(_),
+            } => {
+                self.device.expected_reply(*corr) == Some(&Expect::Resume)
+                    && self.tasks.active().is_some_and(|active| {
+                        self.browser_preproof_scope_matches(&active.row.root_id, false)
+                    })
+            }
+            Input::DeviceNotice(DeviceNotice::Event(
+                interaction_contracts::desktop::device::DeviceEvent {
+                    event: DeviceEventKind::Resumed { scope },
+                    ..
+                },
+            )) => root_scope_matches(scope, false),
+            _ => false,
+        }
+    }
+
+    pub(super) fn browser_resume_stop_latch_is_clear(&self) -> bool {
+        matches!(
+            self.stop_status,
+            StopStatus::NotStopped | StopStatus::StoppedConfirmed
+        ) && matches!(
+            self.cleanup,
+            ReleaseStatus::Released | ReleaseStatus::NotNeeded
+        ) && !self.device.behind_on_stops()
     }
 }
 
@@ -418,14 +618,20 @@ fn mode_name(mode: RunMode) -> &'static str {
 #[cfg(test)]
 mod browser_resume_tests {
     use super::*;
-    use crate::engine::{EngineConfig, Input, Output};
+    use crate::engine::{DeviceReply, EngineConfig, Input, Output};
     use crate::environment::pack::AppPack;
+    use crate::execution::{DeviceCommand, Expect};
     use crate::infrastructure::storage::Storage;
     use crate::tasks::TaskConfig;
     use crate::tasks::store::TaskStore;
-    use interaction_contracts::desktop::browser::BrowserPageProfile;
+    use interaction_contracts::desktop::browser::{
+        BrowserObservedBool, BrowserObservedTextInput, BrowserPageNode, BrowserPageProfile,
+        BrowserPageSnapshot, BrowserReadScope, BrowserSourceControl, BrowserTargetContext,
+        BrowserTextInputKind, browser_target_context_hash,
+    };
     use interaction_contracts::desktop::device::{
-        BackendKind, CapabilityState, ExecutionDomainCapability,
+        BackendKind, CapabilityState, ExecutionDomainCapability, ReleaseStatus, ResumeAck, StopAck,
+        StopDisposition, StopScope, StopSource, SurfaceRef,
     };
     use interaction_contracts::desktop::domain::{DomainAction, ExecutionDomain};
     use interaction_contracts::desktop::effect::EffectClass;
@@ -435,10 +641,16 @@ mod browser_resume_tests {
         ConfirmationScope, ExpectedValue, RootState, TargetSpec,
     };
 
-    const TASK_TEXT: &str = "Enable browser fixture checkbox";
+    const BROWSER_CLOCK: &str = "headless/1/wall";
+    const BROWSER_PAGE: &str = "owned-page-target";
 
     fn headless_manifest() -> interaction_contracts::desktop::device::CapabilityManifest {
         let mut manifest = interaction_contracts::desktop::samples::manifest();
+        manifest.identity.surface = SurfaceRef {
+            id: BROWSER_PAGE.into(),
+            epoch: 1,
+        };
+        manifest.identity.clock_domain = BROWSER_CLOCK.into();
         manifest.backend = BackendKind::HeadlessBrowser;
         manifest.execution_domain = ExecutionDomain::HeadlessBrowser;
         manifest.human_input = CapabilityState::Unavailable;
@@ -455,11 +667,81 @@ mod browser_resume_tests {
         manifest
     }
 
-    fn browser_root(
-        needs_revalidation: bool,
-        retain_unknown_reconcile: bool,
-    ) -> (Engine, RootTaskId) {
-        let profile = BrowserPageProfile::FixtureBackgroundOption;
+    fn browser_scope(generation: u64, issued_ms: u64) -> BrowserReadScope {
+        BrowserReadScope {
+            scope_id: format!("00000000-0000-4000-8000-{generation:012x}"),
+            generation,
+            context: BrowserTargetContext {
+                browser_session_id: "owned-session-1".into(),
+                browser_context_id: "owned-context-1".into(),
+                page_target_id: BROWSER_PAGE.into(),
+                cdp_session_id: "owned-cdp-1".into(),
+                frame_id: "owned-frame-1".into(),
+                document_loader_id: "owned-document-1".into(),
+                fixture_file_url: "file:///tmp/fixtures/headless/readonly-page.html".into(),
+                session_epoch: 1,
+            },
+            clock_domain: BROWSER_CLOCK.into(),
+            issued_ms,
+        }
+    }
+
+    fn browser_snapshot(
+        profile: BrowserPageProfile,
+        sequence: u64,
+        snapshot_id: &str,
+        observed_ms: u64,
+        read_finished_ms: u64,
+        context: BrowserTargetContext,
+    ) -> BrowserPageSnapshot {
+        let target_node = BrowserPageNode {
+            ax_node_id: "target".into(),
+            backend_dom_node_id: Some(2),
+            parent_ax_node_id: Some("root".into()),
+            child_ax_node_ids: vec![],
+            ignored: false,
+            role: Some(profile.role().into()),
+            name: Some(profile.label().into()),
+            disabled: BrowserObservedBool::False,
+            checked: if profile.is_text_input() {
+                BrowserObservedBool::Unknown
+            } else {
+                BrowserObservedBool::False
+            },
+            text_input: profile.is_text_input().then_some(BrowserObservedTextInput {
+                kind: BrowserTextInputKind::InputText,
+                value: String::new(),
+                read_only: false,
+            }),
+        };
+        BrowserPageSnapshot {
+            snapshot_id: snapshot_id.into(),
+            source_sequence: sequence,
+            observed_ms,
+            read_finished_ms,
+            clock_domain: BROWSER_CLOCK.into(),
+            target_context_hash: browser_target_context_hash(&context).unwrap(),
+            context,
+            root_ax_node_id: "root".into(),
+            nodes: vec![
+                BrowserPageNode {
+                    ax_node_id: "root".into(),
+                    backend_dom_node_id: Some(1),
+                    parent_ax_node_id: None,
+                    child_ax_node_ids: vec!["target".into()],
+                    ignored: false,
+                    role: Some("rootWebArea".into()),
+                    name: Some("Read-only fixture".into()),
+                    disabled: BrowserObservedBool::Unknown,
+                    checked: BrowserObservedBool::Unknown,
+                    text_input: None,
+                },
+                target_node,
+            ],
+        }
+    }
+
+    fn browser_root(profile: BrowserPageProfile) -> (Engine, RootTaskId) {
         let mut tasks = TaskConfig::new(vec![AppPack::browser_fixture()]);
         tasks.default_budget.max_observations = 1;
         let mut config = EngineConfig::new(tasks);
@@ -467,11 +749,43 @@ mod browser_resume_tests {
         config.initial_mode = RunMode::Execute;
         config.refresh_timeout_ms = 5;
         let mut engine = Engine::new(config, Storage::open_in_memory().unwrap());
-        engine.device.install_manifest(headless_manifest());
+        let manifest = headless_manifest();
+        engine.state.set_identity(&manifest.identity, false);
+        engine.device.install_manifest(manifest);
+        let scope = browser_scope(1, 1);
+        engine
+            .control_browser_source(
+                1,
+                BrowserSourceControl::Install {
+                    scope: Box::new(scope.clone()),
+                },
+            )
+            .unwrap();
+        engine
+            .admit_browser_page(
+                3,
+                browser_snapshot(
+                    profile,
+                    1,
+                    "browser-snapshot-1",
+                    2,
+                    3,
+                    scope.context.clone(),
+                ),
+            )
+            .unwrap();
 
         let root = match engine
             .tasks
-            .create_root(&mut engine.storage, 0, TASK_TEXT)
+            .create_root(
+                &mut engine.storage,
+                0,
+                if profile.is_text_input() {
+                    "Set browser fixture text entry"
+                } else {
+                    "Enable browser fixture checkbox"
+                },
+            )
             .unwrap()
         {
             crate::tasks::CreateOutcome::Started(root) => root,
@@ -488,7 +802,13 @@ mod browser_resume_tests {
                 group: None,
                 role_hint: Some(profile.role().into()),
             },
-            desired: ExpectedValue::Bool { value: true },
+            desired: if profile.is_text_input() {
+                ExpectedValue::Text {
+                    value: "resume text".into(),
+                }
+            } else {
+                ExpectedValue::Bool { value: true }
+            },
             confirmation_scope: ConfirmationScope::CurrentUi,
             max_effect_class: EffectClass::ReversibleEdit,
         };
@@ -530,98 +850,399 @@ mod browser_resume_tests {
             .tasks
             .admission_passed(&mut engine.storage, 3)
             .unwrap();
-        engine
-            .tasks
-            .pause_requested(&mut engine.storage, 4)
-            .unwrap();
-        engine
-            .tasks
-            .suspend_unconfirmed(&mut engine.storage, 5)
-            .unwrap();
-        if needs_revalidation {
-            engine
-                .tasks
-                .resume_requested(&mut engine.storage, 6)
-                .unwrap();
-        }
         engine.begin_run(*goal, grant).unwrap();
-        let run = engine.run.as_mut().unwrap();
-        run.registered = true;
-        if retain_unknown_reconcile {
-            run.reconcile.push((
-                AttemptId::new("unknown-browser-attempt").unwrap(),
-                "unknown-browser-intent".into(),
-            ));
-        }
+        engine.run.as_mut().unwrap().registered = true;
         (engine, root)
     }
 
-    fn no_browser_or_native_refresh(outputs: &[Output]) -> bool {
-        outputs.iter().all(|output| {
-            !matches!(output, Output::BrowserRefresh(_)) && !matches!(output, Output::Source { .. })
-        })
+    fn output_corr_for(
+        outputs: &[Output],
+        matches_command: impl Fn(&DeviceCommand) -> bool,
+    ) -> u64 {
+        outputs
+            .iter()
+            .find_map(|output| match output {
+                Output::Device { corr, command } if matches_command(command) => Some(*corr),
+                _ => None,
+            })
+            .expect("expected correlated device command")
     }
 
-    #[test]
-    fn browser_root_resume_is_rejected_without_refresh_or_observation_budget_spend() {
-        let (mut engine, root) = browser_root(true, false);
-        let before = TaskStore::load_budget(engine.storage().read(), root.as_str()).unwrap();
-        assert_eq!(before.observations, 0);
-        assert_eq!(engine.root_state(), Some(RootState::NeedsRevalidation));
-
+    fn pause_browser_root(engine: &mut Engine, root: &RootTaskId, now_ms: u64) {
         let outputs = engine.handle(
-            10,
-            Input::Operator(OperatorCommand::ResumeTask {
+            now_ms,
+            Input::operator(OperatorCommand::PauseTask {
                 root_task_id: root.clone(),
             }),
         );
-        assert!(no_browser_or_native_refresh(&outputs));
-        assert_eq!(engine.root_state(), Some(RootState::NeedsRevalidation));
-        assert!(!engine.run.as_ref().unwrap().resume_authorized);
-        assert!(engine.run.as_ref().unwrap().wait.is_none());
+        let corr = output_corr_for(
+            &outputs,
+            |command| matches!(command, DeviceCommand::Stop(stop) if stop.disposition == StopDisposition::Pause),
+        );
+        engine.handle(
+            now_ms + 1,
+            Input::Device {
+                corr,
+                reply: DeviceReply::Stopped(StopAck {
+                    stop_seq: 1,
+                    stop_floor: 0,
+                    scope: StopScope::Root {
+                        root_id: root.as_str().into(),
+                    },
+                    disposition: StopDisposition::Pause,
+                    source: StopSource::Host,
+                    revoked_permits: 0,
+                    cleanup: ReleaseStatus::Released,
+                    at_ms: now_ms + 1,
+                }),
+            },
+        );
+        assert_eq!(engine.root_state(), Some(RootState::Suspended));
+    }
 
-        for now_ms in [20, 100, 1_000, 5_000] {
-            let tick = engine.handle(now_ms, Input::Tick);
-            assert!(no_browser_or_native_refresh(&tick));
+    fn resume_browser_root(engine: &mut Engine, root: &RootTaskId, now_ms: u64) {
+        let outputs = engine.handle(
+            now_ms,
+            Input::operator(OperatorCommand::ResumeTask {
+                root_task_id: root.clone(),
+            }),
+        );
+        let corr = output_corr_for(&outputs, |command| {
+            matches!(command, DeviceCommand::Resume(_))
+        });
+        engine.handle(
+            now_ms + 1,
+            Input::Device {
+                corr,
+                reply: DeviceReply::Resumed(ResumeAck {
+                    resumed: true,
+                    reason: None,
+                }),
+            },
+        );
+    }
+
+    fn host_pause_ack(root: &RootTaskId, at_ms: u64) -> StopAck {
+        StopAck {
+            stop_seq: 1,
+            stop_floor: 0,
+            scope: StopScope::Root {
+                root_id: root.as_str().into(),
+            },
+            disposition: StopDisposition::Pause,
+            source: StopSource::Host,
+            revoked_permits: 0,
+            cleanup: ReleaseStatus::Released,
+            at_ms,
         }
-        let after = TaskStore::load_budget(engine.storage().read(), root.as_str()).unwrap();
-        assert_eq!(after.observations, before.observations);
+    }
+
+    #[test]
+    fn fixed_browser_profiles_resume_only_from_fresh_same_scope_reads() {
+        for profile in [
+            BrowserPageProfile::FixtureBackgroundOption,
+            BrowserPageProfile::FixtureTextInput,
+        ] {
+            let (mut engine, root) = browser_root(profile);
+            let original_scope = engine.state.browser_scope().unwrap().clone();
+            let original_row = engine.tasks.active().unwrap().row.clone();
+            let budget_before =
+                TaskStore::load_budget(engine.storage().read(), root.as_str()).unwrap();
+
+            pause_browser_root(&mut engine, &root, 4);
+            assert_eq!(engine.state.browser_scope(), Some(&original_scope));
+            resume_browser_root(&mut engine, &root, 10);
+            assert_eq!(engine.root_state(), Some(RootState::NeedsRevalidation));
+            assert!(!engine.browser_revalidation_source_ready(11));
+
+            // A read whose start is not strictly after ResumeAck cannot
+            // revalidate the root, even if it belongs to the right document.
+            assert!(
+                engine
+                    .admit_browser_page(
+                        12,
+                        browser_snapshot(
+                            profile,
+                            2,
+                            "browser-snapshot-prefloor",
+                            11,
+                            12,
+                            original_scope.context.clone(),
+                        ),
+                    )
+                    .is_err()
+            );
+            assert!(!engine.step_revalidating().unwrap());
+            assert_eq!(engine.root_state(), Some(RootState::NeedsRevalidation));
+
+            let mut incomplete = browser_snapshot(
+                profile,
+                2,
+                "browser-snapshot-incomplete",
+                12,
+                13,
+                original_scope.context.clone(),
+            );
+            incomplete.nodes.pop();
+            assert!(engine.admit_browser_page(13, incomplete).is_err());
+            assert!(!engine.browser_revalidation_source_ready(11));
+
+            engine
+                .admit_browser_page(
+                    15,
+                    browser_snapshot(
+                        profile,
+                        2,
+                        "browser-snapshot-fresh",
+                        14,
+                        15,
+                        original_scope.context.clone(),
+                    ),
+                )
+                .unwrap();
+            assert!(engine.browser_revalidation_source_ready(11));
+            assert!(engine.step_revalidating().unwrap());
+            assert_eq!(engine.root_state(), Some(RootState::Running));
+            let resumed_row = &engine.tasks.active().unwrap().row;
+            assert_eq!(resumed_row.root_id, original_row.root_id);
+            assert_eq!(resumed_row.root_epoch, original_row.root_epoch);
+            assert_eq!(resumed_row.activation_seq, original_row.activation_seq);
+            assert_eq!(resumed_row.task_revision, original_row.task_revision);
+            assert_eq!(resumed_row.deadline_ms, original_row.deadline_ms);
+            assert_eq!(
+                TaskStore::load_budget(engine.storage().read(), root.as_str()).unwrap(),
+                budget_before,
+            );
+            assert!(engine.tasks.attempts(&engine.storage).unwrap().is_empty());
+            assert_eq!(engine.state.browser_scope(), Some(&original_scope));
+        }
+    }
+
+    #[test]
+    fn browser_resume_refuses_input_unknown_receipts_and_an_unconfirmed_stop() {
+        for input_state in ["attempt", "unknown"] {
+            let (mut engine, root) = browser_root(BrowserPageProfile::FixtureBackgroundOption);
+            if input_state == "attempt" {
+                engine.run.as_mut().unwrap().last_attempt = Some((
+                    AttemptId::new("already-submitted-attempt").unwrap(),
+                    Some("already-submitted-intent".into()),
+                ));
+            } else {
+                engine.run.as_mut().unwrap().reconcile.push((
+                    AttemptId::new("unknown-browser-attempt").unwrap(),
+                    "unknown-browser-intent".into(),
+                ));
+            }
+            pause_browser_root(&mut engine, &root, 4);
+            assert!(engine.state.browser_scope().is_none());
+            let outputs = engine.handle(
+                10,
+                Input::operator(OperatorCommand::ResumeTask {
+                    root_task_id: root.clone(),
+                }),
+            );
+            assert!(outputs.iter().all(|output| !matches!(
+                output,
+                Output::Device { command, .. } if matches!(command.as_ref(), DeviceCommand::Resume(_))
+            )));
+            assert_eq!(engine.root_state(), Some(RootState::Suspended));
+            assert!(!engine.run.as_ref().unwrap().resume_authorized);
+        }
+
+        let (mut engine, root) = browser_root(BrowserPageProfile::FixtureBackgroundOption);
+        pause_browser_root(&mut engine, &root, 4);
+        engine.stop_status = StopStatus::StopUnconfirmed;
+        engine.cleanup = ReleaseStatus::Unknown;
+        let outputs = engine.handle(
+            10,
+            Input::operator(OperatorCommand::ResumeTask { root_task_id: root }),
+        );
+        assert!(outputs.iter().all(|output| !matches!(
+            output,
+            Output::Device { command, .. } if matches!(command.as_ref(), DeviceCommand::Resume(_))
+        )));
+        assert_eq!(engine.stop_status(), StopStatus::StopUnconfirmed);
+        assert_eq!(engine.root_state(), Some(RootState::Suspended));
+        assert!(!engine.run.as_ref().unwrap().resume_authorized);
+    }
+
+    #[test]
+    fn unmatched_browser_lifecycle_replies_retire_the_original_source_scope() {
+        let (mut unknown_stop, root) = browser_root(BrowserPageProfile::FixtureBackgroundOption);
+        assert!(unknown_stop.state.browser_scope().is_some());
+        unknown_stop.handle(
+            4,
+            Input::Device {
+                corr: u64::MAX,
+                reply: DeviceReply::Stopped(host_pause_ack(&root, 4)),
+            },
+        );
+        assert!(unknown_stop.state.browser_scope().is_none());
+        assert_eq!(unknown_stop.root_state(), Some(RootState::WaitingEvidence));
+
+        let (mut wrong_stop, root) = browser_root(BrowserPageProfile::FixtureBackgroundOption);
+        let wrong_stop_corr = wrong_stop.device.send(4, Expect::Register);
+        wrong_stop.handle(
+            5,
+            Input::Device {
+                corr: wrong_stop_corr,
+                reply: DeviceReply::Stopped(host_pause_ack(&root, 5)),
+            },
+        );
+        assert!(wrong_stop.state.browser_scope().is_none());
+        assert_eq!(wrong_stop.root_state(), Some(RootState::WaitingEvidence));
+        assert_eq!(
+            wrong_stop.device.expected_reply(wrong_stop_corr),
+            Some(&Expect::Register)
+        );
+
+        let (mut unknown_resume, root) = browser_root(BrowserPageProfile::FixtureBackgroundOption);
+        pause_browser_root(&mut unknown_resume, &root, 4);
+        assert!(unknown_resume.state.browser_scope().is_some());
+        unknown_resume.handle(
+            10,
+            Input::Device {
+                corr: u64::MAX,
+                reply: DeviceReply::Resumed(ResumeAck {
+                    resumed: true,
+                    reason: None,
+                }),
+            },
+        );
+        assert!(unknown_resume.state.browser_scope().is_none());
+        assert_eq!(unknown_resume.root_state(), Some(RootState::Suspended));
+        assert!(!unknown_resume.run.as_ref().unwrap().resume_authorized);
+
+        let (mut wrong_resume, root) = browser_root(BrowserPageProfile::FixtureBackgroundOption);
+        pause_browser_root(&mut wrong_resume, &root, 4);
+        let wrong_resume_corr = wrong_resume.device.send(10, Expect::Register);
+        wrong_resume.handle(
+            11,
+            Input::Device {
+                corr: wrong_resume_corr,
+                reply: DeviceReply::Resumed(ResumeAck {
+                    resumed: true,
+                    reason: None,
+                }),
+            },
+        );
+        assert!(wrong_resume.state.browser_scope().is_none());
+        assert_eq!(wrong_resume.root_state(), Some(RootState::Suspended));
+        assert!(!wrong_resume.run.as_ref().unwrap().resume_authorized);
+        assert_eq!(
+            wrong_resume.device.expected_reply(wrong_resume_corr),
+            Some(&Expect::Register)
+        );
+    }
+
+    #[test]
+    fn recovered_browser_root_cannot_resume_on_a_newly_installed_scope() {
+        let profile = BrowserPageProfile::FixtureBackgroundOption;
+        let (mut engine, root) = browser_root(profile);
+        let original_context = engine.state.browser_scope().unwrap().context.clone();
+        engine.recover(10);
         assert_eq!(engine.root_state(), Some(RootState::NeedsRevalidation));
         assert!(
             engine
-                .timeline()
-                .all(|entry| !entry.text.contains("observation budget is exhausted"))
+                .run
+                .as_ref()
+                .unwrap()
+                .original_browser_scope
+                .is_none()
         );
-        assert!(engine.timeline().any(|entry| {
-            entry.text.contains("single-use") && entry.text.contains("fresh browser session")
-        }));
-    }
 
-    #[test]
-    fn rejected_browser_resume_keeps_unknown_receipt_reconciliation_queued() {
-        let (mut engine, root) = browser_root(true, true);
+        // Even a matching-looking fresh fixture context cannot be asserted as
+        // the original Root context after the in-memory provenance was lost.
+        let replacement = browser_scope(2, 11);
+        assert_eq!(replacement.context, original_context);
+        engine
+            .control_browser_source(
+                11,
+                BrowserSourceControl::Install {
+                    scope: Box::new(replacement.clone()),
+                },
+            )
+            .unwrap();
+        engine
+            .admit_browser_page(
+                13,
+                browser_snapshot(
+                    profile,
+                    1,
+                    "replacement-browser-snapshot",
+                    12,
+                    13,
+                    replacement.context,
+                ),
+            )
+            .unwrap();
         let outputs = engine.handle(
-            10,
-            Input::Operator(OperatorCommand::ResumeTask { root_task_id: root }),
+            14,
+            Input::operator(OperatorCommand::ResumeTask { root_task_id: root }),
         );
-        assert!(no_browser_or_native_refresh(&outputs));
-        let run = engine.run.as_ref().unwrap();
-        assert_eq!(run.reconcile.len(), 1);
-        assert_eq!(run.reconcile[0].1, "unknown-browser-intent");
-        assert!(run.reconciling.is_none());
-        assert!(!run.resume_authorized);
-    }
-
-    #[test]
-    fn suspended_browser_root_cannot_rebind_its_single_use_scope() {
-        let (mut engine, root) = browser_root(false, false);
-        assert_eq!(engine.root_state(), Some(RootState::Suspended));
-        let outputs = engine.handle(
-            10,
-            Input::Operator(OperatorCommand::ResumeTask { root_task_id: root }),
-        );
-        assert!(no_browser_or_native_refresh(&outputs));
-        assert_eq!(engine.root_state(), Some(RootState::Suspended));
+        assert!(outputs.iter().all(|output| !matches!(
+            output,
+            Output::Device { command, .. } if matches!(command.as_ref(), DeviceCommand::Resume(_))
+        )));
+        assert_eq!(engine.root_state(), Some(RootState::NeedsRevalidation));
         assert!(!engine.run.as_ref().unwrap().resume_authorized);
+    }
+
+    #[test]
+    fn explicitly_cancelled_browser_root_is_terminal_and_cannot_resume() {
+        let (mut engine, root) = browser_root(BrowserPageProfile::FixtureBackgroundOption);
+        pause_browser_root(&mut engine, &root, 4);
+        let outputs = engine.handle(
+            6,
+            Input::operator(OperatorCommand::StopTask {
+                root_task_id: Some(root.clone()),
+            }),
+        );
+        let corr = output_corr_for(
+            &outputs,
+            |command| matches!(command, DeviceCommand::Stop(stop) if stop.disposition == StopDisposition::Cancel),
+        );
+        engine.handle(
+            7,
+            Input::Device {
+                corr,
+                reply: DeviceReply::Stopped(StopAck {
+                    stop_seq: 2,
+                    stop_floor: 1,
+                    scope: StopScope::Root {
+                        root_id: root.as_str().into(),
+                    },
+                    disposition: StopDisposition::Cancel,
+                    source: StopSource::Host,
+                    revoked_permits: 0,
+                    cleanup: ReleaseStatus::Released,
+                    at_ms: 7,
+                }),
+            },
+        );
+        assert_eq!(
+            TaskStore::load_root(engine.storage().read(), root.as_str())
+                .unwrap()
+                .unwrap()
+                .state,
+            RootState::Cancelled,
+        );
+        let outputs = engine.handle(
+            8,
+            Input::operator(OperatorCommand::ResumeTask {
+                root_task_id: root.clone(),
+            }),
+        );
+        assert!(outputs.iter().all(|output| !matches!(
+            output,
+            Output::Device { command, .. } if matches!(command.as_ref(), DeviceCommand::Resume(_))
+        )));
+        assert_eq!(
+            TaskStore::load_root(engine.storage().read(), root.as_str())
+                .unwrap()
+                .unwrap()
+                .state,
+            RootState::Cancelled,
+        );
     }
 }

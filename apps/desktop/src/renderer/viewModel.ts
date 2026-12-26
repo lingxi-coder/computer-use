@@ -157,6 +157,8 @@ function promptOf(projection: UiProjection): Prompt | null {
     const scopedCommit = goal.scoped_commit;
     const allowedScope = goal.allowed_scope;
     const allowedTarget = allowedScope?.targets[0];
+    const allowedRowEditScope = goal.allowed_row_edit_scope;
+    const rowTarget = goal.row ?? allowedRowEditScope?.target;
     const where = allowedTarget?.form
       ? `"${goal.target_label}" in form "${allowedTarget.form}"`
       : goal.group ? `"${goal.target_label}" in ${goal.group}` : `"${goal.target_label}"`;
@@ -184,12 +186,19 @@ function promptOf(projection: UiProjection): Prompt | null {
               'This is the only allowed detour; the task control scope remains unchanged.',
             ]
           : []),
-        ...(goal.row
+        ...(rowTarget
           ? [
-              `Table: ${goal.row.table_scope.scroll_path.map(container => container.label).join(' → ')}`,
-              `Columns: ${goal.row.table_scope.column_headers.join(', ')}`,
-              ...goal.row.conditions.map(condition => `${condition.column_name}: ${valueText(condition.value)}`),
-              'Wanted state: this row is selected.',
+              `Table: ${rowTarget.table_scope.scroll_path.map(container => container.label).join(' → ')}`,
+              `Columns: ${rowTarget.table_scope.column_headers.join(', ')}`,
+              ...rowTarget.conditions.map(condition => `${condition.column_name}: ${valueText(condition.value)}`),
+              ...(allowedRowEditScope
+                ? [
+                    `Editable column: ${allowedRowEditScope.editor}`,
+                    `Requested value: ${allowedRowEditScope.desired}`,
+                    ...(allowedRowEditScope.no_unrelated_rows ? ['Only the named row is in scope.'] : []),
+                    ...(allowedRowEditScope.no_unrelated_controls ? ['No unrelated controls are in scope.'] : []),
+                  ]
+                : ['Wanted state: this row is selected.']),
             ]
           : [`Wanted value: ${valueText(goal.desired)}`]),
         ...scopedCommitLines(scopedCommit),

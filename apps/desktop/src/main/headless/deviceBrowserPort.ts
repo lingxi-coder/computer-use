@@ -23,8 +23,22 @@ import {
 } from './browserControlWire.js';
 import type { BrowserSourceErrorCode } from './browserSource.js';
 
-const CONTROL_PROFILE: BrowserPageProfile = Object.freeze({ kind: 'fixture_background_option' });
 const HELLO_TIMEOUT_MS = 5_000;
+
+function knownProfile(profile: BrowserPageProfile): boolean {
+  return profile.kind === 'fixture_background_option' || profile.kind === 'fixture_text_input';
+}
+
+function submitMatchesProfile(profile: BrowserPageProfile, submit: BrowserControlSubmit): boolean {
+  const binding = submit.intent.evidence.binding;
+  if (profile.kind === 'fixture_background_option') {
+    return submit.intent.action.type === 'set_checkbox' && binding.kind === 'checkbox';
+  }
+  if (profile.kind === 'fixture_text_input') {
+    return submit.intent.action.type === 'set_text' && binding.kind === 'text_input';
+  }
+  return false;
+}
 
 export interface DeviceBrowserActionResource {
   /** The only operation accepted from this authenticated Device channel. */
@@ -56,7 +70,7 @@ function validOptions(options: DeviceBrowserPortOptions): boolean {
     && options.scope.context.session_epoch === options.sessionEpoch
     && options.browserPageProfile !== null && typeof options.browserPageProfile === 'object'
     && Object.keys(options.browserPageProfile).length === 1
-    && options.browserPageProfile.kind === CONTROL_PROFILE.kind
+    && knownProfile(options.browserPageProfile)
     && typeof options.nowMs === 'function'
     && options.resource !== null && options.resource !== undefined
     && typeof options.resource.submit === 'function'
@@ -117,7 +131,7 @@ export class DeviceBrowserPort {
       version: 1,
       token: randomBytes(32).toString('hex'),
       channel_generation: options.channelGeneration,
-      browser_page_profile: CONTROL_PROFILE,
+      browser_page_profile: Object.freeze({ ...options.browserPageProfile }),
       scope: options.scope,
     });
     this.decoder = new BrowserControlFrameDecoder(this.bootstrap);
@@ -220,6 +234,25 @@ export class DeviceBrowserPort {
     }
     this.processingSubmit = true;
     const submit = message.value;
+    if (!submitMatchesProfile(this.bootstrap.browser_page_profile, submit)) {
+      const reply: BrowserControlReply = {
+        version: 1,
+        request_id: submit.request_id,
+        channel_generation: submit.channel_generation,
+        session_epoch: submit.session_epoch,
+        scope_id: submit.scope_id,
+        scope_generation: submit.scope_generation,
+        sequence: submit.sequence,
+        intent_id: submit.intent.intent_id,
+        outcome: 'rejected',
+        submitted_at_ms: null,
+        input_end_ms: null,
+        failure_code: 'source_invalid',
+      };
+      await this.sendReply(reply, submit);
+      this.processingSubmit = false;
+      return;
+    }
     const deadline = submit.authority.reply_deadline_ms;
     let nowMs: number;
     try { nowMs = this.options.nowMs(); }

@@ -16,6 +16,9 @@ pub mod config;
 pub mod model_bootstrap;
 mod native_reference;
 pub mod owned_document_bootstrap;
+pub mod owned_first_save_bootstrap;
+pub mod owned_untitled_document_bootstrap;
+pub mod owned_first_save_control;
 mod owned_reference;
 mod owned_revisit_control;
 pub mod shell;
@@ -29,3 +32,6 @@ pub use config::HostConfig;
 pub fn open_owned_revisit_control_fd3() -> Result<std::os::unix::net::UnixStream, String> {
     owned_revisit_control::open_inherited_fd3()
 }
+
+#[doc(hidden)]
+pub use owned_first_save_control::open_inherited_fd3 as open_owned_first_save_control_fd3;

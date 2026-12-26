@@ -6,13 +6,23 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
+use interaction_contracts::desktop::binding::{BindingProofScope, RowPopupAnchor};
 use interaction_contracts::desktop::device::SurfaceRef;
 use interaction_contracts::desktop::ids::RequestId;
+use interaction_contracts::desktop::modal::{
+    ModalCompletionResult, ModalMenuAnchor, ModalSourceMenuStage,
+};
 use interaction_contracts::desktop::owned_document::OwnedDocumentReceiverEvidence;
+use interaction_contracts::desktop::owned_first_save::{
+    OwnedFirstSaveSavedDocumentProof, OwnedFirstSaveScope, OwnedFirstSaveSourceEvent,
+    OwnedFirstSaveSourceProof, OwnedFirstSaveStage,
+};
+use interaction_contracts::desktop::owned_untitled_document::OwnedUntitledDocumentReceiverEvidence;
 use interaction_contracts::desktop::source::{
     FrameMeta, FrameStatus, FrameStreamInfo, KernelProcessIdentity, LayerKind,
     ObjectIdentityContinuity, ObservationFact, Rect, SourceBackgroundWindowContext, SourceHealth,
-    SourceKind, SourceStamp, SourceState, StructureSnapshot, TargetContext, UiObject,
+    SourceIdentityBoundary, SourceKind, SourceStamp, SourceState, StructureSnapshot, TargetContext,
+    UiObject,
 };
 mod capture;
 use serde::Deserialize;
@@ -20,13 +30,18 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::WatchReport;
-use crate::config::{NativeConfig, TextReadPolicy};
+use crate::config::{NativeConfig, NativeScopeValidationContext, TextReadPolicy};
 use crate::native::{
     NativeOcr, NativePermissions, NativeStructure, private_json, short, validate_asset,
 };
 
 const CLOCK_JUMP_TOLERANCE_MS: i128 = 100;
 const MAX_TRACKED_AX_READ_IDENTITIES: usize = 8;
+const AX_ONLY_OCR_PLACEHOLDER_REASON: &str = "not captured";
+const UNTITLED_STRUCTURE_REASON: &str =
+    "generic AX Structure was not observed in untitled-document mode";
+const FIRST_SAVE_STRUCTURE_REASON: &str =
+    "generic AX Structure was not observed in owned first-save mode";
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Header {
@@ -80,6 +95,263 @@ struct Observation {
     errors: Vec<String>,
 }
 
+/// Stream AX reads can be published independently from the screenshot lane.
+/// Their exact empty OCR placeholder means "no OCR update", not that the
+/// retained screenshot/OCR evidence became unavailable. Keep all actual OCR
+/// failures, permission loss, and frame mismatches on the normal health path.
+fn is_ax_only_ocr_placeholder(observation: &Observation) -> bool {
+    observation.permissions.accessibility
+        && observation.permissions.screen_capture
+        && observation.frame_ref.is_none()
+        && !observation.ocr.complete
+        && observation.ocr.reason.as_deref() == Some(AX_ONLY_OCR_PLACEHOLDER_REASON)
+        && observation.ocr.blocks.is_empty()
+        && observation.errors.is_empty()
+}
+
+fn validate_untitled_observation_scope(observation: &Observation) -> Result<(), String> {
+    let structure = &observation.structure;
+    let global_focus_is_unavailable = structure.global_focus.as_ref().is_none_or(|focus| {
+        matches!(&focus.app, ObservationFact::Unavailable)
+            && matches!(&focus.window_id, ObservationFact::Unavailable)
+    });
+    let observer_coverage_is_empty = structure.observer_coverage.state == SourceState::Unavailable
+        && structure.observer_coverage.covered_objects == 0
+        && structure.observer_coverage.read_scoped_objects == 0
+        && structure.observer_coverage.failed_registrations == 0
+        && structure.observer_coverage.failures.is_empty();
+    if structure.complete
+        || structure.app.name != "TextEdit"
+        || structure.incomplete_reason.as_deref() != Some(UNTITLED_STRUCTURE_REASON)
+        || !structure.windows.is_empty()
+        || !structure.objects.is_empty()
+        || !structure.menu_anchors.is_empty()
+        || !structure.table_viewports.is_empty()
+        || structure.active_layer.is_some()
+        || structure.background_window_context.is_some()
+        || structure.identity_boundary.is_some()
+        || structure.owned_document_evidence.is_some()
+        || structure.owned_first_save_source_proof.is_some()
+        || structure.owned_first_save_saved_document_proof.is_some()
+        || structure.table_scope_search.is_some()
+        || structure.row_popup_edit.is_some()
+        || structure.row_revisit.is_some()
+        || structure.menu_context.is_some()
+        || structure.focus_context.is_some()
+        || structure.window_context.is_some()
+        || structure.modal_context.is_some()
+        || structure.modal_completion_context.is_some()
+        || structure.modal_parent_activation_context.is_some()
+        || !global_focus_is_unavailable
+        || !observer_coverage_is_empty
+        || observation.frame_ref.is_some()
+        || observation.ocr.complete
+        || !matches!(
+            observation.ocr.reason.as_deref(),
+            None | Some(AX_ONLY_OCR_PLACEHOLDER_REASON)
+        )
+        || !observation.ocr.blocks.is_empty()
+        || !observation.errors.is_empty()
+    {
+        return Err("untitled TextEdit Source contained generic UI or capture payload".into());
+    }
+    Ok(())
+}
+
+fn validate_owned_first_save_observation_scope(observation: &Observation) -> Result<(), String> {
+    let structure = &observation.structure;
+    let global_focus_is_unavailable = structure.global_focus.as_ref().is_none_or(|focus| {
+        matches!(&focus.app, ObservationFact::Unavailable)
+            && matches!(&focus.window_id, ObservationFact::Unavailable)
+    });
+    let observer_coverage_is_empty = structure.observer_coverage.state == SourceState::Unavailable
+        && structure.observer_coverage.covered_objects == 0
+        && structure.observer_coverage.read_scoped_objects == 0
+        && structure.observer_coverage.failed_registrations == 0
+        && structure.observer_coverage.failures.is_empty();
+    let no_untitled_projection = structure.owned_untitled_document_evidence.is_none();
+    let has_first_save_proof = structure.owned_first_save_source_proof.is_some()
+        || structure.owned_first_save_saved_document_proof.is_some();
+    let incomplete_reason_is_scoped = structure.incomplete_reason.as_deref()
+        == Some(FIRST_SAVE_STRUCTURE_REASON)
+        || (!has_first_save_proof
+            && structure.incomplete_reason.as_deref() == Some(UNTITLED_STRUCTURE_REASON));
+    if structure.complete
+        || structure.app.name != "TextEdit"
+        || !observation.permissions.accessibility
+        || !incomplete_reason_is_scoped
+        || !structure.windows.is_empty()
+        || !structure.objects.is_empty()
+        || !structure.menu_anchors.is_empty()
+        || !structure.table_viewports.is_empty()
+        || structure.active_layer.is_some()
+        || structure.background_window_context.is_some()
+        || structure.identity_boundary.is_some()
+        || structure.owned_document_evidence.is_some()
+        || !no_untitled_projection
+        || (structure.owned_first_save_source_proof.is_some()
+            && structure.owned_first_save_saved_document_proof.is_some())
+        || structure.table_scope_search.is_some()
+        || structure.row_popup_edit.is_some()
+        || structure.row_revisit.is_some()
+        || structure.menu_context.is_some()
+        || structure.focus_context.is_some()
+        || structure.window_context.is_some()
+        || structure.modal_context.is_some()
+        || structure.modal_completion_context.is_some()
+        || structure.modal_parent_activation_context.is_some()
+        || !global_focus_is_unavailable
+        || !observer_coverage_is_empty
+        || observation.frame_ref.is_some()
+        || observation.ocr.complete
+        || !matches!(
+            observation.ocr.reason.as_deref(),
+            None | Some(AX_ONLY_OCR_PLACEHOLDER_REASON)
+        )
+        || !observation.ocr.blocks.is_empty()
+        || !observation.errors.is_empty()
+    {
+        return Err("owned first-save Source contained generic UI or capture payload".into());
+    }
+    Ok(())
+}
+
+/// Attach the helper's dedicated LIST-04 stage only to the same complete
+/// configured census. A menu stage must point back to the opener Source
+/// actually published earlier in this watch, so helper restarts cannot inject
+/// a fabricated prior opener into the host's proof chain.
+fn attach_row_popup_projection(
+    config: &NativeConfig,
+    structure: &mut NativeStructure,
+    header: &Header,
+    source_ms: u64,
+    prior_anchor: Option<&TrackedRowPopupAnchor>,
+) -> Result<Option<TrackedRowPopupAnchor>, String> {
+    let Some(mut projection) = structure.row_popup_edit.take() else {
+        if structure
+            .table_scope_search
+            .as_ref()
+            .is_some_and(|search| search.row_popup_edit.is_some())
+        {
+            return Err("native table census carried an unregistered row popup projection".into());
+        }
+        return Ok(None);
+    };
+
+    let scope = config
+        .row_popup_scope
+        .as_ref()
+        .ok_or("native helper returned row popup evidence without its fixed request")?;
+    let scope_context = NativeScopeValidationContext::from_config(config);
+    crate::config::validate_row_popup_scope_config(scope, &scope_context)?;
+    let BindingProofScope::RowPopupEdit {
+        profile_id, target, ..
+    } = scope
+    else {
+        return Err("native row popup request is not the fixed LIST-04 profile".into());
+    };
+    if structure.app.bundle_id.as_str() != config.bundle_id.as_str()
+        || config.pid != Some(structure.app.pid)
+    {
+        return Err("native row popup projection changed its fixed application process".into());
+    }
+    if projection.profile_id.as_str() != profile_id.as_str() {
+        return Err("native row popup projection changed its requested profile".into());
+    }
+
+    let search = structure
+        .table_scope_search
+        .as_mut()
+        .ok_or("native row popup projection has no same-read table census")?;
+    if search.row_popup_edit.is_some() {
+        return Err("native row popup projection conflicts with the table census".into());
+    }
+    crate::native::validate_requested_table_scope(config, Some(search))?;
+    if search.requested_scope != target.table_scope || search.unique_candidate().is_none() {
+        return Err(
+            "native row popup projection requires its exact complete unique table census".into(),
+        );
+    }
+
+    // Validate the helper's raw native stamps before mapping anything into the
+    // host clock. In particular, an opener stage is this callback, while a
+    // menu stage must retain an opener from an earlier callback.
+    projection.validate_for_scope(
+        &search.requested_scope,
+        search.process_id,
+        &search.window_id,
+        header.sequence,
+        header.received_unix_ms,
+    )?;
+    let stage_opener = projection
+        .anchor
+        .as_ref()
+        .or_else(|| {
+            projection
+                .menu_context
+                .as_ref()
+                .map(|context| &context.opener)
+        })
+        .ok_or("native row popup projection has no opener stage")?;
+    if stage_opener.process.pid != config.pid.unwrap_or(0)
+        || stage_opener.origin_window_id != search.window_id
+        || structure.window_context.as_ref().is_some_and(|window| {
+            window.source_session_id != stage_opener.source_session_id
+                || window.process != stage_opener.process
+                || window.origin_window_id != stage_opener.origin_window_id
+        })
+        || prior_anchor.is_some_and(|prior| {
+            prior.raw.process != stage_opener.process
+                || prior.raw.source_session_id != stage_opener.source_session_id
+                || prior.raw.origin_window_id != stage_opener.origin_window_id
+        })
+    {
+        return Err(
+            "native row popup opener changed its fixed Source process/window session".into(),
+        );
+    }
+
+    let pending_anchor = if let Some(mut anchor) = projection.anchor.take() {
+        if prior_anchor.is_some_and(|prior| {
+            prior.raw.anchor_id == anchor.anchor_id && !prior.raw.same_identity(&anchor)
+        }) {
+            return Err("native row popup reused an opener id for a different identity".into());
+        }
+        let raw = anchor.clone();
+        anchor.verified_source_sequence = header.sequence;
+        anchor.verified_observed_ms = source_ms;
+        projection.anchor = Some(anchor.clone());
+        Some(TrackedRowPopupAnchor {
+            raw,
+            published: anchor,
+        })
+    } else {
+        let context = projection
+            .menu_context
+            .as_mut()
+            .ok_or("native row popup projection has no menu stage")?;
+        let prior =
+            prior_anchor.ok_or("native row popup menu stage has no opener from this watch")?;
+        if context.opener != prior.raw {
+            return Err(
+                "native row popup menu stage changed its previously published opener".into(),
+            );
+        }
+        context.opener = prior.published.clone();
+        None
+    };
+
+    projection.validate_for_scope(
+        &search.requested_scope,
+        search.process_id,
+        &search.window_id,
+        header.sequence,
+        source_ms,
+    )?;
+    search.row_popup_edit = Some(projection);
+    Ok(pending_anchor)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NativeReadIdentity {
     stream_id: String,
@@ -93,6 +365,287 @@ struct NativeReadIdentity {
 struct ReadScopedRead {
     identity: NativeReadIdentity,
     tokens: std::collections::HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedRowPopupAnchor {
+    /// Exact native helper stage, including its raw callback stamps.
+    raw: RowPopupAnchor,
+    /// The same opener after Source maps it to the published snapshot clock.
+    published: RowPopupAnchor,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct TrackedModalIdentity {
+    source_session_id: String,
+    process: KernelProcessIdentity,
+    parent_window_id: String,
+    parent_frame: Rect,
+    sheet_window_id: String,
+    sheet_frame: Rect,
+    sheet_observed_while_active: bool,
+}
+
+impl TrackedModalIdentity {
+    fn same_parent(&self, other: &Self) -> bool {
+        self.source_session_id == other.source_session_id
+            && self.process == other.process
+            && self.parent_window_id == other.parent_window_id
+            && self.parent_frame == other.parent_frame
+            && self.sheet_window_id == other.sheet_window_id
+            && self.sheet_frame == other.sheet_frame
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TrackedModalMenuAnchor {
+    raw: ModalMenuAnchor,
+    published: ModalMenuAnchor,
+}
+
+struct ModalProjectionUpdate {
+    identity: Option<TrackedModalIdentity>,
+    menu_anchor: Option<TrackedModalMenuAnchor>,
+}
+
+struct ModalProjectionContext<'a> {
+    config: &'a NativeConfig,
+    header: &'a Header,
+    session_epoch: u64,
+    raw_finished_ms: Option<u64>,
+    source_ms: u64,
+    prior_identity: Option<&'a TrackedModalIdentity>,
+    prior_anchor: Option<&'a TrackedModalMenuAnchor>,
+}
+
+fn attach_modal_projection(
+    structure: &mut NativeStructure,
+    context: ModalProjectionContext<'_>,
+) -> Result<ModalProjectionUpdate, String> {
+    let ModalProjectionContext {
+        config,
+        header,
+        session_epoch,
+        raw_finished_ms,
+        source_ms,
+        prior_identity,
+        prior_anchor,
+    } = context;
+    let (Some(scope), Some(parent_window_id)) = (
+        config.modal_scope.as_ref(),
+        config.modal_parent_window_id.as_deref(),
+    ) else {
+        if config.modal_scope.is_some()
+            || config.modal_parent_window_id.is_some()
+            || structure.modal_context.is_some()
+            || structure.modal_completion_context.is_some()
+            || structure.modal_parent_activation_context.is_some()
+        {
+            return Err("native modal projection was not requested with its fixed parent".into());
+        }
+        return Ok(ModalProjectionUpdate {
+            identity: None,
+            menu_anchor: None,
+        });
+    };
+    let scope_context = NativeScopeValidationContext::from_config(config);
+    crate::config::validate_modal_scope_config(scope, parent_window_id, &scope_context)?;
+
+    let raw_finished_ms =
+        raw_finished_ms.ok_or("native modal proof has no paired AX finish timestamp")?;
+    if structure.app.bundle_id != config.bundle_id || config.pid != Some(structure.app.pid) {
+        return Err("native modal projection changed its fixed process".into());
+    }
+
+    let mut next_identity = None;
+    let mut next_anchor = prior_anchor.cloned();
+    if let Some(mut activation) = structure.modal_parent_activation_context.take() {
+        if structure.active_layer.is_some() {
+            return Err("inactive modal activation cannot publish an active layer".into());
+        }
+        activation.validate()?;
+        if structure.modal_context.is_some()
+            || structure.modal_completion_context.is_some()
+            || activation.allowed_scope != *scope
+            || activation.source_session_id != header.stream_id
+            || activation.session_epoch != session_epoch
+            || activation.process.pid != structure.app.pid
+            || activation.parent.window_id != parent_window_id
+            || activation.verified_source_sequence != header.sequence
+            || activation.verified_observed_ms != raw_finished_ms
+        {
+            return Err(
+                "native modal activation context changed its configured scope or same-read provenance"
+                    .into(),
+            );
+        }
+        let candidate = TrackedModalIdentity {
+            source_session_id: activation.source_session_id.clone(),
+            process: activation.process.clone(),
+            parent_window_id: activation.parent.window_id.clone(),
+            parent_frame: activation.parent.frame,
+            sheet_window_id: activation.sheet.window_id.clone(),
+            sheet_frame: activation.sheet.frame,
+            // An inactive read breaks the active-sheet observation chain. A
+            // new active sheet context must precede any close/readback result.
+            sheet_observed_while_active: false,
+        };
+        if prior_identity.is_some_and(|previous| !previous.same_parent(&candidate)) {
+            return Err(
+                "native modal activation changed its parent or process inside one watch".into(),
+            );
+        }
+        activation.verified_observed_ms = source_ms;
+        structure.modal_parent_activation_context = Some(activation);
+        next_identity = Some(candidate);
+        next_anchor = None;
+    }
+    if let Some(mut context) = structure.modal_context.take() {
+        if structure.modal_parent_activation_context.is_some() {
+            return Err(
+                "native modal input context conflicts with another modal projection".into(),
+            );
+        }
+        context.validate()?;
+        if context.allowed_scope != *scope
+            || context.source_session_id != header.stream_id
+            || context.session_epoch != session_epoch
+            || context.process.pid != structure.app.pid
+            || context.parent.window_id != parent_window_id
+            || context.verified_source_sequence != header.sequence
+            || context.verified_observed_ms != raw_finished_ms
+        {
+            return Err(
+                "native modal context changed its configured scope or same-read provenance".into(),
+            );
+        }
+
+        let identity = TrackedModalIdentity {
+            source_session_id: context.source_session_id.clone(),
+            process: context.process.clone(),
+            parent_window_id: context.parent.window_id.clone(),
+            parent_frame: context.parent.frame,
+            sheet_window_id: context.sheet.window_id.clone(),
+            sheet_frame: context.sheet.frame,
+            sheet_observed_while_active: true,
+        };
+        if prior_identity.is_some_and(|previous| !previous.same_parent(&identity)) {
+            return Err("native modal parent or process changed inside one watch".into());
+        }
+
+        match context.menu_stage.as_mut() {
+            Some(ModalSourceMenuStage::Anchor { anchor }) => {
+                if anchor.verified_source_sequence != header.sequence
+                    || anchor.verified_observed_ms != raw_finished_ms
+                    || prior_anchor.is_some_and(|previous| {
+                        previous.raw.anchor_id == anchor.anchor_id
+                            && !previous.raw.same_identity(anchor)
+                    })
+                {
+                    return Err("native modal popup anchor changed its exact opener read".into());
+                }
+                let raw = anchor.as_ref().clone();
+                anchor.verified_observed_ms = source_ms;
+                next_anchor = Some(TrackedModalMenuAnchor {
+                    raw,
+                    published: anchor.as_ref().clone(),
+                });
+            }
+            Some(ModalSourceMenuStage::Choice { context: menu }) => {
+                let previous = prior_anchor
+                    .ok_or("native modal choice stage has no opener from this watch")?;
+                if menu.opener != previous.raw {
+                    return Err("native modal choice changed its same-watch popup opener".into());
+                }
+                menu.opener = previous.published.clone();
+                menu.verified_observed_ms = source_ms;
+                next_anchor = None;
+            }
+            None => {}
+        }
+        context.verified_observed_ms = source_ms;
+        context.validate()?;
+        structure.modal_context = Some(context);
+        next_identity = Some(identity);
+    }
+
+    if let Some(mut completion) = structure.modal_completion_context.take() {
+        if structure.modal_parent_activation_context.is_some() {
+            return Err(
+                "native modal completion conflicts with an activation-only projection".into(),
+            );
+        }
+        completion.validate()?;
+        let previous = prior_identity
+            .ok_or("native modal completion has no exact sheet observed in this watch")?;
+        if !previous.sheet_observed_while_active
+            || completion.allowed_scope != *scope
+            || completion.source_session_id != header.stream_id
+            || completion.session_epoch != session_epoch
+            || completion.process != previous.process
+            || completion.source_session_id != previous.source_session_id
+            || completion.process.pid != structure.app.pid
+            || completion.verified_source_sequence != header.sequence
+            || completion.verified_observed_ms != raw_finished_ms
+        {
+            return Err("native modal completion changed its same-watch process or read".into());
+        }
+        match &completion.result {
+            ModalCompletionResult::Closed {
+                parent_window_id: actual_parent,
+                parent_window_frame,
+                ..
+            } => {
+                if structure.modal_context.is_some()
+                    || actual_parent != parent_window_id
+                    || actual_parent != &previous.parent_window_id
+                    || parent_window_frame != &previous.parent_frame
+                {
+                    return Err("native modal close result changed its exact parent window".into());
+                }
+                next_identity = None;
+                next_anchor = None;
+            }
+            ModalCompletionResult::CategoryReadback {
+                parent_window_id: actual_parent,
+                parent_window_frame,
+                sheet_window_id,
+                sheet_frame,
+                ..
+            } => {
+                let Some(context) = structure.modal_context.as_ref() else {
+                    return Err(
+                        "native modal category result has no same-read sheet context".into(),
+                    );
+                };
+                if actual_parent != parent_window_id
+                    || actual_parent != &previous.parent_window_id
+                    || parent_window_frame != &previous.parent_frame
+                    || context.parent.window_id != *actual_parent
+                    || context.parent.frame != *parent_window_frame
+                    || context.sheet.window_id != *sheet_window_id
+                    || context.sheet.frame != *sheet_frame
+                {
+                    return Err(
+                        "native modal category result changed its exact same-watch sheet".into(),
+                    );
+                }
+                next_identity = Some(previous.clone());
+                next_anchor = None;
+            }
+        }
+        completion.verified_observed_ms = source_ms;
+        structure.modal_completion_context = Some(completion);
+    } else if structure.modal_context.is_none()
+        && structure.modal_parent_activation_context.is_none()
+    {
+        return Err("native modal watch returned no certified sheet or completion context".into());
+    }
+
+    Ok(ModalProjectionUpdate {
+        identity: next_identity,
+        menu_anchor: next_anchor,
+    })
 }
 
 /// A watch observation can republish the same already-read AX structure when
@@ -261,6 +814,373 @@ fn map_owned_document_evidence(
     Ok(Some(mapped))
 }
 
+fn map_owned_untitled_document_evidence(
+    config: &NativeConfig,
+    outer_clock_domain: &str,
+    origin_unix_ms: u64,
+    header: &Header,
+    observation: &Observation,
+    expected_snapshot_id: &str,
+) -> Result<Option<OwnedUntitledDocumentReceiverEvidence>, String> {
+    let Some(raw) = observation
+        .structure
+        .owned_untitled_document_evidence
+        .as_ref()
+    else {
+        return Ok(None);
+    };
+    let bootstrap = config
+        .owned_untitled_document_bootstrap
+        .as_ref()
+        .ok_or("native watch returned unregistered untitled TextEdit evidence")?;
+    let started_unix_ms = observation
+        .structure_started_unix_ms
+        .ok_or("untitled TextEdit evidence has no raw structure start time")?;
+    let finished_unix_ms = observation
+        .structure_finished_unix_ms
+        .ok_or("untitled TextEdit evidence has no raw structure finish time")?;
+    if config.owned_document_bootstrap.is_some()
+        || config.mode != crate::config::NativeCaptureMode::Watch
+        || config.bundle_id != "com.apple.TextEdit"
+        || config.pid != Some(bootstrap.pid)
+        || observation.structure.app.bundle_id != bootstrap.bundle_id
+        || observation.structure.app.pid != bootstrap.pid
+        || observation.structure.identity_boundary.is_some()
+        || observation.structure.complete
+        || observation
+            .structure
+            .window_context
+            .as_ref()
+            .is_some_and(|window| {
+                window.source_session_id != header.stream_id
+                    || window.process != raw.process
+                    || window.origin_window_id != raw.window_id
+                    || window.verified_source_sequence != header.sequence
+                    || window.verified_observed_ms != header.received_unix_ms
+            })
+        || observation.frame_ref.is_some()
+        || observation.ocr.complete
+        || !observation.ocr.blocks.is_empty()
+        || started_unix_ms > finished_unix_ms
+        || finished_unix_ms > header.received_unix_ms
+        || !observation.permissions.accessibility
+        || raw.registration_id != bootstrap.registration_id
+        || raw.process != bootstrap.process_identity()
+        || raw.provenance.snapshot_id.as_str() != expected_snapshot_id
+        || raw.provenance.source_sequence != header.sequence
+        || raw.provenance.clock_domain != "native_unix_ms"
+        || raw.provenance.observed_ms > started_unix_ms
+        || raw.provenance.valid_until_ms <= finished_unix_ms
+        || raw
+            .provenance
+            .valid_until_ms
+            .saturating_sub(raw.provenance.observed_ms)
+            > config.timeout_ms.saturating_add(1_000)
+        || raw.marked_range_before.observed_ms < started_unix_ms
+        || raw.marked_range_after.observed_ms < raw.marked_range_before.observed_ms
+        || raw.marked_range_after.observed_ms > finished_unix_ms
+        || raw.ax_document.before.observed_ms < started_unix_ms
+        || raw.ax_document.after.observed_ms < raw.ax_document.before.observed_ms
+        || raw.ax_document.after.observed_ms > finished_unix_ms
+    {
+        return Err(
+            "native watch untitled TextEdit evidence does not match its registered read".into(),
+        );
+    }
+    let start_age_ms = header
+        .received_uptime_ns
+        .checked_sub(observation.structure_started_uptime_ns)
+        .ok_or("untitled TextEdit read start uptime is in the future")?
+        .div_ceil(1_000_000);
+    let finish_age_ms = header
+        .received_uptime_ns
+        .checked_sub(observation.structure_finished_uptime_ns)
+        .ok_or("untitled TextEdit read finish uptime is in the future")?
+        .div_ceil(1_000_000);
+    let uptime_start_unix_ms = header
+        .received_unix_ms
+        .checked_sub(start_age_ms)
+        .ok_or("untitled TextEdit read start predates its clock mapping")?;
+    let uptime_finish_unix_ms = header
+        .received_unix_ms
+        .checked_sub(finish_age_ms)
+        .ok_or("untitled TextEdit read finish predates its clock mapping")?;
+    if (i128::from(started_unix_ms) - i128::from(uptime_start_unix_ms)).abs()
+        > CLOCK_JUMP_TOLERANCE_MS
+        || (i128::from(finished_unix_ms) - i128::from(uptime_finish_unix_ms)).abs()
+            > CLOCK_JUMP_TOLERANCE_MS
+    {
+        return Err("untitled TextEdit wall and uptime stamps disagree".into());
+    }
+    raw.validate_registration(bootstrap)
+        .map_err(|_| "untitled TextEdit evidence has no matching private registration")?;
+    crate::config::validate_untitled_document_directory(bootstrap)?;
+    raw.validate_at(header.received_unix_ms)
+        .map_err(|_| "native watch returned invalid or stale untitled TextEdit evidence")?;
+
+    let mut mapped = raw.clone();
+    let convert = |raw_ms: &mut u64| -> Result<(), String> {
+        *raw_ms = raw_ms
+            .checked_sub(origin_unix_ms)
+            .ok_or("untitled TextEdit timestamp predates the Source clock")?;
+        Ok(())
+    };
+    convert(&mut mapped.provenance.observed_ms)?;
+    convert(&mut mapped.provenance.valid_until_ms)?;
+    convert(&mut mapped.marked_range_before.observed_ms)?;
+    convert(&mut mapped.marked_range_after.observed_ms)?;
+    convert(&mut mapped.ax_document.before.observed_ms)?;
+    convert(&mut mapped.ax_document.after.observed_ms)?;
+    mapped.provenance.clock_domain = outer_clock_domain.to_string();
+    mapped
+        .validate_registration(bootstrap)
+        .map_err(|_| "untitled TextEdit evidence changed during Source clock conversion")?;
+    mapped
+        .validate_at(
+            header
+                .received_unix_ms
+                .checked_sub(origin_unix_ms)
+                .ok_or("untitled TextEdit callback predates the Source clock")?,
+        )
+        .map_err(|_| "untitled TextEdit evidence expired during Source clock conversion")?;
+    Ok(Some(mapped))
+}
+
+#[derive(Clone, Copy)]
+struct OwnedFirstSaveProjectionContext<'a> {
+    config: &'a NativeConfig,
+    source_clock_domain: &'a str,
+    origin_unix_ms: u64,
+    session_epoch: u64,
+    header: &'a Header,
+    started_unix_ms: Option<u64>,
+    finished_unix_ms: Option<u64>,
+    started_uptime_ns: u64,
+    finished_uptime_ns: u64,
+    pinned_identity_namespace: Option<&'a str>,
+    pinned_identity_generation: Option<u64>,
+    pinned_window_id: Option<&'a str>,
+}
+
+fn validate_first_save_read_identity(
+    scope: &OwnedFirstSaveScope,
+    read: &interaction_contracts::desktop::owned_first_save::OwnedFirstSaveReadIdentity,
+    context: &OwnedFirstSaveProjectionContext<'_>,
+) -> Result<(), String> {
+    let registration = context
+        .config
+        .owned_untitled_document_bootstrap
+        .as_deref()
+        .ok_or("first-save proof has no original private untitled registration")?;
+    let configured_scope = context
+        .config
+        .owned_first_save_scope
+        .as_deref()
+        .ok_or("native watch returned unregistered first-save evidence")?;
+    if scope != configured_scope {
+        return Err("native first-save proof changed its configured Main scope".into());
+    }
+    scope.validate_for_untitled_registration(registration)?;
+    if scope.session_epoch != context.session_epoch
+        || scope.owner_window_id != context.pinned_window_id.unwrap_or_default()
+        || read.source_session_id != context.header.stream_id
+        || read.session_epoch != context.session_epoch
+        || read.snapshot_id.as_str()
+            != format!(
+                "{}-tree-{}",
+                context.header.stream_id, context.header.sequence
+            )
+        || read.source_sequence != context.header.sequence
+        || read.clock_domain != "native_unix_ms"
+    {
+        return Err(
+            "first-save proof changed its original Source, task, or window identity".into(),
+        );
+    }
+    if context.pinned_identity_namespace.is_none() || context.pinned_identity_generation.is_none() {
+        return Err("first-save proof has no prior untitled Source identity pin".into());
+    }
+    validate_untitled_identity_boundary_pin(
+        context.pinned_identity_namespace,
+        context.pinned_identity_generation,
+        &read.identity_boundary,
+    )?;
+
+    let started_unix_ms = context
+        .started_unix_ms
+        .ok_or("first-save proof has no raw structure start timestamp")?;
+    let finished_unix_ms = context
+        .finished_unix_ms
+        .ok_or("first-save proof has no raw structure finish timestamp")?;
+    if started_unix_ms > finished_unix_ms
+        || finished_unix_ms > context.header.received_unix_ms
+        || read.observed_ms > started_unix_ms
+        || read.valid_until_ms <= finished_unix_ms
+        || read.valid_until_ms.saturating_sub(read.observed_ms)
+            > context.config.timeout_ms.saturating_add(1_000)
+    {
+        return Err("first-save proof is not bounded to its current native read".into());
+    }
+    let start_age_ms = context
+        .header
+        .received_uptime_ns
+        .checked_sub(context.started_uptime_ns)
+        .ok_or("first-save read start uptime is in the future")?
+        .div_ceil(1_000_000);
+    let finish_age_ms = context
+        .header
+        .received_uptime_ns
+        .checked_sub(context.finished_uptime_ns)
+        .ok_or("first-save read finish uptime is in the future")?
+        .div_ceil(1_000_000);
+    let uptime_start_unix_ms = context
+        .header
+        .received_unix_ms
+        .checked_sub(start_age_ms)
+        .ok_or("first-save read start predates its clock mapping")?;
+    let uptime_finish_unix_ms = context
+        .header
+        .received_unix_ms
+        .checked_sub(finish_age_ms)
+        .ok_or("first-save read finish predates its clock mapping")?;
+    if (i128::from(started_unix_ms) - i128::from(uptime_start_unix_ms)).abs()
+        > CLOCK_JUMP_TOLERANCE_MS
+        || (i128::from(finished_unix_ms) - i128::from(uptime_finish_unix_ms)).abs()
+            > CLOCK_JUMP_TOLERANCE_MS
+    {
+        return Err("first-save read wall and uptime stamps disagree".into());
+    }
+    Ok(())
+}
+
+fn map_owned_first_save_source_proof(
+    raw: &OwnedFirstSaveSourceProof,
+    context: &OwnedFirstSaveProjectionContext<'_>,
+) -> Result<OwnedFirstSaveSourceProof, String> {
+    validate_first_save_read_identity(&raw.scope, &raw.read, context)?;
+    raw.validate_at(context.header.received_unix_ms)
+        .map_err(|_| "native watch returned invalid or stale first-save Source proof")?;
+
+    let mut mapped = raw.clone();
+    let convert = |raw_ms: &mut u64| -> Result<(), String> {
+        *raw_ms = raw_ms
+            .checked_sub(context.origin_unix_ms)
+            .ok_or("first-save timestamp predates the Source clock")?;
+        Ok(())
+    };
+    convert(&mut mapped.read.observed_ms)?;
+    convert(&mut mapped.read.valid_until_ms)?;
+    mapped.read.clock_domain = context.source_clock_domain.to_string();
+    let convert_receiver = |receiver: &mut OwnedUntitledDocumentReceiverEvidence| {
+        convert(&mut receiver.provenance.observed_ms)?;
+        convert(&mut receiver.provenance.valid_until_ms)?;
+        convert(&mut receiver.marked_range_before.observed_ms)?;
+        convert(&mut receiver.marked_range_after.observed_ms)?;
+        convert(&mut receiver.ax_document.before.observed_ms)?;
+        convert(&mut receiver.ax_document.after.observed_ms)?;
+        receiver.provenance.clock_domain = context.source_clock_domain.to_string();
+        Ok::<(), String>(())
+    };
+    match &mut mapped.fact {
+        interaction_contracts::desktop::owned_first_save::OwnedFirstSaveSourceFact::UntitledReceiver {
+            receiver,
+            ..
+        } => convert_receiver(receiver.as_mut())?,
+        interaction_contracts::desktop::owned_first_save::OwnedFirstSaveSourceFact::EditedReceiver {
+            receiver,
+            value_readback,
+            ..
+        } => {
+            convert_receiver(receiver.as_mut())?;
+            convert(&mut value_readback.observed_ms)?;
+        }
+        interaction_contracts::desktop::owned_first_save::OwnedFirstSaveSourceFact::SavePanel { .. }
+        | interaction_contracts::desktop::owned_first_save::OwnedFirstSaveSourceFact::DirectorySelected { .. }
+        | interaction_contracts::desktop::owned_first_save::OwnedFirstSaveSourceFact::TargetSelected { .. } => {}
+    }
+    let now_ms = context
+        .header
+        .received_unix_ms
+        .checked_sub(context.origin_unix_ms)
+        .ok_or("first-save Source callback predates its clock origin")?;
+    mapped
+        .validate_at(now_ms)
+        .map_err(|_| "first-save Source proof expired during clock conversion")?;
+    Ok(mapped)
+}
+
+fn map_owned_first_save_saved_document_proof(
+    raw: &OwnedFirstSaveSavedDocumentProof,
+    context: &OwnedFirstSaveProjectionContext<'_>,
+) -> Result<OwnedFirstSaveSavedDocumentProof, String> {
+    validate_first_save_read_identity(
+        &raw.scope,
+        &interaction_contracts::desktop::owned_first_save::OwnedFirstSaveReadIdentity {
+            source_session_id: raw.source_session_id.clone(),
+            session_epoch: raw.session_epoch,
+            snapshot_id: raw.snapshot_id.clone(),
+            clock_domain: raw.clock_domain.clone(),
+            identity_boundary: raw.identity_boundary.clone(),
+            source_sequence: raw.source_sequence,
+            observed_ms: raw.observed_ms,
+            valid_until_ms: raw.valid_until_ms,
+        },
+        context,
+    )?;
+    let started_unix_ms = context
+        .started_unix_ms
+        .ok_or("saved TextEdit proof has no raw structure start timestamp")?;
+    let finished_unix_ms = context
+        .finished_unix_ms
+        .ok_or("saved TextEdit proof has no raw structure finish timestamp")?;
+    if raw.ax_document_read_before_ms < started_unix_ms
+        || raw.ax_document_read_after_ms > finished_unix_ms
+        || raw.value_observed_ms > finished_unix_ms
+    {
+        return Err("saved TextEdit proof observations escaped their current native read".into());
+    }
+    raw.validate_at(context.header.received_unix_ms)
+        .map_err(|_| "native watch returned invalid or stale saved TextEdit proof")?;
+
+    let mut mapped = raw.clone();
+    let convert = |raw_ms: &mut u64| -> Result<(), String> {
+        *raw_ms = raw_ms
+            .checked_sub(context.origin_unix_ms)
+            .ok_or("saved TextEdit timestamp predates the Source clock")?;
+        Ok(())
+    };
+    convert(&mut mapped.observed_ms)?;
+    convert(&mut mapped.valid_until_ms)?;
+    convert(&mut mapped.ax_document_read_before_ms)?;
+    convert(&mut mapped.ax_document_read_after_ms)?;
+    convert(&mut mapped.value_observed_ms)?;
+    mapped.clock_domain = context.source_clock_domain.to_string();
+    let now_ms = context
+        .header
+        .received_unix_ms
+        .checked_sub(context.origin_unix_ms)
+        .ok_or("saved TextEdit Source callback predates its clock origin")?;
+    mapped
+        .validate_at(now_ms)
+        .map_err(|_| "saved TextEdit proof expired during clock conversion")?;
+    Ok(mapped)
+}
+
+fn validate_untitled_identity_boundary_pin(
+    pinned_namespace: Option<&str>,
+    pinned_generation: Option<u64>,
+    boundary: &SourceIdentityBoundary,
+) -> Result<(), String> {
+    boundary.validate()?;
+    if pinned_namespace.is_some() != pinned_generation.is_some()
+        || pinned_namespace.is_some_and(|namespace| namespace != boundary.namespace.as_str())
+        || pinned_generation.is_some_and(|generation| generation != boundary.generation)
+    {
+        return Err("untitled TextEdit identity boundary changed inside the watch".into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct Geometry {
     revision: u64,
@@ -309,6 +1229,9 @@ pub struct WatchTracker {
     stream_id: Option<String>,
     expected_watch_id: Option<String>,
     pending_capture: Option<interaction_contracts::desktop::source::SourceCommand>,
+    pending_owned_first_save: Option<interaction_contracts::desktop::source::SourceCommand>,
+    completed_owned_first_save_stage: Option<OwnedFirstSaveStage>,
+    owned_first_save_saved_document_observed: bool,
     sequence: Option<u64>,
     clock_pair: Option<(u64, u64)>,
     max_callback_unix_ms: u64,
@@ -328,6 +1251,7 @@ pub struct WatchTracker {
     identity_boundary_generation: Option<u64>,
     owned_identity_boundary_namespace: Option<String>,
     owned_identity_boundary_generation: Option<u64>,
+    owned_untitled_window_id: Option<String>,
     last_meta: Option<FrameMeta>,
     last_complete: Option<Value>,
     pending_image: Option<Arc<[u8]>>,
@@ -347,6 +1271,13 @@ pub struct WatchTracker {
         interaction_contracts::desktop::source::MenuOpenerAnchor,
     >,
     menu_anchor_revision: u64,
+    /// One bounded LIST-04 opener retained only for a later menu stage in
+    /// this same native watch. It never crosses a WatchTracker generation.
+    row_popup_anchor: Option<TrackedRowPopupAnchor>,
+    /// MODAL completion/menu stages can continue only from the exact same
+    /// process and parent window observed earlier in this helper watch.
+    modal_identity: Option<TrackedModalIdentity>,
+    modal_menu_anchor: Option<TrackedModalMenuAnchor>,
 }
 
 impl WatchTracker {
@@ -367,6 +1298,9 @@ impl WatchTracker {
             stream_id: None,
             expected_watch_id: None,
             pending_capture: None,
+            pending_owned_first_save: None,
+            completed_owned_first_save_stage: None,
+            owned_first_save_saved_document_observed: false,
             sequence: None,
             clock_pair: None,
             max_callback_unix_ms: origin_unix_ms,
@@ -381,6 +1315,7 @@ impl WatchTracker {
             identity_boundary_generation: None,
             owned_identity_boundary_namespace: None,
             owned_identity_boundary_generation: None,
+            owned_untitled_window_id: None,
             lane_uptime: Default::default(),
             last_meta: None,
             last_complete: None,
@@ -398,6 +1333,9 @@ impl WatchTracker {
             background_process: None,
             menu_anchor_history: Default::default(),
             menu_anchor_revision: 0,
+            row_popup_anchor: None,
+            modal_identity: None,
+            modal_menu_anchor: None,
         }
     }
 
@@ -416,6 +1354,11 @@ impl WatchTracker {
     ) -> Result<WatchReport, String> {
         let header: Header = serde_json::from_value(value.clone())
             .map_err(|error| format!("invalid watch record header: {error}"))?;
+        if self.config.owned_untitled_document_bootstrap.is_some()
+            && matches!(header.kind.as_str(), "frame" | "capture_result")
+        {
+            return Err("untitled TextEdit Source cannot publish frame or capture data".into());
+        }
         let lane = if header.kind == "health" {
             format!("health:{}", value["source"].as_str().unwrap_or("all"))
         } else {
@@ -669,8 +1612,37 @@ impl WatchTracker {
         frame: NativeFrame,
         assets: &Path,
     ) -> Result<FrameMeta, String> {
+        if self.config.owned_untitled_document_bootstrap.is_some() {
+            return Err("untitled TextEdit Source cannot publish frame data".into());
+        }
         if self.config.background_target.is_some() {
             return Err("background AX-only watch cannot publish screen frames".into());
+        }
+        match (
+            self.config.modal_scope.as_ref(),
+            self.config.modal_parent_window_id.as_deref(),
+        ) {
+            (Some(scope), Some(parent_window_id)) => {
+                crate::config::validate_modal_scope_config(
+                    scope,
+                    parent_window_id,
+                    &NativeScopeValidationContext::from_config(&self.config),
+                )?;
+                if frame.window_id != parent_window_id {
+                    return Err("native modal capture changed its fixed parent window".into());
+                }
+                if self.modal_identity.as_ref().is_some_and(|identity| {
+                    identity.parent_window_id != frame.window_id
+                        || identity.parent_frame != frame.frame
+                        || identity.process.pid != frame.pid
+                }) {
+                    return Err(
+                        "native modal capture differs from the certified same-watch parent".into(),
+                    );
+                }
+            }
+            (None, None) => {}
+            _ => return Err("native modal capture has no paired fixed parent scope".into()),
         }
         self.pin_pid(frame.pid)?;
         if frame.window_id.trim().is_empty()
@@ -688,6 +1660,12 @@ impl WatchTracker {
             || frame.geometry_revision == 0
         {
             return Err("native frame has invalid or unsupported geometry".into());
+        }
+        if let Some(TextReadPolicy::RegisteredEditor { window_id }) =
+            self.config.text_policy.as_ref()
+            && frame.window_id != *window_id
+        {
+            return Err("native frame changed its fixed registered window".into());
         }
         let geometry = Geometry::from(&frame);
         if self.geometry.as_ref().is_some_and(|old| old != &geometry) {
@@ -878,8 +1856,51 @@ impl WatchTracker {
     }
 
     fn observation(&mut self, header: &Header, value: Value) -> Result<WatchReport, String> {
-        let observation: Observation = serde_json::from_value(value)
+        let mut observation: Observation = serde_json::from_value(value)
             .map_err(|error| format!("invalid native watch structure: {error}"))?;
+        let has_first_save_source_proof = observation
+            .structure
+            .owned_first_save_source_proof
+            .is_some();
+        let has_first_save_saved_document_proof = observation
+            .structure
+            .owned_first_save_saved_document_proof
+            .is_some();
+        if (has_first_save_source_proof || has_first_save_saved_document_proof)
+            && self.config.owned_first_save_scope.is_none()
+        {
+            return Err("native watch returned unregistered owned first-save evidence".into());
+        }
+        if has_first_save_source_proof && has_first_save_saved_document_proof {
+            return Err("native watch returned conflicting first-save proof kinds".into());
+        }
+        if has_first_save_source_proof || has_first_save_saved_document_proof {
+            let registration = self
+                .config
+                .owned_untitled_document_bootstrap
+                .as_deref()
+                .ok_or("owned first-save proof has no original private registration")?;
+            crate::config::validate_owned_first_save_directory(registration)?;
+            validate_owned_first_save_observation_scope(&observation)?;
+        } else if self.config.owned_first_save_scope.is_some()
+            && observation
+                .structure
+                .owned_untitled_document_evidence
+                .is_none()
+        {
+            let registration = self
+                .config
+                .owned_untitled_document_bootstrap
+                .as_deref()
+                .ok_or("owned first-save scope has no original private registration")?;
+            crate::config::validate_owned_first_save_directory(registration)?;
+            validate_owned_first_save_observation_scope(&observation)?;
+        } else if let Some(registration) = self.config.owned_untitled_document_bootstrap.as_deref()
+        {
+            crate::config::validate_untitled_document_directory(registration)?;
+            validate_untitled_observation_scope(&observation)?;
+        }
+        let ax_only_ocr_placeholder = is_ax_only_ocr_placeholder(&observation);
         self.pin_pid(observation.structure.app.pid)?;
         crate::native::validate_observer_coverage(
             &observation.structure.objects,
@@ -954,6 +1975,98 @@ impl WatchTracker {
             &observation,
             &snapshot_id,
         )?;
+        let owned_untitled_document_evidence = map_owned_untitled_document_evidence(
+            &self.config,
+            &self.clock_domain,
+            self.origin_unix_ms,
+            header,
+            &observation,
+            &snapshot_id,
+        )?;
+        if let Some(evidence) = &owned_untitled_document_evidence
+            && let Some(scope) = self.config.owned_first_save_scope.as_deref()
+            && (evidence.window_id != scope.owner_window_id
+                || self
+                    .owned_untitled_window_id
+                    .as_ref()
+                    .is_some_and(|window_id| window_id != &evidence.window_id))
+        {
+            return Err("untitled receiver changed the frozen first-save owner window".into());
+        }
+        let first_save_context = OwnedFirstSaveProjectionContext {
+            config: &self.config,
+            source_clock_domain: &self.clock_domain,
+            origin_unix_ms: self.origin_unix_ms,
+            session_epoch: self.session_epoch,
+            header,
+            started_unix_ms: observation.structure_started_unix_ms,
+            finished_unix_ms: observation.structure_finished_unix_ms,
+            started_uptime_ns: observation.structure_started_uptime_ns,
+            finished_uptime_ns: observation.structure_finished_uptime_ns,
+            pinned_identity_namespace: self.owned_identity_boundary_namespace.as_deref(),
+            pinned_identity_generation: self.owned_identity_boundary_generation,
+            pinned_window_id: self.owned_untitled_window_id.as_deref(),
+        };
+        let first_save_event = if let Some(raw) =
+            observation.structure.owned_first_save_source_proof.as_ref()
+        {
+            if !matches!(
+                self.pending_owned_first_save.as_ref(),
+                Some(interaction_contracts::desktop::source::SourceCommand::ObserveOwnedFirstSaveStage {
+                    scope,
+                    stage,
+                }) if scope.as_ref() == &raw.scope && stage == &raw.stage
+            ) {
+                return Err(
+                    "native watch returned unsolicited or mismatched first-save stage proof".into(),
+                );
+            }
+            Some(OwnedFirstSaveSourceEvent::Stage(Box::new(
+                map_owned_first_save_source_proof(raw, &first_save_context)?,
+            )))
+        } else if let Some(raw) = observation
+            .structure
+            .owned_first_save_saved_document_proof
+            .as_ref()
+        {
+            if !matches!(
+                self.pending_owned_first_save.as_ref(),
+                Some(interaction_contracts::desktop::source::SourceCommand::ObserveOwnedFirstSaveSavedDocument {
+                    scope,
+                }) if scope.as_ref() == &raw.scope
+            ) {
+                return Err(
+                    "native watch returned unsolicited or mismatched saved-document proof".into(),
+                );
+            }
+            Some(OwnedFirstSaveSourceEvent::SavedDocument(Box::new(
+                map_owned_first_save_saved_document_proof(raw, &first_save_context)?,
+            )))
+        } else {
+            None
+        };
+        if let Some(event) = &first_save_event {
+            event
+                .validate_at(
+                    header
+                        .received_unix_ms
+                        .checked_sub(self.origin_unix_ms)
+                        .ok_or("first-save callback predates the Source clock")?,
+                )
+                .map_err(|_| "first-save Source event is invalid after clock conversion")?;
+        }
+        let snapshot_observed_ms = first_save_event
+            .as_ref()
+            .map(|event| match event {
+                OwnedFirstSaveSourceEvent::Stage(proof) => proof.read.observed_ms,
+                OwnedFirstSaveSourceEvent::SavedDocument(proof) => proof.observed_ms,
+            })
+            .or_else(|| {
+                owned_untitled_document_evidence
+                    .as_ref()
+                    .map(|evidence| evidence.provenance.observed_ms)
+            })
+            .unwrap_or(source_ms);
         if let Some(boundary) = owned_document_evidence
             .as_ref()
             .map(|evidence| &evidence.provenance.identity_boundary)
@@ -970,13 +2083,104 @@ impl WatchTracker {
                 return Err("owned-document identity boundary changed or moved backwards".into());
             }
         }
+        if let Some(boundary) = owned_untitled_document_evidence
+            .as_ref()
+            .map(|evidence| &evidence.provenance.identity_boundary)
+        {
+            validate_untitled_identity_boundary_pin(
+                self.owned_identity_boundary_namespace.as_deref(),
+                self.owned_identity_boundary_generation,
+                boundary,
+            )?;
+        }
         self.check_window_provenance(header, &observation.structure)?;
         self.check_menu_provenance(header, &observation.structure)?;
         self.check_focus_provenance(header, &observation.structure)?;
+        let next_row_popup_anchor = attach_row_popup_projection(
+            &self.config,
+            &mut observation.structure,
+            header,
+            source_ms,
+            self.row_popup_anchor.as_ref(),
+        )?;
         crate::native::validate_requested_table_scope(
             &self.config,
             observation.structure.table_scope_search.as_ref(),
         )?;
+        let raw_finished_ms = observation.structure_finished_unix_ms;
+        let raw_row_revisit = observation.structure.row_revisit.take();
+        let modal_update = attach_modal_projection(
+            &mut observation.structure,
+            ModalProjectionContext {
+                config: &self.config,
+                header,
+                session_epoch: self.session_epoch,
+                raw_finished_ms,
+                source_ms,
+                prior_identity: self.modal_identity.as_ref(),
+                prior_anchor: self.modal_menu_anchor.as_ref(),
+            },
+        )?;
+        if self.config.modal_scope.is_some()
+            && let Some(frame_ref) = observation.frame_ref.as_deref()
+        {
+            let expected_parent = if let Some(context) = &observation.structure.modal_context {
+                Some((
+                    context.parent.window_id.as_str(),
+                    context.parent.frame,
+                    context.process.pid,
+                ))
+            } else {
+                observation
+                    .structure
+                    .modal_parent_activation_context
+                    .as_ref()
+                    .map(|context| {
+                        (
+                            context.parent.window_id.as_str(),
+                            context.parent.frame,
+                            context.process.pid,
+                        )
+                    })
+                    .or_else(|| {
+                        observation
+                            .structure
+                            .modal_completion_context
+                            .as_ref()
+                            .map(|context| match &context.result {
+                                ModalCompletionResult::Closed {
+                                    parent_window_id,
+                                    parent_window_frame,
+                                    ..
+                                }
+                                | ModalCompletionResult::CategoryReadback {
+                                    parent_window_id,
+                                    parent_window_frame,
+                                    ..
+                                } => (
+                                    parent_window_id.as_str(),
+                                    *parent_window_frame,
+                                    context.process.pid,
+                                ),
+                            })
+                    })
+            }
+            .ok_or("native modal frame has no same-read certified parent")?;
+            let image = self
+                .image
+                .as_ref()
+                .ok_or("native modal observation references no current captured image")?;
+            if image.id != frame_ref
+                || image.geometry.window != expected_parent.0
+                || image.geometry.window_frame != expected_parent.1
+                || image.geometry.pid != expected_parent.2
+                || self.config.modal_parent_window_id.as_deref() != Some(expected_parent.0)
+            {
+                return Err(
+                    "native modal frame differs from the exact certified parent window".into(),
+                );
+            }
+        }
         let (target_context, target_process) = map_background_target_context(
             &self.config,
             self.session_epoch,
@@ -1002,14 +2206,27 @@ impl WatchTracker {
                 epoch: self.session_epoch,
             },
             clock_domain: self.clock_domain.clone(),
-            identity_boundary: observation.structure.identity_boundary.clone(),
+            identity_boundary: owned_untitled_document_evidence
+                .as_ref()
+                .map(|evidence| evidence.provenance.identity_boundary.clone())
+                .or_else(|| observation.structure.identity_boundary.clone()),
             // Preserve the current observation's exact image content ID. A
             // missing value remains missing; older frames are never inferred.
             frame_ref: observation.frame_ref.clone(),
             observer_coverage: observation.structure.observer_coverage.clone(),
+            modal_context: observation.structure.modal_context.take(),
+            modal_completion_context: observation.structure.modal_completion_context.take(),
+            modal_parent_activation_context: observation
+                .structure
+                .modal_parent_activation_context
+                .take(),
+            row_revisit: None,
             owned_document_evidence: owned_document_evidence.map(Box::new),
+            owned_untitled_document_evidence: owned_untitled_document_evidence
+                .clone()
+                .map(Box::new),
             source_sequence: header.sequence,
-            observed_ms: source_ms,
+            observed_ms: snapshot_observed_ms,
             global_focus: observation
                 .structure
                 .global_focus
@@ -1032,18 +2249,68 @@ impl WatchTracker {
             table_viewports: observation.structure.table_viewports,
             table_scope_search: observation.structure.table_scope_search,
         };
+        if let Some(raw) = raw_row_revisit {
+            let scope = self
+                .config
+                .row_revisit_scope
+                .as_ref()
+                .ok_or("native helper emitted row revisit data without a configured scope")?;
+            let expected_window_id = match self.config.text_policy.as_ref() {
+                Some(TextReadPolicy::RegisteredEditor { window_id }) => window_id.as_str(),
+                _ => return Err("row revisit has no trusted fixed-window policy".into()),
+            };
+            let trusted_source_session_id = self
+                .window_source_session_id
+                .clone()
+                .ok_or("row revisit has no previously trusted Source window session")?;
+            let trusted_process = self
+                .window_process
+                .clone()
+                .ok_or("row revisit has no previously trusted Source process birth")?;
+            snapshot.row_revisit = Some(crate::native::row_revisit::attach_trusted_read_identity(
+                raw,
+                scope,
+                &trusted_source_session_id,
+                &trusted_process,
+                expected_window_id,
+                raw_finished_ms,
+                &snapshot,
+            )?);
+        }
         crate::native::normalize_snapshot_provenance(&mut snapshot, header.sequence);
         crate::native::validate_native_global_focus_window(&snapshot)?;
         snapshot
             .validate()
             .map_err(|error| format!("invalid native AX snapshot: {error}"))?;
+        if let Some(event) = &first_save_event {
+            self.accept_owned_first_save_event(event)?;
+        }
+        if let Some(evidence) = &owned_untitled_document_evidence {
+            self.owned_untitled_window_id = Some(evidence.window_id.clone());
+        }
+        if let Some(anchor) = next_row_popup_anchor {
+            self.row_popup_anchor = Some(anchor);
+        }
+        self.modal_identity = modal_update.identity;
+        self.modal_menu_anchor = modal_update.menu_anchor;
         self.track_read_scoped_tokens(read_identity, &snapshot.objects)?;
         if let Some(boundary) = &snapshot.identity_boundary {
             self.identity_boundary_namespace = Some(boundary.namespace.clone());
             self.identity_boundary_generation = Some(boundary.generation);
         }
+        if let Some(projection) = &snapshot.row_revisit {
+            self.window_source_session_id = Some(projection.read.window.source_session_id.clone());
+            self.window_process = Some(projection.read.window.process.clone());
+        }
         if let Some(boundary) = snapshot
             .owned_document_evidence
+            .as_ref()
+            .map(|evidence| &evidence.provenance.identity_boundary)
+        {
+            self.owned_identity_boundary_namespace = Some(boundary.namespace.clone());
+            self.owned_identity_boundary_generation = Some(boundary.generation);
+        }
+        if let Some(boundary) = owned_untitled_document_evidence
             .as_ref()
             .map(|evidence| &evidence.provenance.identity_boundary)
         {
@@ -1073,27 +2340,29 @@ impl WatchTracker {
             observer_state,
             crate::native::observer_coverage_reason(&snapshot.observer_coverage),
         )?);
-        let frame_matches = self
-            .image
-            .as_ref()
-            .is_some_and(|image| observation.frame_ref.as_ref() == Some(&image.id));
-        report.health.push(
-            self.health(
-                header,
-                SourceKind::Ocr,
-                if !frame_matches || !observation.permissions.screen_capture {
-                    SourceState::Unavailable
-                } else if observation.ocr.complete {
-                    SourceState::Available
-                } else {
-                    SourceState::Degraded
-                },
-                observation
-                    .ocr
-                    .reason
-                    .or_else(|| observation.errors.first().map(short)),
-            )?,
-        );
+        if !ax_only_ocr_placeholder {
+            let frame_matches = self
+                .image
+                .as_ref()
+                .is_some_and(|image| observation.frame_ref.as_ref() == Some(&image.id));
+            report.health.push(
+                self.health(
+                    header,
+                    SourceKind::Ocr,
+                    if !frame_matches || !observation.permissions.screen_capture {
+                        SourceState::Unavailable
+                    } else if observation.ocr.complete {
+                        SourceState::Available
+                    } else {
+                        SourceState::Degraded
+                    },
+                    observation
+                        .ocr
+                        .reason
+                        .or_else(|| observation.errors.first().map(short)),
+                )?,
+            );
+        }
         if self.config.background_target.is_some() {
             report.health.push(self.health(
                 header,
@@ -1102,7 +2371,10 @@ impl WatchTracker {
                 Some("background AX-only Source does not capture pixels".into()),
             )?);
         }
-        report.snapshot = Some(snapshot);
+        if first_save_event.is_none() {
+            report.snapshot = Some(snapshot);
+        }
+        report.owned_first_save_source_event = first_save_event;
         Ok(report)
     }
 
@@ -1557,11 +2829,17 @@ mod background_target_context_tests {
             mode: NativeCaptureMode::Watch,
             text_policy: None,
             table_scope: None,
+            row_popup_scope: None,
+            row_revisit_scope: None,
+            modal_scope: None,
+            modal_parent_window_id: None,
             background_target: Some(BackgroundNativeTarget {
                 window_id: "window-7".into(),
                 process,
             }),
             owned_document_bootstrap: None,
+            owned_untitled_document_bootstrap: None,
+            owned_first_save_scope: None,
         }
     }
 
@@ -1631,6 +2909,9 @@ mod background_target_context_tests {
                 }),
                 identity_boundary: None,
                 owned_document_evidence: None,
+                owned_untitled_document_evidence: None,
+                owned_first_save_source_proof: None,
+                owned_first_save_saved_document_proof: None,
                 observer_coverage,
                 windows: vec![WindowInfo {
                     window_id: "window-7".into(),
@@ -1656,6 +2937,11 @@ mod background_target_context_tests {
                 window_context: None,
                 table_viewports: vec![],
                 table_scope_search: None,
+                row_popup_edit: None,
+                modal_context: None,
+                modal_completion_context: None,
+                modal_parent_activation_context: None,
+                row_revisit: None,
             },
             structure_started_uptime_ns: 1_900_000_000,
             structure_finished_uptime_ns: header.received_uptime_ns,
@@ -1838,11 +3124,17 @@ mod window_context_tests {
                 timeout_ms: 1000,
                 mode: crate::config::NativeCaptureMode::Watch,
                 table_scope: None,
+                row_popup_scope: None,
+                row_revisit_scope: None,
+                modal_scope: None,
+                modal_parent_window_id: None,
                 background_target: None,
                 text_policy: Some(TextReadPolicy::RegisteredEditor {
                     window_id: "window-1".into(),
                 }),
                 owned_document_bootstrap: None,
+                owned_untitled_document_bootstrap: None,
+                owned_first_save_scope: None,
             },
             7,
             "macos/7/window-test".into(),

@@ -6,7 +6,7 @@ use interaction_contracts::desktop::binding::{
 };
 use interaction_contracts::desktop::ids::RequestId;
 use interaction_contracts::desktop::planning::{ScrollDirection, ScrollToSpec};
-use interaction_contracts::desktop::source::{Rect, ScrollAxisState};
+use interaction_contracts::desktop::source::{Rect, ScrollAxisState, SourceIdentityBoundary};
 
 use super::*;
 
@@ -18,7 +18,12 @@ pub(super) struct ScrollRun {
     previous: Option<ScrollAxisState>,
     scroll_actions: u32,
     prepared_frame: Option<Rect>,
+    row_viewport_prepared_binding: Option<crate::environment::binding::RowViewportScrollBinding>,
+    row_viewport_prepared_identity_boundary: Option<SourceIdentityBoundary>,
     context: Option<(u64, u64, Option<String>, String, u32)>,
+    /// Enabled only for the Host-frozen LIST-03 plan. This path has a
+    /// dedicated proof and dispatch type; it never uses generic Bindings.
+    pub(super) row_viewport_scroll: bool,
 }
 
 impl ScrollRun {
@@ -30,7 +35,10 @@ impl ScrollRun {
             previous: None,
             scroll_actions: 0,
             prepared_frame: None,
+            row_viewport_prepared_binding: None,
+            row_viewport_prepared_identity_boundary: None,
             context: None,
+            row_viewport_scroll: false,
         }
     }
 
@@ -81,7 +89,11 @@ impl SkillRun {
         if !(1..=120).contains(&scroll.spec.pixels)
             || !(1..=16).contains(&scroll.spec.max_actions)
             || scroll.spec.container.semantic_target == scroll.destination.semantic_target
-            || scroll.spec.container.semantic_target != self.target
+            || if scroll.row_viewport_scroll {
+                scroll.destination.semantic_target != self.target
+            } else {
+                scroll.spec.container.semantic_target != self.target
+            }
         {
             return fail(
                 FailureCode::ContextUnresolved,
@@ -100,11 +112,50 @@ impl SkillRun {
             }
         };
         let floor = self.input_floor;
-        let env = match evidence(view.state, floor) {
-            Ok(env) => env,
-            Err(step) => return step,
+        let env = if scroll.row_viewport_scroll {
+            let Some(row) = scroll.destination.row.as_ref() else {
+                return fail(
+                    FailureCode::ContextUnresolved,
+                    "row viewport scrolling has no frozen row scope",
+                );
+            };
+            let env = if let Some(floor) = floor {
+                view.state.latest_since(floor)
+            } else {
+                view.state.latest()
+            };
+            let Some(env) = env else {
+                return SkillStep::AwaitEvidence {
+                    after_ms: floor.unwrap_or(0),
+                };
+            };
+            if !view
+                .state
+                .row_scope_usable(&row.table_scope, view.now_ms, view.max_age_ms)
+            {
+                return SkillStep::AwaitEvidence {
+                    after_ms: floor
+                        .unwrap_or(env.snapshot.observed_ms)
+                        .max(env.snapshot.observed_ms)
+                        .saturating_add(1),
+                };
+            }
+            env
+        } else {
+            match evidence(view.state, floor) {
+                Ok(env) => env,
+                Err(step) => return step,
+            }
         };
-        if !view.state.usable(view.now_ms, view.max_age_ms)
+        let state_usable = if scroll.row_viewport_scroll {
+            scroll.destination.row.as_ref().is_some_and(|row| {
+                view.state
+                    .row_scope_usable(&row.table_scope, view.now_ms, view.max_age_ms)
+            })
+        } else {
+            view.state.usable(view.now_ms, view.max_age_ms)
+        };
+        if !state_usable
             || env.snapshot.observed_ms > view.now_ms
             || view.now_ms.saturating_sub(env.snapshot.observed_ms) > view.max_age_ms
             || scroll
@@ -115,6 +166,14 @@ impl SkillRun {
                 after_ms: floor
                     .unwrap_or(0)
                     .max(env.snapshot.observed_ms.saturating_add(1)),
+            };
+        }
+        if scroll.row_viewport_scroll
+            && known.is_some_and(|known| env.snapshot.observed_ms <= known.end_ms)
+        {
+            let end_ms = known.expect("checked above").end_ms;
+            return SkillStep::AwaitEvidence {
+                after_ms: end_ms.saturating_add(1),
             };
         }
         let context = (
@@ -136,6 +195,17 @@ impl SkillRun {
         }
         scroll.context.get_or_insert(context);
         scroll.last_sequence = Some(env.snapshot.source_sequence);
+
+        if scroll.row_viewport_scroll {
+            let decision =
+                row_viewport_scroll_decision(view, scroll, known, preparing, self.actions);
+            return match decision {
+                RowViewportScrollDecision::Act(binding, kind, primitive) => {
+                    self.act_row_viewport_scroll(*binding, kind, primitive)
+                }
+                RowViewportScrollDecision::Done(result) => SkillStep::Done(result),
+            };
+        }
 
         // Recreate from this read even when source instance IDs are recycled or
         // replaced. Never move the old binding's proof onto a new instance.
@@ -295,12 +365,276 @@ impl SkillRun {
     }
 }
 
+enum RowViewportScrollDecision {
+    Act(
+        Box<crate::environment::binding::RowViewportScrollBinding>,
+        RowViewportScrollActionKind,
+        Primitive,
+    ),
+    Done(SkillResult),
+}
+
+fn same_row_viewport_identity(
+    prepared: &crate::environment::binding::RowViewportScrollBinding,
+    current: &crate::environment::binding::RowViewportScrollBinding,
+) -> bool {
+    use interaction_contracts::desktop::binding::DeviceContextWitness;
+    let (
+        DeviceContextWitness::TableViewportScrollV1 {
+            app: prepared_app,
+            window: prepared_window,
+            table: prepared_table,
+            target: prepared_target,
+            scroll_path: prepared_scroll_path,
+            viewport_frame: prepared_viewport_frame,
+            table_scope: prepared_table_scope,
+            ordered_columns: prepared_columns,
+            selector_columns: prepared_selectors,
+            ..
+        },
+        DeviceContextWitness::TableViewportScrollV1 {
+            app: current_app,
+            window: current_window,
+            table: current_table,
+            target: current_target,
+            scroll_path: current_scroll_path,
+            viewport_frame: current_viewport_frame,
+            table_scope: current_table_scope,
+            ordered_columns: current_columns,
+            selector_columns: current_selectors,
+            ..
+        },
+    ) = (
+        &prepared.proof.device_context,
+        &current.proof.device_context,
+    )
+    else {
+        return false;
+    };
+
+    prepared.row_semantic_target == current.row_semantic_target
+        && prepared.scroll_semantic_target == current.scroll_semantic_target
+        && prepared.target == current.target
+        && prepared.proof.fingerprint == current.proof.fingerprint
+        && prepared.proof.display_frame == current.proof.display_frame
+        && prepared.proof.continuity.scope == current.proof.continuity.scope
+        && prepared_app == current_app
+        && prepared_window == current_window
+        && prepared_table == current_table
+        && prepared_target.object == current_target.object
+        && prepared_target.group == current_target.group
+        && prepared_scroll_path == current_scroll_path
+        && prepared_viewport_frame == current_viewport_frame
+        && prepared_table_scope == current_table_scope
+        && prepared_columns == current_columns
+        && prepared_selectors == current_selectors
+}
+
+fn row_viewport_scroll_decision(
+    view: &mut SkillView<'_>,
+    scroll: &mut ScrollRun,
+    known: Option<Known>,
+    preparing: bool,
+    actions: u32,
+) -> RowViewportScrollDecision {
+    let Some(env) = view.state.latest() else {
+        return RowViewportScrollDecision::Done(SkillResult::Failed {
+            code: FailureCode::SourceInvalid,
+            reason: "row viewport scrolling has no current Source read".into(),
+        });
+    };
+    let exact_profile = scroll.spec.direction == ScrollDirection::Down
+        && scroll.spec.pixels == 120
+        && scroll.spec.max_actions == 16
+        && scroll.destination.row.is_some()
+        && scroll.spec.container.role_hint.as_deref() == Some("AXScrollArea");
+    if !exact_profile {
+        return RowViewportScrollDecision::Done(SkillResult::Failed {
+            code: FailureCode::ContextUnresolved,
+            reason: "row viewport search does not match the frozen LIST-03 scroll profile".into(),
+        });
+    }
+
+    // A visible row is positive local evidence and is resolved through the
+    // existing frozen row binder. If it is not unique, the dedicated proof
+    // compiler below also rejects it rather than authorizing another wheel.
+    if view
+        .bindings
+        .bind_row(env, &scroll.destination, view.now_ms, view.max_age_ms)
+        .is_ok()
+    {
+        return RowViewportScrollDecision::Done(if actions == 0 {
+            SkillResult::AlreadyDone
+        } else {
+            SkillResult::Succeeded
+        });
+    }
+    if known.is_some_and(|known| known.unknown) {
+        return RowViewportScrollDecision::Done(SkillResult::Failed {
+            code: FailureCode::EffectUnknown,
+            reason: "the row viewport scroll outcome is unknown; no further wheel is authorized"
+                .into(),
+        });
+    }
+
+    let target = scroll
+        .destination
+        .row
+        .as_ref()
+        .expect("profile checked a row target");
+    let nearest = target
+        .table_scope
+        .scroll_path
+        .last()
+        .expect("validated row scope has a nearest scroll container");
+    if scroll.spec.container.label != nearest.label
+        || scroll.spec.container.role_hint.as_deref() != Some(nearest.role.ax_role())
+    {
+        return RowViewportScrollDecision::Done(SkillResult::Failed {
+            code: FailureCode::ContextUnresolved,
+            reason: "row viewport search changed its frozen nearest container".into(),
+        });
+    }
+    let binding = match view.bindings.bind_row_viewport_scroll(
+        env,
+        &scroll.destination,
+        &scroll.spec.container.semantic_target,
+        &scroll.spec.container.label,
+        view.now_ms,
+        view.max_age_ms,
+    ) {
+        Ok(binding) => binding,
+        Err(_) => {
+            return RowViewportScrollDecision::Done(SkillResult::Failed {
+                code: FailureCode::ContextUnresolved,
+                reason: "the current complete local census cannot authorize the frozen row viewport scroll".into(),
+            });
+        }
+    };
+    let axis = match &binding.proof.device_context {
+        interaction_contracts::desktop::binding::DeviceContextWitness::TableViewportScrollV1 {
+            target,
+            ..
+        } => target
+            .scroll
+            .as_ref()
+            .and_then(|state| state.vertical.as_ref())
+            .filter(|axis| axis.valid()),
+        _ => None,
+    };
+    let Some(axis) = axis else {
+        return RowViewportScrollDecision::Done(SkillResult::Failed {
+            code: FailureCode::ContextUnresolved,
+            reason: "the exact Archive container has no valid vertical scroll metrics".into(),
+        });
+    };
+    if let Some(prepared) = &scroll.row_viewport_prepared_binding {
+        if env.snapshot.identity_boundary != scroll.row_viewport_prepared_identity_boundary
+            || !same_row_viewport_identity(prepared, &binding)
+        {
+            return RowViewportScrollDecision::Done(SkillResult::Failed {
+                code: FailureCode::ContextUnresolved,
+                reason:
+                    "the exact row viewport identity or geometry changed after pointer preparation"
+                        .into(),
+            });
+        }
+        if preparing
+            && (prepared.proof.device_context != binding.proof.device_context
+                || known.is_none_or(|known| known.unknown)
+                || binding.proof.continuity.source_sequence
+                    <= prepared.proof.continuity.source_sequence)
+        {
+            return RowViewportScrollDecision::Done(SkillResult::Failed {
+                code: FailureCode::ContextUnresolved,
+                reason: "the post-preparation Source read is not a newer identical viewport census"
+                    .into(),
+            });
+        }
+    } else if preparing {
+        return RowViewportScrollDecision::Done(SkillResult::Failed {
+            code: FailureCode::ContextUnresolved,
+            reason: "row viewport preparation has no admitted pre-input census".into(),
+        });
+    }
+    if scroll.scroll_actions > 0
+        && let Some(previous) = &scroll.previous
+        && axis.value <= previous.value
+        && !axis.max.is_some_and(|max| axis.value >= max)
+    {
+        return RowViewportScrollDecision::Done(SkillResult::Failed {
+            code: FailureCode::EffectUnknown,
+            reason: "the prior Archive wheel produced no downward progress".into(),
+        });
+    }
+    if axis.max.is_some_and(|max| axis.value >= max)
+        || scroll.scroll_actions >= scroll.spec.max_actions
+    {
+        return RowViewportScrollDecision::Done(SkillResult::NotFound {
+            observation_complete: true,
+            search_complete: false,
+            reason: "the bounded Archive viewport search ended without observing the frozen row"
+                .into(),
+        });
+    }
+    if scroll.row_viewport_prepared_binding.is_none() {
+        if actions >= 17 {
+            return RowViewportScrollDecision::Done(SkillResult::Failed {
+                code: FailureCode::BudgetExhausted,
+                reason: "the bounded row viewport search exhausted its preparation and wheel quota"
+                    .into(),
+            });
+        }
+        let Some((x, y)) = binding.proof.row_viewport_scroll_prepare_point() else {
+            return RowViewportScrollDecision::Done(SkillResult::Failed {
+                code: FailureCode::ContextUnresolved,
+                reason: "the exact table viewport has no bounded center point for preparation"
+                    .into(),
+            });
+        };
+        scroll.previous = Some(*axis);
+        scroll.row_viewport_prepared_identity_boundary = env.snapshot.identity_boundary.clone();
+        scroll.row_viewport_prepared_binding = Some(binding.clone());
+        return RowViewportScrollDecision::Act(
+            Box::new(binding),
+            RowViewportScrollActionKind::PreparePointer,
+            Primitive::PointerPosition { x, y },
+        );
+    }
+    if actions >= 17 {
+        return RowViewportScrollDecision::Done(SkillResult::Failed {
+            code: FailureCode::BudgetExhausted,
+            reason: "the bounded row viewport search exhausted its preparation and wheel quota"
+                .into(),
+        });
+    }
+    scroll.previous = Some(*axis);
+    scroll.scroll_actions += 1;
+    RowViewportScrollDecision::Act(
+        Box::new(binding),
+        RowViewportScrollActionKind::Wheel,
+        Primitive::Scroll { dx: 0, dy: -120 },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testkit::{EnvRig, meta};
-    use interaction_contracts::desktop::ids::ObjectRef;
-    use interaction_contracts::desktop::source::{ScrollState, StructureSnapshot, UiObject};
+    use interaction_contracts::desktop::domain::ExecutionDomain;
+    use interaction_contracts::desktop::ids::{BindingRef, ObjectRef};
+    use interaction_contracts::desktop::source::{
+        AppIdentity, AxActionName, GlobalFocusObservation, LayerKind, ObjectIdentityContinuity,
+        ObservationFact, ScrollState, SourceIdentityBoundary, StructureSnapshot, TableViewport,
+        TableViewportCell, TableViewportColumn, TableViewportRow, UiObject, UiValue,
+    };
+    use interaction_contracts::desktop::table_scope::{
+        TableScopeCandidate, TableScopePathElement, TableScopeSearch, TableScopeSearchState,
+    };
+    use interaction_contracts::desktop::task::{
+        ExpectedValue, RowColumnConditionSpec, RowContainerRole, RowContainerScope, RowTableScope,
+        RowTargetSpec,
+    };
 
     fn spec(id: &str, label: &str, role: &str) -> TargetSpec {
         TargetSpec {
@@ -310,6 +644,299 @@ mod tests {
             group: None,
             role_hint: Some(role.into()),
         }
+    }
+
+    fn archive_scope() -> RowTableScope {
+        RowTableScope {
+            scroll_path: vec![
+                RowContainerScope {
+                    role: RowContainerRole::AxScrollArea,
+                    label: "Preferences content".into(),
+                },
+                RowContainerScope {
+                    role: RowContainerRole::AxScrollArea,
+                    label: "Archive".into(),
+                },
+            ],
+            column_headers: vec!["Archive item".into()],
+        }
+    }
+
+    fn archive_target() -> TargetSpec {
+        TargetSpec {
+            semantic_target: SemanticTargetRef::new("archive-row").unwrap(),
+            label: "Archived item 103".into(),
+            group: None,
+            role_hint: Some("AXRow".into()),
+            row: Some(RowTargetSpec {
+                table_scope: archive_scope(),
+                conditions: vec![RowColumnConditionSpec {
+                    column_name: "Archive item".into(),
+                    value: ExpectedValue::Text {
+                        value: "Archived item 103".into(),
+                    },
+                }],
+            }),
+        }
+    }
+
+    fn fixture_object(
+        root: &UiObject,
+        id: &str,
+        parent: Option<ObjectRef>,
+        role: &str,
+        frame: Rect,
+        label: Option<&str>,
+    ) -> UiObject {
+        let mut object = root.clone();
+        object.instance_ref = ObjectRef::new(id).unwrap();
+        object.parent = parent;
+        object.role = role.into();
+        object.subrole = None;
+        object.title = None;
+        object.description = label.map(str::to_owned);
+        object.value = None;
+        object.enabled = true;
+        object.focused = false;
+        object.frame = frame;
+        object.actions.clear();
+        object.ax_action_names = None;
+        object.in_view = true;
+        object.group = None;
+        object.secure = false;
+        object.scroll = None;
+        object.identity_continuity = ObjectIdentityContinuity::ReadScoped;
+        object
+    }
+
+    fn archive_snapshot(
+        app: &sim_world::app::SimApp,
+        sequence: u64,
+        observed_ms: u64,
+        scroll_value: f64,
+        visible_target: bool,
+    ) -> StructureSnapshot {
+        let mut snapshot = app.snapshot(&meta(sequence, observed_ms));
+        snapshot.app = AppIdentity {
+            bundle_id: "com.lingxi.computer-user.mvp-fixture".into(),
+            name: "Interaction Fixture".into(),
+            pid: 42,
+        };
+        let mut root = snapshot
+            .objects
+            .iter()
+            .find(|object| object.role == "AXWindow" && object.parent.is_none())
+            .expect("simulated app has a window root")
+            .clone();
+        root.subrole = Some("AXStandardWindow".into());
+        root.identity_continuity = ObjectIdentityContinuity::ReadScoped;
+        let root_ref = root.instance_ref.clone();
+        let window_id = root.window_id.clone();
+        let window_frame = root.frame;
+        let outer_frame = Rect {
+            x: window_frame.x + 10.0,
+            y: window_frame.y + 10.0,
+            width: window_frame.width - 20.0,
+            height: window_frame.height - 20.0,
+        };
+        let viewport_frame = Rect {
+            x: outer_frame.x + 10.0,
+            y: outer_frame.y + 30.0,
+            width: outer_frame.width - 20.0,
+            height: outer_frame.height - 60.0,
+        };
+        let row_frame = Rect {
+            x: viewport_frame.x + 8.0,
+            y: viewport_frame.y + 28.0,
+            width: viewport_frame.width - 16.0,
+            height: 24.0,
+        };
+        let outer_ref = ObjectRef::new("preferences-scroll").unwrap();
+        let archive_ref = ObjectRef::new("archive-scroll").unwrap();
+        let table_ref = ObjectRef::new("archive-table").unwrap();
+        let column_ref = ObjectRef::new("archive-column").unwrap();
+        let header_ref = ObjectRef::new("archive-header").unwrap();
+        let row_ref = ObjectRef::new("other-archive-row").unwrap();
+        let cell_ref = ObjectRef::new("other-archive-cell").unwrap();
+
+        let outer = fixture_object(
+            &root,
+            outer_ref.as_str(),
+            Some(root_ref.clone()),
+            "AXScrollArea",
+            outer_frame,
+            Some("Preferences content"),
+        );
+        let mut archive = fixture_object(
+            &root,
+            archive_ref.as_str(),
+            Some(outer_ref.clone()),
+            "AXScrollArea",
+            viewport_frame,
+            Some("Archive"),
+        );
+        // The real fixture reports AXEnabled=false for this scroll container;
+        // wheel eligibility comes from the fresh vertical scroll witness.
+        archive.enabled = false;
+        archive.scroll = Some(ScrollState {
+            horizontal: None,
+            vertical: Some(ScrollAxisState {
+                value: scroll_value,
+                min: Some(0.0),
+                max: Some(10_000.0),
+            }),
+        });
+        let table = fixture_object(
+            &root,
+            table_ref.as_str(),
+            Some(archive_ref.clone()),
+            "AXTable",
+            viewport_frame,
+            None,
+        );
+        let mut column = fixture_object(
+            &root,
+            column_ref.as_str(),
+            Some(table_ref.clone()),
+            "AXColumn",
+            viewport_frame,
+            Some("Archive item"),
+        );
+        column.frame.height = 24.0;
+        let column_frame = column.frame;
+        let mut header = fixture_object(
+            &root,
+            header_ref.as_str(),
+            Some(column_ref.clone()),
+            "AXButton",
+            column.frame,
+            Some("Archive item"),
+        );
+        header.subrole = Some("AXSortButton".into());
+        header.actions = vec![AxActionName::Press];
+        let row = fixture_object(
+            &root,
+            row_ref.as_str(),
+            Some(table_ref.clone()),
+            "AXRow",
+            row_frame,
+            None,
+        );
+        let cell_value = if visible_target {
+            "Archived item 103"
+        } else {
+            "Another archived item"
+        };
+        let cell = fixture_object(
+            &root,
+            cell_ref.as_str(),
+            Some(row_ref.clone()),
+            "AXCell",
+            row_frame,
+            None,
+        );
+        let mut cell = cell;
+        cell.value = Some(UiValue::Text(cell_value.into()));
+
+        let active_app = snapshot.app.clone();
+        snapshot.global_focus = GlobalFocusObservation {
+            app: ObservationFact::Known {
+                value: active_app.clone(),
+            },
+            window_id: ObservationFact::Known {
+                value: window_id.clone(),
+            },
+        };
+        for window in &mut snapshot.windows {
+            if window.window_id == window_id {
+                window.owner_bundle_id = active_app.bundle_id.clone();
+                window.frame = window_frame;
+                window.kind = LayerKind::Window;
+                window.modal = false;
+            }
+        }
+        snapshot.identity_boundary = Some(SourceIdentityBoundary {
+            namespace: "11111111-1111-4111-8111-111111111111".into(),
+            generation: 1,
+        });
+        snapshot.objects = vec![
+            root,
+            outer.clone(),
+            archive.clone(),
+            table,
+            column,
+            header,
+            row,
+        ];
+        snapshot.objects.push(cell);
+        let row_cell = TableViewportCell {
+            instance_ref: Some(cell_ref),
+            parent_instance_ref: Some(row_ref.clone()),
+            frame: row_frame,
+            row_ax_index: Some(0),
+            column_ax_index: Some(0),
+            column_instance_ref: Some(column_ref.clone()),
+            header_instance_ref: Some(header_ref.clone()),
+            column_header: Some("Archive item".into()),
+            value: Some(UiValue::Text(cell_value.into())),
+        };
+        snapshot.table_viewports = vec![TableViewport {
+            table_instance_ref: table_ref.clone(),
+            scroll_container_instance_ref: archive_ref.clone(),
+            process_id: active_app.pid,
+            ax_enabled: interaction_contracts::desktop::source::AxEnabledObservation::Enabled,
+            table_frame: viewport_frame,
+            viewport_frame,
+            visible_rows_complete: true,
+            visible_rows: vec![TableViewportRow {
+                instance_ref: Some(row_ref.clone()),
+                parent_instance_ref: table_ref.clone(),
+                frame: row_frame,
+                ax_enabled: interaction_contracts::desktop::source::AxEnabledObservation::Enabled,
+                accessibility_identifier: None,
+                ax_index: Some(0),
+                selected: None,
+                ax_selected_settable: None,
+                cells_complete: true,
+                cells: vec![row_cell],
+            }],
+            columns_complete: true,
+            columns: vec![TableViewportColumn {
+                instance_ref: Some(column_ref.clone()),
+                parent_instance_ref: table_ref.clone(),
+                frame: column_frame,
+                header_instance_ref: Some(header_ref),
+                header: Some("Archive item".into()),
+                ax_index: Some(0),
+            }],
+        }];
+        snapshot.table_scope_search = Some(TableScopeSearch {
+            row_popup_edit: None,
+            requested_scope: archive_scope(),
+            process_id: active_app.pid,
+            window_id: window_id.clone(),
+            state: TableScopeSearchState::Complete,
+            candidates: vec![TableScopeCandidate {
+                table_instance_ref: table_ref,
+                scroll_container_instance_ref: archive_ref,
+                scroll_path: vec![
+                    TableScopePathElement {
+                        instance_ref: outer_ref,
+                        label: "Preferences content".into(),
+                        frame: outer_frame,
+                    },
+                    TableScopePathElement {
+                        instance_ref: ObjectRef::new("archive-scroll").unwrap(),
+                        label: "Archive".into(),
+                        frame: viewport_frame,
+                    },
+                ],
+                column_headers: vec!["Archive item".into()],
+            }],
+        });
+        sim_world::app::refresh_simulated_observer_coverage(&mut snapshot);
+        snapshot.validate().unwrap();
+        snapshot
     }
 
     struct Rig {
@@ -498,6 +1125,224 @@ mod tests {
                 end_ms: self.env.now_ms + 10,
             });
         }
+    }
+
+    struct RowRig {
+        env: EnvRig,
+        template: StructureSnapshot,
+        run: SkillRun,
+    }
+
+    impl RowRig {
+        fn new() -> Self {
+            let mut env = EnvRig::new();
+            let template = archive_snapshot(&env.app, 1, 100, 0.0, false);
+            env.state.admit(template.clone(), 100, &env.pack).unwrap();
+            env.now_ms = 100;
+            env.sequence = 1;
+            let target = archive_target();
+            let container = spec("scroll-archive", "Archive", "AXScrollArea");
+            let run = SkillRun::new(
+                Skill::ScrollTo,
+                target.semantic_target.clone(),
+                None,
+                BindingRef::new("row-scroll-seed").unwrap(),
+            )
+            .with_execution_domain(ExecutionDomain::Simulated)
+            .with_scroll(
+                ScrollToSpec {
+                    container,
+                    direction: ScrollDirection::Down,
+                    pixels: 120,
+                    max_actions: 16,
+                },
+                target,
+            )
+            .with_row_viewport_scroll();
+            Self { env, template, run }
+        }
+
+        fn advance(&mut self) -> SkillStep {
+            self.run.advance(&mut SkillView {
+                state: &self.env.state,
+                bindings: &mut self.env.bindings,
+                pack: &self.env.pack,
+                now_ms: self.env.now_ms,
+                max_age_ms: 2_000,
+            })
+        }
+
+        fn complete(&mut self) {
+            self.run.acted(ActionOutcome::Completed {
+                end_ms: self.env.now_ms + 10,
+            });
+        }
+
+        fn unknown(&mut self) {
+            self.run.acted(ActionOutcome::Unknown {
+                at_ms: self.env.now_ms + 10,
+            });
+        }
+
+        fn read(&mut self, value: f64, observed_ms: u64, resize_container: bool) {
+            self.env.sequence += 1;
+            self.env.now_ms = observed_ms;
+            let mut snapshot =
+                archive_snapshot(&self.env.app, self.env.sequence, observed_ms, value, false);
+            if resize_container {
+                let container = snapshot
+                    .objects
+                    .iter_mut()
+                    .find(|object| object.instance_ref.as_str() == "archive-scroll")
+                    .unwrap();
+                container.frame.x -= 1.0;
+                container.frame.width += 2.0;
+                snapshot.table_scope_search.as_mut().unwrap().candidates[0].scroll_path[1].frame =
+                    container.frame;
+            }
+            self.env
+                .state
+                .admit(snapshot, observed_ms, &self.env.pack)
+                .unwrap();
+            self.env
+                .bindings
+                .revalidate(self.env.state.latest().unwrap());
+        }
+    }
+
+    #[test]
+    fn row_scroll_requires_one_center_preparation_and_a_strictly_new_identical_read() {
+        let mut rig = RowRig::new();
+        let (center_x, center_y) = rig.template.table_viewports[0].viewport_frame.center();
+        let SkillStep::RowViewportScroll(prepare) = rig.advance() else {
+            panic!("the row route starts with its typed pointer preparation")
+        };
+        assert_eq!(prepare.kind, RowViewportScrollActionKind::PreparePointer);
+        assert_eq!(
+            prepare.primitive,
+            Primitive::PointerPosition {
+                x: center_x.round() as i32,
+                y: center_y.round() as i32,
+            }
+        );
+        rig.complete();
+        assert!(matches!(rig.advance(), SkillStep::AwaitEvidence { .. }));
+        rig.read(0.0, 111, false);
+        let SkillStep::RowViewportScroll(wheel) = rig.advance() else {
+            panic!("a fresh exact read after preparation authorizes one wheel")
+        };
+        assert_eq!(wheel.kind, RowViewportScrollActionKind::Wheel);
+        assert_eq!(wheel.primitive, Primitive::Scroll { dx: 0, dy: -120 });
+        assert_eq!(rig.run.actions(), 2);
+        assert_eq!(rig.run.scroll.as_ref().unwrap().scroll_actions, 1);
+    }
+
+    #[test]
+    fn row_scroll_never_wheels_after_unknown_preparation_or_same_time_read() {
+        let mut unknown = RowRig::new();
+        assert!(matches!(
+            unknown.advance(),
+            SkillStep::RowViewportScroll(plan)
+                if plan.kind == RowViewportScrollActionKind::PreparePointer
+        ));
+        unknown.unknown();
+        unknown.read(0.0, 111, false);
+        assert!(matches!(
+            unknown.advance(),
+            SkillStep::Done(SkillResult::Failed {
+                code: FailureCode::EffectUnknown,
+                ..
+            })
+        ));
+        assert_eq!(unknown.run.actions(), 1);
+        assert_eq!(unknown.run.scroll.as_ref().unwrap().scroll_actions, 0);
+
+        let mut same_time = RowRig::new();
+        assert!(matches!(
+            same_time.advance(),
+            SkillStep::RowViewportScroll(plan)
+                if plan.kind == RowViewportScrollActionKind::PreparePointer
+        ));
+        same_time.complete();
+        same_time.read(0.0, 110, false);
+        assert!(matches!(
+            same_time.advance(),
+            SkillStep::AwaitEvidence { after_ms: 111 }
+        ));
+        assert_eq!(same_time.run.actions(), 1);
+        assert_eq!(same_time.run.scroll.as_ref().unwrap().scroll_actions, 0);
+        same_time.read(0.0, 111, false);
+        assert!(matches!(
+            same_time.advance(),
+            SkillStep::RowViewportScroll(plan)
+                if plan.kind == RowViewportScrollActionKind::Wheel
+        ));
+    }
+
+    #[test]
+    fn row_scroll_rejects_any_exact_container_geometry_change_after_preparation() {
+        let mut rig = RowRig::new();
+        assert!(matches!(
+            rig.advance(),
+            SkillStep::RowViewportScroll(plan)
+                if plan.kind == RowViewportScrollActionKind::PreparePointer
+        ));
+        rig.complete();
+        // Keep the viewport center unchanged while changing the exact
+        // AXScrollArea frame, so rounded point equality cannot hide a resize.
+        rig.read(0.0, 111, true);
+        assert!(matches!(
+            rig.advance(),
+            SkillStep::Done(SkillResult::Failed {
+                code: FailureCode::ContextUnresolved,
+                ..
+            })
+        ));
+        assert_eq!(rig.run.actions(), 1);
+        assert_eq!(rig.run.scroll.as_ref().unwrap().scroll_actions, 0);
+    }
+
+    #[test]
+    fn row_scroll_stops_at_one_preparation_plus_sixteen_wheels() {
+        let mut rig = RowRig::new();
+        assert!(matches!(
+            rig.advance(),
+            SkillStep::RowViewportScroll(plan)
+                if plan.kind == RowViewportScrollActionKind::PreparePointer
+        ));
+        rig.complete();
+        rig.read(0.0, 111, false);
+        for wheel_index in 0..16 {
+            let SkillStep::RowViewportScroll(plan) = rig.advance() else {
+                panic!("wheel {wheel_index} should fit the frozen sixteen-wheel bound")
+            };
+            assert_eq!(plan.kind, RowViewportScrollActionKind::Wheel);
+            assert_eq!(plan.primitive, Primitive::Scroll { dx: 0, dy: -120 });
+            assert_eq!(rig.run.actions(), wheel_index + 2);
+            assert_eq!(
+                rig.run.scroll.as_ref().unwrap().scroll_actions,
+                wheel_index + 1
+            );
+            if wheel_index < 15 {
+                rig.complete();
+                let observed_ms = rig.env.now_ms + 11;
+                rig.read((wheel_index as f64 + 1.0) * 120.0, observed_ms, false);
+            }
+        }
+        assert_eq!(rig.run.actions(), 17);
+        assert_eq!(rig.run.scroll.as_ref().unwrap().scroll_actions, 16);
+        rig.complete();
+        let observed_ms = rig.env.now_ms + 11;
+        rig.read(1_920.0, observed_ms, false);
+        assert!(matches!(
+            rig.advance(),
+            SkillStep::Done(SkillResult::NotFound {
+                observation_complete: true,
+                search_complete: false,
+                ..
+            })
+        ));
+        assert_eq!(rig.run.actions(), 17);
     }
 
     #[test]

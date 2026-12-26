@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { validateModelDescriptor } from './model-descriptor.mjs';
 
 const HASH = /^[a-f0-9]{64}$/;
 const DRIVER_STATUSES = new Set([
@@ -247,6 +248,16 @@ export function hasAcceptedModelAttribution(receipt, scope) {
   });
 }
 
+/** Confirms each Host ledger call row matches the frozen remote profile/model ID. */
+export function modelCallEvidenceMatchesDescriptor(receipt, modelDescriptor) {
+  const descriptor = validateModelDescriptor(modelDescriptor);
+  if (descriptor.descriptor_version !== 2 || !receipt?.admission?.accepted) return true;
+  const calls = receipt?.model_call_attribution?.calls;
+  if (!Array.isArray(calls)) return false;
+  const expectedProvider = `open_ai_compatible:${descriptor.provider_profile}`;
+  return calls.every(call => call.provider === expectedProvider && call.model === descriptor.model_id);
+}
+
 export function summarizeModelAttribution(receipt) {
   if (!receipt?.admission.accepted) return null;
   const calls = receipt.model_call_attribution.calls;
@@ -269,6 +280,7 @@ export function summarizeModelAttribution(receipt) {
     s2_request_rows: s2RequestRows,
     attribution_channels: attributionChannels,
     attribution_mode: attributionChannels.length === 0 ? 'none' : attributionChannels.length === 1 ? attributionChannels[0] : 'mixed',
+    model_calls: calls.map(call => ({ scope: call.scope, provider: call.provider, model: call.model, outcome: call.outcome })),
   };
 }
 

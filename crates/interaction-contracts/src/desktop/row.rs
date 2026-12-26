@@ -697,7 +697,12 @@ mod tests {
             window_context: None,
             table_scope_search: None,
             table_viewports: vec![],
+            modal_context: None,
+            modal_completion_context: None,
+            modal_parent_activation_context: None,
+            row_revisit: None,
             owned_document_evidence: None,
+            owned_untitled_document_evidence: None,
         };
         result.objects = vec![
             object(

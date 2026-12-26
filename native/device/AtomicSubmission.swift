@@ -118,6 +118,88 @@ struct NativeExecutionScope: Sendable {
             return true
         }
         guard !request.claimsBackgroundAX else { return false }
+        if request.claimsRowRevisitNavigation {
+            guard request.valid, request.validRowRevisitNavigationRequest,
+                  bundle == "com.lingxi.computer-user.mvp-fixture", let window,
+                  case .rowRevisitNavigationV1 = request.current_proof.continuity.scope,
+                  let context = request.context_witness.rowRevisitNavigation,
+                  context.validShape, context.source.process.stamp == stamp,
+                  context.app.pid == UInt32(pid), context.app.bundle_id == bundle,
+                  context.window.window_id == window,
+                  request.original_proof.fingerprint.app_pid == UInt32(pid),
+                  request.original_proof.fingerprint.app == bundle,
+                  request.original_proof.fingerprint.window_id == window,
+                  DeviceProcessStamp.read(pid) == stamp else { return false }
+            return true
+        }
+        if request.claimsModalParentActivation {
+            guard request.valid, request.validModalParentActivationRequest,
+                  bundle == "com.lingxi.computer-user.mvp-fixture", let window,
+                  case .modalParentActivationV1(let scope) = request.current_proof.continuity.scope,
+                  scope.parent_window_id == window,
+                  let context = request.context_witness.modalParentActivation,
+                  context.valid(for: scope), context.process.stamp == stamp,
+                  context.app.pid == UInt32(pid), context.app.bundle_id == bundle,
+                  request.original_proof.fingerprint.app_pid == UInt32(pid),
+                  request.original_proof.fingerprint.app == bundle,
+                  request.original_proof.fingerprint.window_id == window,
+                  DeviceProcessStamp.read(pid) == stamp else { return false }
+            return true
+        }
+        if request.claimsModal {
+            guard request.valid, request.validModalContextRequest,
+                  bundle == "com.lingxi.computer-user.mvp-fixture", let window,
+                  case .modalV1(let allowed) = request.current_proof.continuity.scope,
+                  let context = request.context_witness.modalSheet,
+                  context.valid(for: allowed, pinnedParentWindowID: window),
+                  context.app.pid == UInt32(pid), context.app.bundle_id == bundle,
+                  context.parent.window_id == window,
+                  context.sheet.parent_window_id == window,
+                  request.original_proof.fingerprint.app_pid == UInt32(pid),
+                  request.original_proof.fingerprint.app == bundle,
+                  request.original_proof.fingerprint.window_id == context.sheet.window.window_id,
+                  DeviceProcessStamp.read(pid) == stamp else { return false }
+            return true
+        }
+        if request.claimsRowPopupEdit {
+            guard request.valid, request.validRowPopupContextRequest,
+                  bundle == "com.lingxi.computer-user.mvp-fixture", window != nil,
+                  let context = request.context_witness.rowPopupEdit,
+                  context.app.pid == UInt32(pid), context.app.bundle_id == bundle,
+                  context.window.window_id == window,
+                  request.original_proof.fingerprint.app_pid == UInt32(pid),
+                  request.original_proof.fingerprint.app == bundle,
+                  request.original_proof.fingerprint.window_id == window,
+                  DeviceProcessStamp.read(pid) == stamp else { return false }
+            return true
+        }
+        if request.claimsRowViewportScrollPreparation {
+            guard request.valid, request.validRowViewportScrollPreparationRequest,
+                  request.action == "row_viewport_scroll_prepare",
+                  request.purpose == "row_viewport_scroll_prepare",
+                  window != nil,
+                  request.original_proof.fingerprint.app_pid == UInt32(pid),
+                  request.original_proof.fingerprint.app == bundle,
+                  request.original_proof.fingerprint.window_id == window,
+                  request.context_witness.tableViewportScroll?.app.pid == UInt32(pid),
+                  request.context_witness.tableViewportScroll?.app.bundle_id == bundle,
+                  request.context_witness.tableViewportScroll?.window.window_id == window,
+                  DeviceProcessStamp.read(pid) == stamp else { return false }
+            return true
+        }
+        if request.claimsRowViewportScroll {
+            guard request.valid, request.validRowViewportScrollRequest,
+                  request.action == "scroll", request.purpose == "row_viewport_scroll",
+                  window != nil,
+                  request.original_proof.fingerprint.app_pid == UInt32(pid),
+                  request.original_proof.fingerprint.app == bundle,
+                  request.original_proof.fingerprint.window_id == window,
+                  request.context_witness.tableViewportScroll?.app.pid == UInt32(pid),
+                  request.context_witness.tableViewportScroll?.app.bundle_id == bundle,
+                  request.context_witness.tableViewportScroll?.window.window_id == window,
+                  DeviceProcessStamp.read(pid) == stamp else { return false }
+            return true
+        }
         if request.action == "ax_set_selected_true" {
             guard request.valid, request.original_proof == request.current_proof,
                   request.original_proof.menu_scope == nil, request.original_proof.focus_scope == nil,
@@ -340,11 +422,29 @@ func atomicPress(_ ticket: NativeProbeTicket, state: GuardState, keyWitness: Key
     if ticket.request.claimsBackgroundAX {
         return atomicBackgroundAXPress(ticket, state: state)
     }
+    if ticket.request.claimsRowRevisitNavigation {
+        return atomicRowRevisitNavigation(ticket, state: state)
+    }
+    if ticket.request.claimsModalParentActivation {
+        return atomicModalParentActivation(ticket, state: state)
+    }
+    if ticket.request.claimsModal {
+        return atomicModalAction(ticket, state: state)
+    }
+    if ticket.request.claimsRowPopupEdit {
+        return atomicRowPopupEdit(ticket, state: state)
+    }
     if ticket.request.action == "ax_set_selected_true" { return atomicSetSelectedTrue(ticket, state: state) }
     if ticket.request.action == "key_press" { return atomicKey(ticket, state: state, witness: keyWitness) }
     if ticket.request.action == "activate_window" { return atomicActivateWindow(ticket, state: state) }
+    if ticket.request.claimsRowViewportScrollPreparation {
+        return atomicTableViewportScrollPrepare(ticket, state: state)
+    }
     if ticket.request.action == "pointer_move" { return atomicMove(ticket, state: state) }
     if ticket.request.action == "click" { return atomicClick(ticket, state: state) }
+    if ticket.request.claimsRowViewportScroll {
+        return atomicTableViewportScroll(ticket, state: state)
+    }
     if ticket.request.action == "scroll" { return atomicScroll(ticket, state: state) }
     if ticket.request.action == "ax_menu_press" { return atomicMenuPress(ticket, state: state) }
     if ticket.request.action == "ax_show_menu" {
@@ -778,10 +878,12 @@ func atomicActivateWindow(_ ticket: NativeProbeTicket, state: GuardState) -> Nat
     var initialRootFacts: NativeDeviceContextWindowRootFacts?
     var initialWholeContext: NativeBindingContextSnapshot?
     if let scopedRoot {
-        guard let inventory = readScopedWindowInventory(),
-              let facts = contextReader.readWindowRoot(scopedRoot,
+        guard let inventory = readScopedWindowInventory() else {
+            return refusal("scoped normal-window inventory unavailable")
+        }
+        guard let facts = contextReader.readWindowRoot(scopedRoot,
                   binding: fp, displayFrame: request.original_proof.display_frame) else {
-            return refusal("scoped normal-window root unavailable")
+            return refusal("scoped normal-window root facts unavailable")
         }
         initialWindowInventory = inventory
         initialRootFacts = facts

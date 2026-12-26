@@ -34,7 +34,7 @@ struct NativeBindingFingerprint: Codable, Sendable, Equatable {
         try fields.encode(sibling_index, forKey: .sibling_index); try fields.encode(frame, forKey: .frame)
         try fields.encode(scroll_container, forKey: .scroll_container)
     }
-    var valid: Bool {
+    private var validCommon: Bool {
         !app.isEmpty && app.utf8.count <= 256 && app_pid > 0 && !window_id.isEmpty && window_id.utf8.count <= 64 &&
         ((role == kAXWindowRole && subrole == kAXStandardWindowSubrole && ancestor_roles.isEmpty && group == nil && sibling_index == 0) ||
          (role != kAXWindowRole && !ancestor_roles.isEmpty && ancestor_roles.count <= 32 &&
@@ -44,7 +44,19 @@ struct NativeBindingFingerprint: Codable, Sendable, Equatable {
         label.utf8.count <= 512 && label == bindingLabel(label) &&
         (group == nil || (group!.utf8.count <= 512 && group == bindingLabel(group!))) &&
         sibling_index < 256 && frame.count == 4 && frame.allSatisfy { (-100_000...100_000).contains($0) } &&
-        frame[2] > 0 && frame[3] > 0 && scroll_container == nil
+        frame[2] > 0 && frame[3] > 0
+    }
+    var valid: Bool { validCommon && scroll_container == nil }
+    var validForRowPopup: Bool {
+        validCommon && role == kAXPopUpButtonRole
+            && ancestor_roles.first == kAXWindowRole
+            && ancestor_roles.filter({ $0 == kAXScrollAreaRole }).count == 1
+            && !ancestor_roles.contains(where: {
+                [kAXMenuRole, kAXMenuItemRole, kAXMenuBarRole, kAXSheetRole,
+                 "AXDialog", "AXPopover", kAXApplicationRole].contains($0)
+            })
+            && ((label == "status" && scroll_container == "preferences content")
+                || (label == "状态" && scroll_container == "偏好设置内容"))
     }
     var canonical: Data {
         let encoder = JSONEncoder()
@@ -482,8 +494,21 @@ final class NativeBindingReader {
         readBinding(hit, menuProfile: true, captureContext: false)?.fingerprint
     }
 
+    /// The only Device fingerprint allowed to carry a scroll-container label.
+    /// It is restricted to the fixed LIST-04 Status popup and its exact
+    /// Source-projected nearest scroll container.
+    func readRowPopup(_ hit: AXUIElement,
+                      expected: NativeBindingFingerprint) -> NativeBindingFingerprint? {
+        guard expected.validForRowPopup, expected.app == bundle,
+              expected.app_pid == UInt32(pid), expected.window_id == "window-\(windowID)" else { return nil }
+        let actual = readBinding(hit, menuProfile: false, captureContext: false,
+            rowPopupScrollContainer: expected.scroll_container)?.fingerprint
+        return actual == expected ? actual : nil
+    }
+
     private func readBinding(_ hit: AXUIElement, menuProfile: Bool,
-                             captureContext: Bool) -> BindingReadResult? {
+                             captureContext: Bool,
+                             rowPopupScrollContainer: String? = nil) -> BindingReadResult? {
         do {
             let role = try text(hit, kAXRoleAttribute)!
             guard allowedRoles.contains(role) else { return nil }
@@ -624,8 +649,10 @@ final class NativeBindingReader {
             }
             let proof = NativeBindingFingerprint(app: bundle, app_pid: UInt32(pid), window_id: "window-\(windowID)",
                 ancestor_roles: roles.reversed(), group: group.map(bindingLabel), role: role, subrole: subrole,
-                label: bindingLabel(label), sibling_index: sibling!, frame: frame.rounded, scroll_container: nil)
-            guard proof.valid, monotonicMS() < deadline else { return nil }
+                label: bindingLabel(label), sibling_index: sibling!, frame: frame.rounded,
+                scroll_container: rowPopupScrollContainer)
+            guard (rowPopupScrollContainer == nil ? proof.valid : proof.validForRowPopup),
+                  monotonicMS() < deadline else { return nil }
             if captureContext, computedGroup != proof.group { return nil }
             if captureContext {
                 context = NativeBindingContextSnapshot(fingerprint: proof, path: reversedPath,

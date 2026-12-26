@@ -1,9 +1,12 @@
 //! The host's menu transaction identity and its separately scoped evidence.
 use interaction_contracts::desktop::{
-    binding::{MenuBindingScope, MenuOpeningRef, instance_fingerprint, normalize_label},
-    device::{Receipt, ReceiptStatus},
+    binding::{
+        BindingProof, BindingProofScope, MenuBindingScope, MenuOpeningRef, RowPopupBindingScope,
+        derive_row_popup_edit_binding_evidence, instance_fingerprint, normalize_label,
+    },
+    device::{ObservationPurpose, Receipt, ReceiptStatus},
     effect::{Admission, EffectClass},
-    ids::SemanticTargetRef,
+    ids::{BindingRef, SemanticTargetRef},
     planning::PlanBundle,
     primitive::{AxActionKind, Primitive},
     task::ExpectedValue,
@@ -13,8 +16,38 @@ use super::Engine;
 use crate::execution::DispatchPlan;
 use crate::reaction::{
     candidates::{Scope, gate},
-    skills::{ActionPlan, Skill, SkillRun},
+    skills::{ActionPlan, RowPopupEditActionKind, Skill, SkillRun},
 };
+
+pub(super) fn frozen_row_popup_binding_scope(
+    goal: &interaction_contracts::desktop::task::GoalSpec,
+    pack: &crate::environment::pack::AppPack,
+) -> Option<(BindingProofScope, SemanticTargetRef)> {
+    let allowed = goal.allowed_row_edit_scope.as_ref()?;
+    allowed.validate().ok()?;
+    let operation = pack.row_edit_operation(
+        &goal.target.semantic_target,
+        &allowed.target,
+        &goal.target.label,
+        &allowed.editor,
+        &allowed.desired,
+    )?;
+    let editor_semantic = SemanticTargetRef::new(operation.editor_semantic.clone()).ok()?;
+    let scope = BindingProofScope::RowPopupEdit {
+        application: allowed.application.clone(),
+        profile_id: operation.profile_id.clone(),
+        target: allowed.target.clone(),
+        value_column: operation.value_column.clone(),
+        editor_semantic: editor_semantic.clone(),
+        editor_label: operation.editor_label.clone(),
+        allowed_choices: operation.choices.clone(),
+        desired_choice: allowed.desired.clone(),
+        no_unrelated_rows: true,
+        no_unrelated_controls: true,
+    };
+    scope.validate().ok()?;
+    Some((scope, editor_semantic))
+}
 
 pub(super) fn valid_menu_plan(
     bundle: &PlanBundle,
@@ -33,6 +66,264 @@ pub(super) fn valid_menu_plan(
 }
 
 impl Engine {
+    fn row_popup_edit_open_binding_proof(&self) -> Option<BindingProof> {
+        let run = self.run.as_ref()?;
+        let attempt = run.attempt.as_ref()?;
+        let active = self.tasks.active()?;
+        if run.goal.allowed_row_edit_scope.is_none()
+            || run.goal.validate().is_err()
+            || run.goal.execution_domain
+                != interaction_contracts::desktop::domain::ExecutionDomain::ForegroundNative
+            || run.goal.scope.app != run.pack.bundle_id
+            || run.goal.root_task_id != active.row.root_id
+            || run.goal.task_revision != active.row.task_revision
+            || run.grant.root_epoch != active.row.root_epoch
+            || active.row.cancel_requested
+            || attempt.subgoal != "choose-status"
+            || attempt.skill.skill() != Skill::SelectByLabel
+            || attempt.skill.actions() != 1
+            || self.now_ms >= attempt.deadline_ms
+        {
+            return None;
+        }
+        let dispatch = attempt.dispatch.as_ref()?;
+        let DispatchPlan::RowPopupEdit(plan) = &dispatch.plan else {
+            return None;
+        };
+        if plan.kind != RowPopupEditActionKind::Open
+            || dispatch.attempt != attempt.id
+            || !matches!(
+                dispatch.stage,
+                crate::execution::Stage::Observing
+                    | crate::execution::Stage::Granting
+                    | crate::execution::Stage::Submitting
+                    | crate::execution::Stage::Running
+            )
+        {
+            return None;
+        }
+        let (scope, semantic) = frozen_row_popup_binding_scope(&run.goal, &run.pack)?;
+        let allowed = run.goal.allowed_row_edit_scope.as_ref()?;
+        if active.row.allowed_row_edit_scope.as_ref() != Some(allowed) {
+            return None;
+        }
+        let row_target = run.goal.target.row.as_ref()?;
+        let env = self.state.latest()?;
+        if !self.state.row_scope_usable(
+            &row_target.table_scope,
+            self.now_ms,
+            self.cfg.evidence_max_age_ms,
+        ) {
+            return None;
+        }
+        let RowPopupBindingScope::Opener {
+            anchor,
+            attempt_deadline_ms,
+        } = &plan.binding.dynamic_scope
+        else {
+            return None;
+        };
+        if *attempt_deadline_ms != attempt.deadline_ms
+            || plan.binding.target != row_target.clone()
+            || plan.binding.semantic_target != semantic
+            || plan.binding.proof.continuity.scope != scope
+            || plan.binding.proof.snapshot_id != env.snapshot.snapshot_id
+            || plan.binding.proof.continuity.source_sequence != env.snapshot.source_sequence
+            || env.snapshot.session_epoch == 0
+        {
+            return None;
+        }
+        let evidence = derive_row_popup_edit_binding_evidence(
+            &env.snapshot,
+            &scope,
+            &plan.binding.dynamic_scope,
+            self.now_ms,
+            self.cfg.evidence_max_age_ms,
+        )
+        .ok()?;
+        if evidence.instance != plan.binding.proof.instance
+            || evidence.fingerprint != plan.binding.proof.fingerprint
+            || evidence.display_frame != plan.binding.proof.display_frame
+            || evidence.continuity != plan.binding.proof.continuity
+            || evidence.device_context != plan.binding.proof.device_context
+            || !anchor.same_identity(
+                env.snapshot
+                    .table_scope_search
+                    .as_ref()?
+                    .row_popup_edit
+                    .as_ref()?
+                    .anchor
+                    .as_ref()?,
+            )
+        {
+            return None;
+        }
+        let proof = plan.binding.proof.clone();
+        proof.supports_row_popup_edit_open().then_some(proof)
+    }
+
+    fn row_popup_edit_choice_binding_proof(&self) -> Option<BindingProof> {
+        let run = self.run.as_ref()?;
+        let attempt = run.attempt.as_ref()?;
+        let active = self.tasks.active()?;
+        if run.goal.allowed_row_edit_scope.is_none()
+            || run.goal.validate().is_err()
+            || run.goal.execution_domain
+                != interaction_contracts::desktop::domain::ExecutionDomain::ForegroundNative
+            || run.goal.scope.app != run.pack.bundle_id
+            || run.goal.root_task_id != active.row.root_id
+            || run.goal.task_revision != active.row.task_revision
+            || run.grant.root_epoch != active.row.root_epoch
+            || active.row.cancel_requested
+            || attempt.subgoal != "choose-status"
+            || attempt.skill.skill() != Skill::SelectByLabel
+            || !attempt.input_reached
+            || attempt.mechanical_unknown
+            || self.now_ms >= attempt.deadline_ms
+        {
+            return None;
+        }
+        let (scope, semantic) = frozen_row_popup_binding_scope(&run.goal, &run.pack)?;
+        let allowed = run.goal.allowed_row_edit_scope.as_ref()?;
+        if active.row.allowed_row_edit_scope.as_ref() != Some(allowed) {
+            return None;
+        }
+        let row_popup_choice_dispatch = attempt.dispatch.as_ref().is_some_and(|dispatch| {
+            matches!(
+                &dispatch.plan,
+                DispatchPlan::RowPopupEdit(plan)
+                    if plan.kind == RowPopupEditActionKind::Choice
+                        && dispatch.attempt == attempt.id
+            )
+        });
+        if !attempt.skill.row_popup_edit_choice_pending() && !row_popup_choice_dispatch {
+            return None;
+        }
+        let opening = attempt.row_popup_opening.as_ref()?;
+        let opened_by = attempt.menu_opening.as_ref()?;
+        if opening.input_end_ms == 0
+            || opening.source_sequence == 0
+            || opening.source_session_epoch == 0
+            || opened_by.attempt_id != attempt.id
+            || opened_by.attempt_deadline_ms != attempt.deadline_ms
+            || opened_by.attempt_deadline_ms <= opening.input_end_ms
+        {
+            return None;
+        }
+        if let Some(dispatch) = attempt.dispatch.as_ref() {
+            let DispatchPlan::RowPopupEdit(plan) = &dispatch.plan else {
+                return None;
+            };
+            if plan.kind != RowPopupEditActionKind::Choice
+                || !matches!(
+                    dispatch.stage,
+                    crate::execution::Stage::Observing
+                        | crate::execution::Stage::Granting
+                        | crate::execution::Stage::Submitting
+                        | crate::execution::Stage::Running
+                )
+            {
+                return None;
+            }
+        }
+        let env = self.state.latest()?;
+        let row_target = run.goal.target.row.as_ref()?;
+        let snapshot = &env.snapshot;
+        if snapshot.session_epoch != opening.source_session_epoch
+            || snapshot.source_sequence <= opening.source_sequence
+            || snapshot.observed_ms <= opening.input_end_ms
+            || snapshot.observed_ms > self.now_ms
+            || !self.state.row_popup_ax_read_available(
+                &row_target.table_scope,
+                self.now_ms,
+                self.cfg.evidence_max_age_ms,
+            )
+        {
+            return None;
+        }
+        let projection = snapshot
+            .table_scope_search
+            .as_ref()
+            .filter(|search| search.requested_scope == row_target.table_scope)
+            .and_then(|search| search.row_popup_edit.as_ref())?;
+        let context = projection.menu_context.as_ref()?;
+        if !context.opener.same_identity(&opening.anchor)
+            || context.opener.verified_source_sequence != opening.source_sequence
+            || context.opener.verified_observed_ms >= opening.input_end_ms
+        {
+            return None;
+        }
+        let dynamic_scope = RowPopupBindingScope::Item {
+            context: Box::new(context.clone()),
+            opened_by: opened_by.clone(),
+        };
+        let evidence = derive_row_popup_edit_binding_evidence(
+            snapshot,
+            &scope,
+            &dynamic_scope,
+            self.now_ms,
+            self.cfg.evidence_max_age_ms,
+        )
+        .ok()?;
+        let proof = BindingProof {
+            binding: BindingRef::new(semantic.as_str()).ok()?,
+            instance: evidence.instance,
+            snapshot_id: snapshot.snapshot_id.clone(),
+            environment_revision: env.revision,
+            layer_revision: env.layer_revision,
+            fingerprint: evidence.fingerprint,
+            display_frame: evidence.display_frame,
+            continuity: evidence.continuity,
+            device_context: evidence.device_context,
+            menu_scope: None,
+            focus_scope: None,
+            row_popup_scope: Some(dynamic_scope),
+            modal_scope: None,
+        };
+        proof.supports_row_popup_edit_choice().then_some(proof)
+    }
+
+    /// A frozen LIST-04 task may keep only the exact current RowPopupEditV1
+    /// Choice proof alive through Screenshot/OCR loss. This grants no pixels
+    /// and never retains a generic menu binding.
+    pub(super) fn row_popup_edit_choice_source_usable(&self) -> bool {
+        self.row_popup_edit_choice_binding_proof().is_some()
+    }
+
+    pub(super) fn row_popup_edit_dispatch_matches_current(
+        &self,
+        dispatch: &crate::execution::Dispatch,
+    ) -> bool {
+        let DispatchPlan::RowPopupEdit(plan) = &dispatch.plan else {
+            return true;
+        };
+        let Some(observation) = dispatch.observation.native() else {
+            return false;
+        };
+        let Some(proof) = observation.binding_proof.as_ref() else {
+            return false;
+        };
+        let current = match plan.kind {
+            RowPopupEditActionKind::Open => {
+                self.row_popup_edit_open_binding_proof().as_ref() == Some(proof)
+            }
+            RowPopupEditActionKind::Choice => {
+                self.row_popup_edit_choice_binding_proof().as_ref() == Some(proof)
+            }
+        };
+        let expected_purpose = match plan.kind {
+            RowPopupEditActionKind::Open => ObservationPurpose::RowPopupEditOpen,
+            RowPopupEditActionKind::Choice => ObservationPurpose::RowPopupEditChoice,
+        };
+        current
+            && observation.purpose == expected_purpose
+            && observation.freshness
+                == interaction_contracts::desktop::device::SourceFreshness::Verified
+            && observation.source_sequence == proof.continuity.source_sequence
+            && observation.target_ref == plan.binding.semantic_target.as_str()
+            && proof == &plan.binding.proof
+    }
+
     pub(super) fn menu_attempt(&self) -> bool {
         self.run
             .as_ref()
@@ -98,8 +389,11 @@ impl Engine {
         if self.menu_readonly_result_ready() {
             return self.evidence_usable();
         }
-        self.evidence_usable()
+        self.row_popup_edit_choice_source_usable()
+            || self.modal_source_evidence_usable()
+            || self.evidence_usable()
             || self.row_root_evidence_usable()
+            || self.row_revisit_root_source_usable()
             || self.menu_attempt()
                 && self
                     .state
@@ -291,6 +585,78 @@ impl Engine {
         let Some(dispatch) = attempt.dispatch.as_ref() else {
             return false;
         };
+        if let DispatchPlan::RowPopupEdit(plan) = &dispatch.plan {
+            if plan.kind != RowPopupEditActionKind::Open {
+                return true;
+            }
+            if receipt.status != ReceiptStatus::Completed {
+                return true;
+            }
+            let Some(observation) = dispatch.observation.native() else {
+                return false;
+            };
+            let Some(proof) = observation.binding_proof.as_ref() else {
+                return false;
+            };
+            let Some(RowPopupBindingScope::Opener {
+                anchor,
+                attempt_deadline_ms,
+            }) = proof.row_popup_scope.as_ref()
+            else {
+                return false;
+            };
+            let Some(end_ms) = receipt.input_end_ms else {
+                return false;
+            };
+            if !proof.supports_row_popup_edit_open()
+                || observation.purpose != ObservationPurpose::RowPopupEditOpen
+                || proof != &plan.binding.proof
+                || !matches!(
+                    &plan.binding.dynamic_scope,
+                    RowPopupBindingScope::Opener {
+                        anchor: planned,
+                        attempt_deadline_ms: planned_deadline,
+                    } if planned.same_identity(anchor)
+                        && planned_deadline == attempt_deadline_ms
+                )
+                || receipt.attempt_id.as_deref() != Some(attempt.id.as_str())
+                || receipt.session_epoch != observation.session_epoch
+                || dispatch.intent_id.as_deref() != Some(receipt.intent_id.as_str())
+                || *attempt_deadline_ms != attempt.deadline_ms
+                || end_ms > *attempt_deadline_ms
+                || end_ms
+                    < receipt
+                        .submitted
+                        .first()
+                        .map_or(end_ms, |input| input.at_ms())
+                || receipt.submitted.len() != 1
+                || receipt.submitted[0].cleanup()
+                || receipt.submitted[0].native_primitive()
+                    != Some(&Primitive::AxAction {
+                        action: AxActionKind::ShowMenu,
+                    })
+                || attempt.menu_opening.is_some()
+                || attempt.row_popup_opening.is_some()
+            {
+                return false;
+            }
+            let opening = MenuOpeningRef {
+                attempt_id: attempt.id.clone(),
+                intent_id: receipt.intent_id.clone(),
+                attempt_deadline_ms: *attempt_deadline_ms,
+            };
+            if !attempt.skill.record_row_popup_edit_opening(opening.clone()) {
+                return false;
+            }
+            attempt.menu_opening = Some(opening);
+            attempt.row_popup_opening = Some(super::attempt::RowPopupOpening {
+                anchor: anchor.as_ref().clone(),
+                source_sequence: observation.source_sequence,
+                source_session_epoch: observation.session_epoch,
+                input_end_ms: end_ms,
+            });
+            return true;
+        }
         if attempt.skill.skill() != Skill::SelectByLabel
             || !matches!(
                 &dispatch.plan,

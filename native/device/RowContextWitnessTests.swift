@@ -264,6 +264,141 @@ func runRowContextWitnessTests(startingAt offset: Int) throws -> Int {
         scrollContainer: "source-scroll", viewportFrame: context.viewport_frame,
         visibleRowsComplete: false, columnsComplete: true).supportsRowSelection(witness: witness))
 
+    let rowSelectionProof = NativeSourceProof(binding: "binding-row-selection",
+        instance: "instance-row-selection", snapshot_id: "snapshot-row-selection",
+        environment_revision: 1, layer_revision: 1, fingerprint: binding,
+        display_frame: frame, continuity: NativeBindingContinuityProof(kind: .readScoped,
+            source_sequence: 10, context_digest: "bc1:" + String(repeating: "a", count: 64),
+            scope: sourceScope), menu_scope: nil, focus_scope: nil, row_popup_scope: nil,
+        modal_scope: nil)
+    guard var rowSelectionProofWire = try JSONSerialization.jsonObject(
+        with: JSONEncoder().encode(rowSelectionProof)) as? [String: Any] else {
+        throw DeviceTestFailure(check: offset + passed + 1)
+    }
+    // Rust's NativeSourceProofWire serializes these optional scopes as null.
+    rowSelectionProofWire["menu_scope"] = NSNull()
+    rowSelectionProofWire["focus_scope"] = NSNull()
+    func rowSelectionProbeWire(witness: NativeDeviceContextWitness,
+                               proof: [String: Any],
+                               purpose: String,
+                               action: String) throws -> [String: Any] {
+        let witnessData = try JSONEncoder().encode(witness)
+        let witnessWire = try JSONSerialization.jsonObject(with: witnessData)
+        return [
+            "request_id": "request-row-selection", "intent_id": "intent-row-selection",
+            "attempt_id": "attempt-row-selection", "task_id": "root-row-selection",
+            "task_revision": 1, "root_epoch": 1,
+            "permit": ["id": "permit-row-selection", "generation": 1],
+            "stop_seq": 1, "guard_revision": 1, "clock_domain": "macos/7/wall",
+            "surface": ["id": "native-surface", "epoch": 7],
+            "evidence_id": "evidence-row-selection", "intent_evidence_id": "intent-proof-row-selection",
+            "source_sequence": 10, "observed_ms": 100, "valid_until_ms": 300,
+            "command_end_ms": 400, "started_ms": 100, "duration_ms": 300, "latest_start_ms": 100,
+            "row_selection_proof": proof, "context_witness": witnessWire,
+            "binding_digest": binding.digest,
+            "dependencies": ["authorization": 1, "binding": 1, "focus": 1, "geometry": 1, "layer": 1],
+            "purpose": purpose, "action": action,
+            "x": frame.x + frame.width / 2, "y": frame.y + frame.height / 2
+        ]
+    }
+    let rowSelectionWire = try rowSelectionProbeWire(witness: witness, proof: rowSelectionProofWire,
+        purpose: "row_selection", action: "ax_set_selected_true")
+    try check(strictProbeFields(rowSelectionWire))
+    let rowSelectionData = try JSONSerialization.data(withJSONObject: rowSelectionWire, options: [.sortedKeys])
+    let decodedRowSelection = try JSONDecoder().decode(NativeProbe.self, from: rowSelectionData)
+    try check(decodedRowSelection.valid && decodedRowSelection.original_proof == decodedRowSelection.current_proof
+        && decodedRowSelection.context_witness.tableViewport == context)
+    try check(NativeDeviceContextWitness.maximumSerializedBytes(forScope: "whole_structure_v1") == 4_096
+        && NativeDeviceContextWitness.maximumSerializedBytes(forScope: "table_viewport_v1") == 5_120)
+
+    var mixedSelectionProof = rowSelectionWire
+    mixedSelectionProof["original_proof"] = rowSelectionProofWire
+    mixedSelectionProof["current_proof"] = rowSelectionProofWire
+    try check(!strictProbeFields(mixedSelectionProof)
+        && (try? JSONDecoder().decode(NativeProbe.self,
+            from: JSONSerialization.data(withJSONObject: mixedSelectionProof))) == nil)
+    var missingSelectionProof = rowSelectionWire
+    missingSelectionProof.removeValue(forKey: "row_selection_proof")
+    try check(!strictProbeFields(missingSelectionProof))
+    var nullSelectionProof = rowSelectionWire
+    nullSelectionProof["row_selection_proof"] = NSNull()
+    try check(!strictProbeFields(nullSelectionProof)
+        && (try? JSONDecoder().decode(NativeProbe.self,
+            from: JSONSerialization.data(withJSONObject: nullSelectionProof))) == nil)
+    var bothCompactProofs = rowSelectionWire
+    bothCompactProofs["row_popup_proof"] = rowSelectionProofWire
+    try check(!strictProbeFields(bothCompactProofs)
+        && (try? JSONDecoder().decode(NativeProbe.self,
+            from: JSONSerialization.data(withJSONObject: bothCompactProofs))) == nil)
+    var wrongSelectionPurpose = rowSelectionWire
+    wrongSelectionPurpose["purpose"] = "target_input"
+    try check(!strictProbeFields(wrongSelectionPurpose)
+        && (try? JSONDecoder().decode(NativeProbe.self,
+            from: JSONSerialization.data(withJSONObject: wrongSelectionPurpose))) == nil)
+    var wrongSelectionAction = rowSelectionWire
+    wrongSelectionAction["action"] = "ax_press"
+    try check(!strictProbeFields(wrongSelectionAction)
+        && (try? JSONDecoder().decode(NativeProbe.self,
+            from: JSONSerialization.data(withJSONObject: wrongSelectionAction))) == nil)
+    var wrongSelectionScope = rowSelectionWire
+    if var proof = wrongSelectionScope["row_selection_proof"] as? [String: Any],
+       var continuity = proof["continuity"] as? [String: Any],
+       var scope = continuity["scope"] as? [String: Any] {
+        scope["kind"] = "whole_structure"
+        continuity["scope"] = scope
+        proof["continuity"] = continuity
+        wrongSelectionScope["row_selection_proof"] = proof
+    }
+    try check(!strictProbeFields(wrongSelectionScope))
+    var wrongSelectionWitness = rowSelectionWire
+    if var rawWitness = wrongSelectionWitness["context_witness"] as? [String: Any] {
+        rawWitness["scope"] = "whole_structure_v1"
+        wrongSelectionWitness["context_witness"] = rawWitness
+    }
+    try check(!strictProbeFields(wrongSelectionWitness))
+
+    var mismatchedSelectionBinding = rowSelectionWire
+    if var proof = mismatchedSelectionBinding["row_selection_proof"] as? [String: Any] {
+        var changedBinding = binding
+        changedBinding.label = "different row"
+        proof["fingerprint"] = try JSONSerialization.jsonObject(with: changedBinding.canonical)
+        mismatchedSelectionBinding["row_selection_proof"] = proof
+        mismatchedSelectionBinding["binding_digest"] = changedBinding.digest
+    }
+    guard let mismatchedSelectionData = try? JSONSerialization.data(withJSONObject: mismatchedSelectionBinding) else {
+        throw DeviceTestFailure(check: offset + passed + 1)
+    }
+    let mismatchedSelectionRequest = try JSONDecoder().decode(NativeProbe.self, from: mismatchedSelectionData)
+    try check(strictProbeFields(mismatchedSelectionBinding) && !mismatchedSelectionRequest.valid)
+
+    let longSelector = String(repeating: "r", count: 1_200)
+    let oversizedRows = [
+        NativeDeviceContextVisibleRow(ax_index: context.target_row_ax_index,
+            frame: context.target.object.frame, selector_values: [.text("alpha")]),
+        NativeDeviceContextVisibleRow(ax_index: 100, frame: rowContextTestRect(0, 40, 300, 20),
+            selector_values: [.text(longSelector)]),
+        NativeDeviceContextVisibleRow(ax_index: 101, frame: rowContextTestRect(0, 60, 300, 20),
+            selector_values: [.text(longSelector)]),
+        NativeDeviceContextVisibleRow(ax_index: 102, frame: rowContextTestRect(0, 80, 300, 20),
+            selector_values: [.text(longSelector)]),
+        NativeDeviceContextVisibleRow(ax_index: 103, frame: rowContextTestRect(0, 100, 300, 20),
+            selector_values: [.text(longSelector)])
+    ]
+    let oversizedRowContext = NativeDeviceContextTableViewportV1(app: context.app, window: context.window,
+        table: context.table, target: context.target, scroll_path: context.scroll_path,
+        viewport_frame: context.viewport_frame, ordered_columns: context.ordered_columns,
+        selector_columns: context.selector_columns, visible_rows: oversizedRows,
+        target_row_ax_index: context.target_row_ax_index, table_ax_enabled: context.table_ax_enabled,
+        target_ax_enabled: context.target_ax_enabled, target_selected: context.target_selected,
+        target_ax_selected_settable: context.target_ax_selected_settable, hit_point: context.hit_point)
+    let oversizedRowWitness = NativeDeviceContextWitness.tableViewportV1(oversizedRowContext)
+    let oversizedSelectionWire = try rowSelectionProbeWire(witness: oversizedRowWitness,
+        proof: rowSelectionProofWire, purpose: "row_selection", action: "ax_set_selected_true")
+    let oversizedWitnessData = try JSONEncoder().encode(oversizedRowWitness)
+    try check(oversizedRowContext.valid
+        && oversizedWitnessData.count > NativeDeviceContextWitness.tableViewportV1MaximumSerializedBytes
+        && !strictProbeFields(oversizedSelectionWire))
+
     let windowWitness = windowRootTestWitness()
     guard case .windowRootV1(let windowContext) = windowWitness else {
         throw DeviceTestFailure(check: offset + passed + 1)
@@ -310,6 +445,32 @@ func runRowContextWitnessTests(startingAt offset: Int) throws -> Int {
     try check(!rootScope.supportsWindowActivation(witness: wholeRootWitness))
     try check(nativeWindowRootWitnessMatches(windowContext, actual: rootFacts,
         binding: rootBinding, displayFrame: rootFrame))
+
+    // Source publishes normalized titles while Accessibility returns the
+    // title's original casing. The activation-only Device reader must project
+    // the same normalized value before the strict root comparison.
+    let normalizedMixedCaseWindow = NativeDeviceContextWindow(window_id: rootFacts.window.window_id,
+        title: bindingLabel("Interaction Fixture"), frame: rootFacts.window.frame,
+        kind: rootFacts.window.kind, modal: rootFacts.window.modal,
+        owner_bundle_id: rootFacts.window.owner_bundle_id)
+    let normalizedMixedCaseFacts = NativeDeviceContextWindowRootFacts(app: rootFacts.app,
+        process: rootFacts.process, window: normalizedMixedCaseWindow, root: NativeDeviceContextObject(
+            role: rootFacts.root.role, subrole: rootFacts.root.subrole,
+            label: bindingLabel("Interaction Fixture"), frame: rootFacts.root.frame))
+    let mixedCaseExpected = windowRootTestWitness(title: "interaction fixture")
+    guard case .windowRootV1(let mixedCaseContext) = mixedCaseExpected else {
+        throw DeviceTestFailure(check: offset + passed + 1)
+    }
+    try check(nativeWindowRootWitnessMatches(mixedCaseContext, actual: normalizedMixedCaseFacts,
+        binding: windowRootTestFingerprint(label: "interaction fixture"), displayFrame: rootFrame))
+    let differentTitleWindow = NativeDeviceContextWindow(window_id: rootFacts.window.window_id,
+        title: bindingLabel("Interaction Fixture Copy"), frame: rootFacts.window.frame,
+        kind: rootFacts.window.kind, modal: rootFacts.window.modal,
+        owner_bundle_id: rootFacts.window.owner_bundle_id)
+    try check(!nativeWindowRootWitnessMatches(mixedCaseContext, actual: NativeDeviceContextWindowRootFacts(
+        app: rootFacts.app, process: rootFacts.process, window: differentTitleWindow,
+        root: normalizedMixedCaseFacts.root), binding: windowRootTestFingerprint(label: "interaction fixture"),
+        displayFrame: rootFrame))
 
     let changedProcessFacts = NativeDeviceContextWindowRootFacts(app: rootFacts.app,
         process: NativeMenuProcessIdentity(pid: 42, start_seconds: 1_700_000_001, start_micros: 123_456),

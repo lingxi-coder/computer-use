@@ -2,6 +2,8 @@
 //! (design 6 and 20.1).
 
 use std::collections::BTreeSet;
+use std::panic::Location;
+use std::path::Path;
 
 use interaction_contracts::desktop::browser::{BrowserRefreshRequest, browser_target_context_hash};
 use interaction_contracts::desktop::device::DependencyUpdate;
@@ -12,6 +14,7 @@ use interaction_contracts::desktop::source::{
 };
 use interaction_contracts::desktop::task::{RootState, RowTableScope};
 
+use super::row_revisit::{frozen_list01_row_revisit_scope, row_revisit_page_label};
 use super::{Engine, EngineError, Output, SourceScopeCommandState, Step, Wait};
 use crate::environment::binding::Invalidated;
 use crate::execution::{DeviceCommand, Expect, Stage};
@@ -71,6 +74,10 @@ impl Engine {
         generation: u64,
         accepted: bool,
     ) -> Result<(), EngineError> {
+        if self.first_save_ack_matches(generation) {
+            self.first_save_source_ack(generation, accepted)?;
+            return Ok(());
+        }
         if self.source_scope_clear_generation == Some(generation) {
             self.source_scope_clear_generation = None;
         }
@@ -97,6 +104,18 @@ impl Engine {
                 .as_ref()
                 .map(|progress| progress.challenge.transition_id.clone());
             if let Some(transition_id) = transition_id {
+                if self.owned_revisit.as_ref().is_some_and(|progress| {
+                    matches!(
+                        &progress.origin,
+                        super::owned_revisit::OwnedRevisitOrigin::FirstSave(_)
+                    )
+                }) {
+                    self.fail_owned_first_save_revisit(
+                        &transition_id,
+                        "the post-reopen Source refresh was rejected",
+                    )?;
+                    return Ok(());
+                }
                 self.cancel_owned_revisit(&transition_id, self.now_ms, "Source refresh rejected")
                     .map_err(|error| StoreError::Corrupt(error.to_string()))?;
             }
@@ -115,10 +134,12 @@ impl Engine {
             .map(|row| row.table_scope.clone())
     }
 
+    #[track_caller]
     fn send_refresh(&mut self) -> Result<(), EngineError> {
         self.send_refresh_with_scope(self.frozen_source_table_scope())
     }
 
+    #[track_caller]
     fn send_refresh_with_scope(
         &mut self,
         table_scope: Option<RowTableScope>,
@@ -314,10 +335,31 @@ impl Engine {
         if !dropped.is_empty() {
             self.invalidate_binding_authority(&dropped)?;
         }
+        let revisit_scope = self.tasks.active().and_then(|active| {
+            self.run
+                .as_ref()
+                .and_then(|run| frozen_list01_row_revisit_scope(active, &run.goal, &run.pack))
+        });
+        let observed_page = match revisit_scope.as_ref() {
+            Some(scope)
+                if self.state.row_revisit_usable(
+                    scope,
+                    self.now_ms,
+                    self.cfg.evidence_max_age_ms,
+                ) =>
+            {
+                env.snapshot.row_revisit.as_ref().map(|projection| {
+                    row_revisit_page_label(scope, projection.current_page).to_owned()
+                })
+            }
+            // A frozen LIST-01 root never falls back to an untyped page title.
+            Some(_) => None,
+            None => env.page.clone(),
+        };
         if let Some(run) = self.run.as_mut() {
             run.verification
                 .visits
-                .observe(env.page.as_deref(), env.snapshot.observed_ms);
+                .observe(observed_page.as_deref(), env.snapshot.observed_ms);
         }
         if !observer_root_unavailable {
             self.restore_source_evidence();
@@ -476,9 +518,16 @@ impl Engine {
         let expected_refresh_transition = health.reason.as_deref()
             == Some(EXPLICIT_REFRESH_INVALIDATION_REASON)
             && (self.state.refresh_pending() || self.source_scope_clear_generation.is_some());
+        let row_popup_visual_loss = health.state == SourceState::Unavailable
+            && matches!(health.source, SourceKind::Screenshot | SourceKind::Ocr)
+            && !session_replaced
+            && !expected_refresh_transition
+            && !pre_frame_ocr_placeholder
+            && self.row_popup_edit_choice_source_usable();
         let clear_for_unavailable = health.state == SourceState::Unavailable
             && !expected_refresh_transition
             && !pre_frame_ocr_placeholder
+            && !row_popup_visual_loss
             && (first_unavailable
                 || self.source_scope_command_state != SourceScopeCommandState::Cleared);
         let clear_scope = session_replaced || clear_for_unavailable;
@@ -499,7 +548,10 @@ impl Engine {
                     // evidence retirement can fail on storage.
                     self.clear_source_table_scope(true);
                 }
-                if invalidated && !(row_domain_degraded && self.row_root_evidence_usable()) {
+                if invalidated
+                    && !row_popup_visual_loss
+                    && !(row_domain_degraded && self.row_root_evidence_usable())
+                {
                     self.invalidate_source_evidence(&reason)?;
                 } else if changed {
                     self.note(format!("source status: {reason}"));
@@ -771,7 +823,7 @@ impl Engine {
         }
     }
 
-    fn restore_source_evidence(&mut self) {
+    pub(super) fn restore_source_evidence(&mut self) {
         let background_scope_usable = self.device.manifest().is_some_and(|manifest| {
             manifest.execution_domain == ExecutionDomain::BackgroundAx
                 && self.background_ax_evidence_usable(None)
@@ -801,6 +853,50 @@ impl Engine {
                 valid: Some(!(self.source_gate_closed && matches!(name, "binding" | "geometry"))),
             }),
         );
+    }
+
+    /// Read-only readiness for a frozen modal handler or its input-bound
+    /// completion. This does not grant a binding or bypass Device admission.
+    pub(super) fn modal_source_evidence_usable(&self) -> bool {
+        let Some(run) = self.run.as_ref() else {
+            return false;
+        };
+        let Some(scope) = run.goal.allowed_modal_scope.as_ref() else {
+            return false;
+        };
+        let Some(parent) = self.cfg.native_window_scope.as_ref() else {
+            return false;
+        };
+        if run.stop_wait_since.is_some()
+            || self
+                .tasks
+                .active()
+                .is_none_or(|active| active.row.cancel_requested)
+            || run.goal.validate().is_err()
+        {
+            return false;
+        }
+        if self.state.modal_action_source_available(
+            scope,
+            &parent.app,
+            parent.pid,
+            &parent.window,
+            self.now_ms,
+            self.cfg.evidence_max_age_ms,
+        ) {
+            return true;
+        }
+        let ctx = crate::verification::EvidenceContext {
+            state: &self.state,
+            bindings: &self.bindings,
+            pack: &run.pack,
+            goal: &run.goal,
+            now_ms: self.now_ms,
+            max_age_ms: self.cfg.evidence_max_age_ms,
+        };
+        run.verification
+            .modal_completion_evidence(&ctx, scope)
+            .is_some()
     }
 
     /// Evidence new enough and complete enough to act on.
@@ -881,12 +977,19 @@ impl Engine {
     /// Ask the source for a new observation, observed at or after `floor_ms`.
     /// Observations are budgeted like any other work; asking again while one is
     /// awaited only raises what it must satisfy.
+    #[track_caller]
     pub(super) fn request_refresh(&mut self, floor_ms: u64, why: &str) -> Step {
         self.await_source(floor_ms, why, true)
     }
 
+    #[track_caller]
     pub(super) fn await_source(&mut self, floor_ms: u64, why: &str, refresh: bool) -> Step {
-        let refresh = refresh && !self.menu_same_watch_required();
+        let callsite = Location::caller();
+        let refresh = refresh
+            && !self.menu_same_watch_required()
+            && !self.window_same_watch_required()
+            && !self.modal_same_watch_required()
+            && !self.row_selection_same_watch_required();
         let Some(run) = self.run.as_mut() else {
             return Ok(false);
         };
@@ -917,6 +1020,7 @@ impl Engine {
                 self.send_browser_refresh(floor_ms);
             } else {
                 self.send_refresh()?;
+                self.log_row_refresh_dispatch(floor_ms, why, callsite);
             }
         }
         self.note(format!("observing again: {why}"));
@@ -926,8 +1030,78 @@ impl Engine {
         Ok(true)
     }
 
+    fn log_row_refresh_dispatch(
+        &self,
+        floor_ms: u64,
+        why: &str,
+        callsite: &'static Location<'static>,
+    ) {
+        let Some(run) = self.run.as_ref().filter(|run| {
+            run.goal.execution_domain == ExecutionDomain::ForegroundNative
+                && run.goal.target.row.is_some()
+        }) else {
+            return;
+        };
+        if !self.take_row_evidence_diagnostic_slot() {
+            return;
+        }
+        let root = run.goal.root_task_id.as_str();
+        let revision = run.goal.task_revision;
+        let epoch = run.grant.root_epoch;
+        let attempt = run.attempt.as_ref().map(|attempt| attempt.id.to_string());
+        let attempt_skill = run
+            .attempt
+            .as_ref()
+            .map(|attempt| attempt.skill.skill().name());
+        let callsite_file = Path::new(callsite.file())
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("unknown");
+        eprintln!(
+            "[row-refresh] root={root} revision={revision} epoch={epoch} attempt={attempt:?} skill={attempt_skill:?} now={} floor={floor_ms} why={} callsite={callsite_file}:{}",
+            self.now_ms,
+            safe_row_refresh_reason(why),
+            callsite.line(),
+        );
+    }
+
     /// Back to work once the evidence that was waited for has arrived.
     pub(super) fn step_waiting_evidence(&mut self) -> Step {
+        if self
+            .owned_first_save
+            .as_ref()
+            .is_some_and(|runtime| runtime.handoff_ready)
+        {
+            let owns_pending_attempt = self
+                .owned_first_save
+                .as_ref()
+                .zip(self.tasks.active())
+                .zip(self.run.as_ref())
+                .is_some_and(|((runtime, active), run)| {
+                    !runtime.terminal
+                        && active.row.root_id == runtime.root_task_id
+                        && active.row.root_epoch == runtime.state.scope().root_epoch
+                        && active.row.task_revision == runtime.state.scope().task_revision
+                        && active.row.allowed_owned_document_scope.is_some()
+                        && run.goal.root_task_id == runtime.root_task_id
+                        && run.attempt.as_ref().is_some_and(|attempt| {
+                            attempt.id == runtime.attempt_id
+                                && attempt.skill.skill()
+                                    == crate::reaction::skills::Skill::OwnedFirstSave
+                        })
+                });
+            if !owns_pending_attempt {
+                self.fail_owned_first_save(
+                    "the promoted Source read arrived after the frozen first-save Attempt changed",
+                )?;
+                return Ok(true);
+            }
+            // The promoted registration is intentionally observed by an
+            // ObserveOnly session, so generic executable evidence can never
+            // release this wait. Settlement uses only the dedicated typed
+            // file-backed proof gate below.
+            return self.finish_owned_first_save_after_handoff();
+        }
         if self.owned_revisit.is_some() {
             if self
                 .owned_revisit
@@ -1014,6 +1188,41 @@ impl Engine {
             // helper would destroy the anchor and cannot satisfy this wait.
             return Ok(());
         }
+        if self.modal_same_watch_required() {
+            // The original handler deadline bounds this observation. A new
+            // watch would retire the exact popup anchor and opening receipt.
+            return Ok(());
+        }
+        if self.window_same_watch_required() {
+            let expired = self
+                .run
+                .as_ref()
+                .and_then(|run| run.attempt.as_ref())
+                .is_some_and(|attempt| now >= attempt.deadline_ms);
+            if expired {
+                self.end_window_activation_unverified()?;
+            }
+            // The 15-second ActivateWindow deadline bounds this same-watch
+            // wait. A generic retry would replace the Source session and
+            // invalidate the root witness that authorized the input.
+            return Ok(());
+        }
+        if self
+            .row_selection_preinput_deadline()
+            .is_some_and(|deadline_ms| now >= deadline_ms)
+        {
+            // `handle` expires a pending Observe/Grant before this tick, and
+            // `drive_attempt` settles a dispatch-free attempt at the same
+            // original deadline. Do not restart Source at that boundary.
+            return Ok(());
+        }
+        if self.row_selection_same_watch_required() {
+            // Wait for a newer scoped row read on the same healthy watch. A
+            // RefreshNow would retire the exact read that authorized this
+            // pre-input attempt; pixel expiry still follows the normal refresh
+            // path because the StateCore predicate above then becomes false.
+            return Ok(());
+        }
         let limit = self.cfg.refresh_timeout_ms;
         let stale = self
             .run
@@ -1058,9 +1267,54 @@ impl Engine {
             self.send_browser_refresh(floor);
         } else {
             self.send_refresh()?;
+            self.log_row_refresh_dispatch(
+                self.run
+                    .as_ref()
+                    .and_then(|run| run.wait)
+                    .map_or(now, |wait| wait.floor_ms),
+                "the source has not answered; asking again",
+                Location::caller(),
+            );
         }
         self.note("the source has not answered; asking again");
         Ok(())
+    }
+
+    fn end_window_activation_unverified(&mut self) -> Result<(), EngineError> {
+        let Some(attempt) = self.run.as_mut().and_then(|run| run.attempt.take()) else {
+            return Ok(());
+        };
+        self.device.forget_attempt_waits();
+        self.tasks.attempt_ended(
+            &mut self.storage,
+            &attempt.id,
+            interaction_contracts::desktop::task::AttemptState::Settled,
+            false,
+        )?;
+        self.abandon_work()?;
+        self.tasks.input_ended_unverified(
+            &mut self.storage,
+            self.now_ms,
+            "the completed WindowRoot activation was not verified by fresh Source evidence from its original watch",
+        )?;
+        self.note(
+            "WindowRoot activation evidence expired on its original Source watch; activation was not repeated",
+        );
+        Ok(())
+    }
+}
+
+fn safe_row_refresh_reason(why: &str) -> &'static str {
+    match why {
+        "there is no current evidence" => "no_current_evidence",
+        "evidence is too old to act on" => "evidence_too_old_to_act",
+        "the task needs current evidence to start" => "task_start_evidence",
+        "the step needs current evidence" => "step_current_evidence",
+        "the target is not visible yet" => "target_not_visible",
+        "no evidence from after the last input yet" => "post_input_evidence",
+        "checking the completed input's goal evidence again" => "post_input_goal_check",
+        "the source has not answered; asking again" => "source_timeout",
+        _ => "other",
     }
 }
 

@@ -8,19 +8,23 @@ struct SourceMain {
     static let maxOutput = 768 * 1024
 
     @MainActor
-    static func emit<T: Encodable>(_ value: T) throws {
+    static func emit<T: Encodable>(_ value: T, reconcileGenericFocus: Bool = true) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let dataValue: any Encodable
         if var observation = value as? StreamObservationResponse {
-            observation.structure.global_focus = reconcileGlobalFocusObservation(
-                read: observation.structure.global_focus, current: globalFocusObservation())
+            if reconcileGenericFocus {
+                observation.structure.global_focus = reconcileGlobalFocusObservation(
+                    read: observation.structure.global_focus, current: globalFocusObservation())
+            }
             observation.structure.normalizeSourceProvenance(sequence: observation.sequence,
                 observedMS: observation.structure_finished_unix_ms)
             dataValue = observation
         } else if var observation = value as? ObservationResponse {
-            observation.structure.global_focus = reconcileGlobalFocusObservation(
-                read: observation.structure.global_focus, current: globalFocusObservation())
+            if reconcileGenericFocus {
+                observation.structure.global_focus = reconcileGlobalFocusObservation(
+                    read: observation.structure.global_focus, current: globalFocusObservation())
+            }
             dataValue = observation
         } else { dataValue = value }
         var data = try encoder.encode(dataValue)
@@ -110,11 +114,22 @@ struct SourceMain {
     }
 
     private static func startupInput(fileDescriptor: Int32, ownedBootstrap: Bool) throws -> Data {
-        // The private owned-document bootstrap keeps its original EOF-delimited
-        // request framing. Ordinary one-shot commands also remain EOF-delimited
-        // after the first line, which preserves trailing-data rejection.
+        // A private owned-document `watch` has a length-framed bootstrap,
+        // followed by one newline-framed startup request and then control
+        // records on the same resident pipe. One-shot owned observations keep
+        // their EOF-delimited request framing.
         if ownedBootstrap {
-            var data = Data()
+            let (firstLine, terminated) = try readStartupLine(fileDescriptor: fileDescriptor)
+            guard !firstLine.isEmpty else { throw NativeFailure("request is empty") }
+            let isWatch = ((try? JSONSerialization.jsonObject(with: firstLine)) as? [String: Any])?["command"] as? String == "watch"
+            if isWatch {
+                guard terminated, firstLine.count + 1 <= maxInput else {
+                    throw NativeFailure("owned watch startup request must be newline terminated")
+                }
+                return firstLine
+            }
+            var data = firstLine
+            if terminated { data.append(0x0a) }
             try appendUntilEOF(&data, fileDescriptor: fileDescriptor)
             return data
         }
@@ -135,10 +150,19 @@ struct SourceMain {
 
     static func decodeRequest(_ data: Data) throws -> NativeRequest {
         guard !data.isEmpty, data.count <= maxInput else { throw NativeFailure("request is empty or exceeds 8192 bytes") }
-        let allowed = Set(["protocol_version", "command", "bundle_id", "pid", "output_dir", "timeout_ms", "max_nodes", "max_depth", "max_ocr_blocks", "interval_ms", "clock_origin_unix_ms", "text_policy", "table_scope", "background_target", "session_epoch", "watch_id", "surface"])
+        let allowed = Set(["protocol_version", "command", "bundle_id", "pid", "output_dir", "timeout_ms", "max_nodes", "max_depth", "max_ocr_blocks", "interval_ms", "clock_origin_unix_ms", "text_policy", "table_scope", "row_popup_scope", "row_revisit_scope", "modal_scope", "modal_parent_window_id", "background_target", "owned_first_save_scope", "session_epoch", "watch_id", "surface"])
         guard let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               Set(fields.keys).isSubset(of: allowed) else { throw NativeFailure("request contains unknown fields") }
         let request = try JSONDecoder().decode(NativeRequest.self, from: data)
+        if request.owned_first_save_scope != nil {
+            guard let raw = fields["owned_first_save_scope"] as? [String: Any],
+                  try JSONSerialization.data(withJSONObject: raw).count <= 4096,
+                  request.validOwnedFirstSaveScope() else {
+                throw NativeFailure("owned first-save scope requires its exact private TextEdit watch profile")
+            }
+        } else if !request.validOwnedFirstSaveScope() {
+            throw NativeFailure("owned first-save scope invalid")
+        }
         if fields["background_target"] != nil {
             guard let raw = fields["background_target"] as? [String: Any],
                   (Set(raw.keys) == ["window_id"] || Set(raw.keys) == ["window_id", "process"]),
@@ -169,6 +193,34 @@ struct SourceMain {
                 throw NativeFailure("table scope requires a bounded fixed registered process/window request")
             }
         }
+        if request.row_popup_scope != nil {
+            guard let raw = fields["row_popup_scope"] as? [String: Any],
+                  try JSONSerialization.data(withJSONObject: raw).count <= 4096,
+                  request.validRowPopupScope() else {
+                throw NativeFailure("row popup scope requires the exact bounded LIST-04 watch profile")
+            }
+        } else if !request.validRowPopupScope() {
+            throw NativeFailure("row popup scope invalid")
+        }
+        if request.row_revisit_scope != nil {
+            guard let raw = fields["row_revisit_scope"] as? [String: Any],
+                  try JSONSerialization.data(withJSONObject: raw).count <= 4096,
+                  request.validRowRevisitScope() else {
+                throw NativeFailure("row revisit scope requires the exact bounded LIST-01 watch profile")
+            }
+        } else if !request.validRowRevisitScope() {
+            throw NativeFailure("row revisit scope invalid")
+        }
+        if request.modal_scope != nil {
+            guard let raw = fields["modal_scope"] as? [String: Any],
+                  try JSONSerialization.data(withJSONObject: raw).count <= 4096,
+                  fields["modal_parent_window_id"] is String,
+                  request.validModalScope() else {
+                throw NativeFailure("modal scope requires one exact registered fixture profile")
+            }
+        } else if fields["modal_parent_window_id"] is String || !request.validModalScope() {
+            throw NativeFailure("modal scope invalid")
+        }
         return request
     }
 
@@ -176,16 +228,27 @@ struct SourceMain {
     static func main() async {
         do {
             let arguments = Array(CommandLine.arguments.dropFirst())
-            guard arguments.isEmpty || arguments == ["--owned-document-bootstrap"] else {
+            guard arguments.isEmpty || arguments == ["--owned-document-bootstrap"]
+                || arguments == ["--owned-catalog-document-bootstrap"]
+                || arguments == ["--owned-overwrite-document-bootstrap"] else {
                 throw NativeFailure("unsupported private source arguments")
             }
-            let ownedBootstrap = arguments.isEmpty ? nil : try OwnedDocumentBootstrap.read(from: FileHandle.standardInput)
+            let ownedBootstrapPolicy: OwnedDocumentDirectoryPolicy
+            if arguments == ["--owned-catalog-document-bootstrap"] {
+                ownedBootstrapPolicy = .frozenCatalogOutput
+            } else if arguments == ["--owned-overwrite-document-bootstrap"] {
+                ownedBootstrapPolicy = .frozenExistingTextEditOutput
+            } else {
+                ownedBootstrapPolicy = .privateTemporary
+            }
+            let ownedBootstrap = arguments.isEmpty ? nil : try OwnedDocumentBootstrap.read(
+                from: FileHandle.standardInput, directoryPolicy: ownedBootstrapPolicy)
             let data = try startupInput(fileDescriptor: STDIN_FILENO, ownedBootstrap: ownedBootstrap != nil)
             guard !data.isEmpty, data.count <= maxInput else { throw NativeFailure("request is empty or exceeds 8192 bytes") }
             let request = try decodeRequest(data)
             let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
             guard request.protocol_version == 1 else { throw NativeFailure("unsupported protocol version") }
-            if ownedBootstrap == nil, request.command == "watch" {
+            if (ownedBootstrap == nil || request.owned_first_save_scope != nil), request.command == "watch" {
                 guard let scope = request.watchScope, safeNativeWatchScope(scope),
                       let rawSurface = fields["surface"] as? [String: Any],
                       Set(rawSurface.keys) == ["id", "epoch"],
@@ -199,13 +262,22 @@ struct SourceMain {
             }
             if request.background_target != nil {
                 guard ownedBootstrap == nil, request.command == "watch", request.table_scope == nil,
+                      request.row_popup_scope == nil, request.row_revisit_scope == nil,
+                      request.modal_scope == nil,
                       request.text_policy == nil else {
                     throw NativeFailure("background AX target cannot combine with another Source scope")
                 }
             }
             if let ownedBootstrap {
-                guard fields["watch_id"] == nil, fields["surface"] == nil else {
-                    throw NativeFailure("private owned-document request cannot carry watch-control identity")
+                if request.owned_first_save_scope != nil {
+                    guard case .untitled = ownedBootstrap,
+                          request.validOwnedFirstSaveScope(), request.watchScope != nil else {
+                        throw NativeFailure("first-save bootstrap must be the same private untitled TextEdit watch")
+                    }
+                } else {
+                    guard fields["watch_id"] == nil, fields["surface"] == nil else {
+                        throw NativeFailure("private owned-document request cannot carry watch-control identity")
+                    }
                 }
                 try await observeOwnedDocument(bootstrap: ownedBootstrap, request: request)
                 return

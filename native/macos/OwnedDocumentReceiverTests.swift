@@ -75,6 +75,8 @@ private func ownedReceiverFacts(
     documentBindingVerified: Bool = true,
     documentPathMatches: Bool = true,
     documentCanonicalPath: String = "/tmp/owned-document.txt",
+    directoryPolicy: OwnedDocumentDirectoryPolicy = .privateTemporary,
+    targetWasNotPreexisting: Bool = true,
     secureIntermediateAncestor: Bool = false,
     ownedScopeReadComplete: Bool = true,
     identityBoundary: SourceIdentityBoundary = SourceIdentityBoundary(
@@ -89,8 +91,9 @@ private func ownedReceiverFacts(
         registrationID: "00000000-0000-4000-8000-000000000001", pid: 1234, process: stamp,
         executablePath: "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit",
         bundleID: "com.apple.TextEdit", documentCanonicalPath: documentCanonicalPath,
-        documentSHA256: String(repeating: "a", count: 64), privateTemporaryDocument: true,
-        plainTextDocument: true, targetWasNotPreexisting: true, processStartedWithinLaunchInterval: true)
+        documentSHA256: String(repeating: "a", count: 64), directoryPolicy: directoryPolicy,
+        plainTextDocument: true, targetWasNotPreexisting: targetWasNotPreexisting,
+        processStartedWithinLaunchInterval: true)
     let provenance = OwnedDocumentReceiverProvenance(
         identityBoundary: identityBoundary,
         snapshotID: "snapshot-3", sourceSequence: 8, observedMS: 200, validUntilMS: 400,
@@ -331,6 +334,20 @@ func runOwnedDocumentReceiverTests() throws -> [String] {
     try requireTest(projectOwnedDocumentReceiver(ownedReceiverFacts(documentPathMatches: false))?
             .profile_eligible == false,
         "before/after document path evidence must both match the registered canonical path")
+    try requireTest(projectOwnedDocumentReceiver(ownedReceiverFacts(
+        documentCanonicalPath: "/Users/test/Output/cu-mvp-textedit-11.txt",
+        directoryPolicy: .frozenExistingTextEditOutput,
+        targetWasNotPreexisting: false))?.profile_eligible == true,
+        "the explicit overwrite policy accepts only an existing TEXTEDIT-11..20 receiver registration")
+    try requireTest(projectOwnedDocumentReceiver(ownedReceiverFacts(
+        documentCanonicalPath: "/Users/test/Output/cu-mvp-textedit-10.txt",
+        directoryPolicy: .frozenExistingTextEditOutput,
+        targetWasNotPreexisting: false))?.profile_eligible == false
+        && projectOwnedDocumentReceiver(ownedReceiverFacts(
+            documentCanonicalPath: "/Users/test/Output/cu-mvp-textedit-11.txt",
+            directoryPolicy: .frozenExistingTextEditOutput,
+            targetWasNotPreexisting: true))?.profile_eligible == false,
+        "the overwrite policy rejects first-save leaves and preexisting-flag mismatches")
 
     guard let unsupported = projectOwnedDocumentReceiver(ownedReceiverFacts(
         enabled: ownedStatusRead(.unsupported, code: AXError.attributeUnsupported.rawValue),

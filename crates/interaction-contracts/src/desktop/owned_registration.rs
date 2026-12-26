@@ -9,6 +9,23 @@ use super::source::KernelProcessIdentity;
 
 pub const MAX_OWNED_REGISTRATION_BYTES: usize = 8_192;
 
+/// Names Main may assign inside a newly created, private owned-document run
+/// directory. The legacy name remains the default; frozen TextEdit profiles
+/// use their fixed per-task names. Renderer input never chooses this value.
+fn allowed_document_name(name: &str) -> bool {
+    if name == "document.txt" {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() != 22 || &bytes[..16] != b"cu-mvp-textedit-" || &bytes[18..] != b".txt" {
+        return false;
+    }
+    let number = &bytes[16..18];
+    number[0] == b'0' && (b'1'..=b'9').contains(&number[1])
+        || number[0] == b'1' && number[1].is_ascii_digit()
+        || number == b"20"
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnedDocumentRegistration {
@@ -71,7 +88,7 @@ impl OwnedDocumentRegistration {
                 .split('/')
                 .skip(1)
                 .all(|part| !part.is_empty() && part != "." && part != "..")
-            && path.rsplit('/').next() == Some("document.txt");
+            && path.rsplit('/').next().is_some_and(allowed_document_name);
         if self.version != 1
             || !canonical_uuid
             || self.pid == 0

@@ -179,18 +179,31 @@ func removeCancelledCaptureAsset(_ fileName: String, outputDir: String) {
 @MainActor
 func failedCaptureResult(control: NativeCaptureNowControl, scope: NativeWatchScope,
                          nextSequence: @MainActor () -> UInt64,
-                         code: NativeCaptureResultCode) -> CaptureResultResponse {
-    failedCaptureResult(control: control, scope: scope, sequence: nextSequence(),
-        receivedUptimeNS: uptimeNs(), receivedUnixMS: unixMs(), code: code)
+                         code: NativeCaptureResultCode) throws -> CaptureResultResponse {
+    let sequence = nextSequence()
+    guard let clock = boundedNativeClockPair() else {
+        throw NativeFailure("native capture failure clock pair was unstable")
+    }
+    return try failedCaptureResult(control: control, scope: scope, sequence: sequence,
+        receivedUptimeNS: clock.uptimeNs, receivedUnixMS: clock.unixMs, code: code)
 }
 
 @MainActor
 func failedCaptureResult(control: NativeCaptureNowControl, scope: NativeWatchScope,
                          sequence: UInt64, receivedUptimeNS: UInt64? = nil,
                          receivedUnixMS: UInt64? = nil,
-                         code: NativeCaptureResultCode) -> CaptureResultResponse {
-    CaptureResultResponse(stream_id: scope.watchID, sequence: sequence,
-        received_uptime_ns: receivedUptimeNS ?? uptimeNs(), received_unix_ms: receivedUnixMS ?? unixMs(),
+                         code: NativeCaptureResultCode) throws -> CaptureResultResponse {
+    let clock: NativeClockPair
+    if let receivedUptimeNS, let receivedUnixMS {
+        clock = NativeClockPair(uptimeNs: receivedUptimeNS, unixMs: receivedUnixMS)
+    } else if receivedUptimeNS == nil && receivedUnixMS == nil,
+              let sampled = boundedNativeClockPair() {
+        clock = sampled
+    } else {
+        throw NativeFailure("native capture failure clock pair was incomplete or unstable")
+    }
+    return CaptureResultResponse(stream_id: scope.watchID, sequence: sequence,
+        received_uptime_ns: clock.uptimeNs, received_unix_ms: clock.unixMs,
         watch_id: scope.watchID, request_id: control.requestID, session_epoch: scope.sessionEpoch,
         surface: scope.surface, status: "failed", requested_after_ms: control.afterMS,
         deadline_ms: control.deadlineMS, capture_started_uptime_ns: nil,
@@ -244,8 +257,11 @@ private func captureSameWatchAttempt(control: NativeCaptureNowControl, scope: Na
     }
     guard !mailbox.isCancelled(control.requestID), !Task.isCancelled else { return nil }
 
-    let captureStartedUptimeNS = uptimeNs()
-    let captureStartedUnixMS = unixMs()
+    guard let captureStartClock = boundedNativeClockPair() else {
+        throw WatchCaptureFailure(code: .captureUnavailable)
+    }
+    let captureStartedUptimeNS = captureStartClock.uptimeNs
+    let captureStartedUnixMS = captureStartClock.unixMs
     let callClockBounds = captureClockBounds(unixMS: unixMs(), originUnixMS: originUnixMS)
     guard captureClockIsFresh(control: control, originUnixMS: originUnixMS,
                               startedUnixMS: captureStartedUnixMS, finishedUnixMS: captureStartedUnixMS),
@@ -259,8 +275,11 @@ private func captureSameWatchAttempt(control: NativeCaptureNowControl, scope: Na
         if mailbox.isCancelled(control.requestID) || Task.isCancelled { return nil }
         throw WatchCaptureFailure(code: .captureUnavailable)
     }
-    let captureFinishedUptimeNS = uptimeNs()
-    let captureFinishedUnixMS = unixMs()
+    guard let captureFinishClock = boundedNativeClockPair() else {
+        throw WatchCaptureFailure(code: .captureUnavailable)
+    }
+    let captureFinishedUptimeNS = captureFinishClock.uptimeNs
+    let captureFinishedUnixMS = captureFinishClock.unixMs
     guard !mailbox.isCancelled(control.requestID), !Task.isCancelled else { return nil }
     guard captureFinishedUptimeNS >= captureStartedUptimeNS,
           captureFinishedUptimeNS - captureStartedUptimeNS <= UInt64(request.timeout) * 1_000_000 else {
@@ -290,6 +309,9 @@ private func captureSameWatchAttempt(control: NativeCaptureNowControl, scope: Na
         throw WatchCaptureFailure(code: .scopeMismatch)
     }
     let afterRead = await session.read(frontmostPID: app.pid)
+    guard afterRead.clock_pair_valid else {
+        throw WatchCaptureFailure(code: .captureUnavailable)
+    }
     didRead(afterRead)
     guard !mailbox.isCancelled(control.requestID), !Task.isCancelled else { return nil }
     guard beforeRead.read.finished <= captureStartedUptimeNS,
@@ -325,12 +347,18 @@ private func captureSameWatchAttempt(control: NativeCaptureNowControl, scope: Na
     let imageFrameID = "capture-\(UUID().uuidString.lowercased())"
     let eventFrameID = "capture-event-\(UUID().uuidString.lowercased())"
     let sequence = nextSequence()
-    let receivedUptimeNS = uptimeNs()
-    let receivedUnixMS = unixMs()
+    guard afterRead.clock_pair_valid else {
+        throw WatchCaptureFailure(code: .captureUnavailable)
+    }
+    guard let receivedClock = boundedNativeClockPair() else {
+        throw WatchCaptureFailure(code: .captureUnavailable)
+    }
+    let receivedUptimeNS = receivedClock.uptimeNs
+    let receivedUnixMS = receivedClock.unixMs
     guard let savedClock = captureClockBounds(unixMS: receivedUnixMS, originUnixMS: originUnixMS),
           savedClock.upperMS <= control.deadlineMS else {
         removeCancelledCaptureAsset(pngFile, outputDir: outputDir)
-        return failedCaptureResult(control: control, scope: scope, sequence: sequence,
+        return try failedCaptureResult(control: control, scope: scope, sequence: sequence,
             receivedUptimeNS: receivedUptimeNS, receivedUnixMS: receivedUnixMS, code: .deadlineExpired)
     }
     guard captureClockAnchorMatches(sampleUptimeNS: captureStartedUptimeNS, sampleUnixMS: captureStartedUnixMS,
@@ -338,7 +366,7 @@ private func captureSameWatchAttempt(control: NativeCaptureNowControl, scope: Na
           captureClockAnchorMatches(sampleUptimeNS: captureFinishedUptimeNS, sampleUnixMS: captureFinishedUnixMS,
                                     headerUptimeNS: receivedUptimeNS, headerUnixMS: receivedUnixMS) else {
         removeCancelledCaptureAsset(pngFile, outputDir: outputDir)
-        return failedCaptureResult(control: control, scope: scope, sequence: sequence,
+        return try failedCaptureResult(control: control, scope: scope, sequence: sequence,
             receivedUptimeNS: receivedUptimeNS, receivedUnixMS: receivedUnixMS, code: .captureUnavailable)
     }
     var structure = afterRead.read.structure
@@ -384,9 +412,9 @@ func captureSameWatch(control: NativeCaptureNowControl, scope: NativeWatchScope,
             nextSequence: nextSequence)
     } catch let failure as WatchCaptureFailure {
         guard !mailbox.isCancelled(control.requestID), !Task.isCancelled else { return nil }
-        return failedCaptureResult(control: control, scope: scope, nextSequence: nextSequence, code: failure.code)
+        return try failedCaptureResult(control: control, scope: scope, nextSequence: nextSequence, code: failure.code)
     } catch {
         guard !mailbox.isCancelled(control.requestID), !Task.isCancelled else { return nil }
-        return failedCaptureResult(control: control, scope: scope, nextSequence: nextSequence, code: .internalError)
+        return try failedCaptureResult(control: control, scope: scope, nextSequence: nextSequence, code: .internalError)
     }
 }

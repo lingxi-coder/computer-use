@@ -3,9 +3,10 @@
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>Owned Headless Source Fixture</title>
-<style>body { font: 20px system-ui; margin: 32px; background: #f6f8fa; color: #17202a } label { display: block; margin: 20px 0 } input { width: 24px; height: 24px; vertical-align: middle }</style>
+<style>body { font: 20px system-ui; margin: 32px; background: #f6f8fa; color: #17202a } label { display: block; margin: 20px 0 } input[type="checkbox"] { width: 24px; height: 24px; vertical-align: middle } input[type="text"] { width: 18rem; padding: 8px }</style>
 <h1>Owned Headless Source Fixture</h1>
 <p>This static local page provides real rendered and accessibility evidence.</p>
 <label><input type="checkbox" id="toggle"> Background option</label>
+<label>Text entry <input type="text" id="text-entry" autocomplete="off"></label>
 <button disabled>Disabled action</button>
 </html>

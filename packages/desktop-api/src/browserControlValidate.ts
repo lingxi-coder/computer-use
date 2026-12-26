@@ -25,6 +25,7 @@ const MAX_BOOTSTRAP_BYTES = 16 * 1024;
 const MAX_SUBMIT_BYTES = 64 * 1024;
 const MAX_REPLY_BYTES = 4 * 1024;
 const MAX_CONTROL_ID_BYTES = 256;
+const MAX_BROWSER_TEXT_VALUE_BYTES = 2_048;
 const MAX_REPLY_GRACE_MS = 500;
 const encoder = new TextEncoder();
 const controls = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -123,7 +124,15 @@ function schemaErrors<T>(validator: ValidateFunction): Validation<T> {
 function invalid<T>(reason: string): Validation<T> { return { ok: false, errors: [reason] }; }
 
 function validProfile(value: unknown): boolean {
-  return isRecord(value) && Object.keys(value).length === 1 && value.kind === 'fixture_background_option';
+  return isRecord(value) && Object.keys(value).length === 1
+    && (value.kind === 'fixture_background_option' || value.kind === 'fixture_text_input');
+}
+
+function validTextValue(value: unknown): value is string {
+  return typeof value === 'string'
+    && byteLength(value) <= MAX_BROWSER_TEXT_VALUE_BYTES
+    && noUnpairedSurrogates(value)
+    && !value.includes('\0');
 }
 
 function validControlToken(value: BrowserControlToken): boolean {
@@ -175,35 +184,48 @@ function validateSubmitAuthority(
   const permitObservation = intent.evidence;
   const permitBinding = authorityEvidence.binding;
   const currentBinding = permitObservation.binding;
-  const permitSequence = authorityEvidence.binding.source_sequence;
-  const currentSequence = permitObservation.binding.source_sequence;
+  const permitProof = permitBinding.proof;
+  const currentProof = currentBinding.proof;
+  const permitSequence = permitProof.source_sequence;
+  const currentSequence = currentProof.source_sequence;
   const sameRead = permitSequence === currentSequence
     && authorityEvidence.observation_id === permitObservation.observation_id
-    && authorityEvidence.binding.observed_ms === permitObservation.binding.observed_ms
-    && permitBinding.read_finished_ms === currentBinding.read_finished_ms;
+    && permitProof.observed_ms === currentProof.observed_ms
+    && permitProof.read_finished_ms === currentProof.read_finished_ms;
   const readOrderInvalid = permitSequence > currentSequence
     || (permitSequence === currentSequence && !sameRead)
     || (permitSequence < currentSequence
-      && (currentBinding.observed_ms < permitBinding.read_finished_ms
+      && (currentProof.observed_ms < permitProof.read_finished_ms
         || authorityEvidence.observation_id === permitObservation.observation_id));
+  const sameObservedValue = permitBinding.kind === currentBinding.kind
+    && (permitBinding.kind === 'checkbox'
+      ? currentBinding.kind === 'checkbox'
+        && permitBinding.proof.checked === currentBinding.proof.checked
+      : currentBinding.kind === 'text_input'
+        && sameJson(permitBinding.proof.text_input, currentBinding.proof.text_input));
   if (!sameJson(authorityEvidence.scope, permitObservation.scope)
-    || authorityEvidence.binding.clock_domain !== permitObservation.binding.clock_domain
-    || !sameJson(permitBinding.context, currentBinding.context)
-    || permitBinding.target_context_hash !== currentBinding.target_context_hash
-    || permitBinding.ax_node_id !== currentBinding.ax_node_id
-    || permitBinding.backend_dom_node_id !== currentBinding.backend_dom_node_id
-    || permitBinding.role !== currentBinding.role
-    || permitBinding.name !== currentBinding.name
-    || permitBinding.disabled !== currentBinding.disabled
-    || permitBinding.checked !== currentBinding.checked
+    || permitProof.clock_domain !== currentProof.clock_domain
+    || !sameJson(permitProof.context, currentProof.context)
+    || permitProof.target_context_hash !== currentProof.target_context_hash
+    || permitProof.ax_node_id !== currentProof.ax_node_id
+    || permitProof.backend_dom_node_id !== currentProof.backend_dom_node_id
+    || permitProof.role !== currentProof.role
+    || permitProof.name !== currentProof.name
+    || permitProof.disabled !== currentProof.disabled
+    || !sameObservedValue
     || readOrderInvalid) {
     return 'browser permit evidence and execution evidence identify different targets';
   }
   const actionEnd = authority.command_start_ms + intent.duration_ms;
   const maximumReplyDeadline = authority.valid_until_ms > SAFE_INTEGER - MAX_REPLY_GRACE_MS
     ? SAFE_INTEGER : authority.valid_until_ms + MAX_REPLY_GRACE_MS;
+  const actionChangesAuthorizedValue = intent.action.type === 'set_checkbox'
+    ? permitBinding.kind === 'checkbox' && intent.action.checked !== permitBinding.proof.checked
+    : permitBinding.kind === 'text_input'
+      && validTextValue(intent.action.value)
+      && intent.action.value !== permitBinding.proof.text_input.value;
   if (!Number.isSafeInteger(actionEnd) || actionEnd > SAFE_INTEGER
-    || authority.command_start_ms < permitObservation.binding.read_finished_ms
+    || authority.command_start_ms < currentProof.read_finished_ms
     || authority.command_start_ms > intent.latest_start_ms
     || authority.command_end_ms !== actionEnd
     || authority.valid_until_ms < authority.command_end_ms
@@ -211,7 +233,7 @@ function validateSubmitAuthority(
     || authority.valid_until_ms > authorityEvidence.valid_until_ms
     || authority.reply_deadline_ms < authority.command_end_ms
     || authority.reply_deadline_ms > maximumReplyDeadline
-    || intent.action.checked === permitBinding.checked) {
+    || !actionChangesAuthorizedValue) {
     return 'browser control authority has an invalid bounded command window';
   }
   return undefined;

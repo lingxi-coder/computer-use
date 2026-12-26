@@ -5,18 +5,43 @@ use std::process::ExitCode;
 use desktop_ipc::link::{FramedReader, Link};
 use interaction_contracts::desktop::handshake::PeerRole;
 use interaction_contracts::desktop::message::Message;
-use source_macos::{SourceConfig, config::read_owned_document_prefix, shell};
+use source_macos::{
+    SourceConfig,
+    config::{
+        read_private_catalog_owned_document_prefix, read_private_owned_document_prefix,
+        read_private_existing_textedit_document_prefix,
+    },
+    shell,
+};
 
 fn main() -> ExitCode {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let mut raw_stdin = std::io::stdin();
-    let owned_document_bootstrap = match args.as_slice() {
+    let private_bootstrap = match args.as_slice() {
         [] => None,
         [argument] if argument == "--owned-document-bootstrap" => {
-            match read_owned_document_prefix(&mut raw_stdin) {
+            match read_private_owned_document_prefix(&mut raw_stdin) {
                 Ok(bootstrap) => Some(bootstrap),
                 Err(_) => {
                     eprintln!("cu-source: invalid private owned document bootstrap");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        [argument] if argument == "--owned-catalog-document-bootstrap" => {
+            match read_private_catalog_owned_document_prefix(&mut raw_stdin) {
+                Ok(bootstrap) => Some(bootstrap),
+                Err(_) => {
+                    eprintln!("cu-source: invalid private catalog document bootstrap");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        [argument] if argument == "--owned-overwrite-document-bootstrap" => {
+            match read_private_existing_textedit_document_prefix(&mut raw_stdin) {
+                Ok(bootstrap) => Some(bootstrap),
+                Err(_) => {
+                    eprintln!("cu-source: invalid private existing TextEdit document bootstrap");
                     return ExitCode::from(2);
                 }
             }
@@ -43,9 +68,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let config = match SourceConfig::from_configure_with_owned_document(
+    let config = match SourceConfig::from_configure_with_private_owned_bootstrap(
         &configure,
-        owned_document_bootstrap,
+        private_bootstrap,
     ) {
         Ok(config) => config,
         Err(error) => {

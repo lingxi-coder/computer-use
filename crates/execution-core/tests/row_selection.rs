@@ -142,6 +142,8 @@ fn row_proof(source_sequence: u64) -> BindingProof {
         device_context: witness,
         menu_scope: None,
         focus_scope: None,
+        row_popup_scope: None,
+        modal_scope: None,
     };
     proof.validate().unwrap();
     proof

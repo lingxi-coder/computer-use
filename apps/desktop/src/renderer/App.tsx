@@ -1,14 +1,30 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { BridgeStopStatus, RunMode, UiProjection, ImageAvailability, NativeAuthorization, OwnedDocumentStatus,
   FrozenTaskCatalogEntry, FrozenTaskCatalogSnapshot, FrozenTaskSelection, ProviderSettingsSnapshot, ConfigureProviderRequest,
-  TaskModelSelection } from '@computer-use/desktop-api';
+  TaskModelSelection, TaskCenterSnapshot, TaskHistoryPageRequest, ProductTaskQueueSnapshot } from '@computer-use/desktop-api';
+import type {
+  WorkflowDraftRecord,
+  WorkflowDraftValidation,
+  WorkflowExecutionSnapshot,
+  WorkflowJsonValue,
+  WorkflowParameterValues,
+} from '@computer-use/desktop-api';
 
 import { FramePreview } from './FramePreview';
 import { ObservationPanel } from './ObservationPanel';
 import { NativeAuthorizationPanel } from './NativeAuthorizationPanel';
 import { ProviderSettingsPanel } from './ProviderSettingsPanel';
 import { TaskModelPicker, taskModelSelectionReady } from './TaskModelPicker';
+import { TaskCenterPanel } from './TaskCenterPanel';
+import { TaskQueuePanel } from './TaskQueuePanel';
+import './task-center.css';
+import './task-composer.css';
+import './task-queue.css';
+import { WorkflowDraftPanel } from './WorkflowDraftPanel';
+import './workflow-drafts.css';
+import { SchedulePanel } from './SchedulePanel';
+import './schedules.css';
 import { OwnedDocumentPanel, hasS2PlanningAuthorization, ownedDocumentBusy, ownedDocumentExists, ownedDocumentPlanningAllowed } from './OwnedDocumentPanel';
 import { DesktopShell, type DesktopPage } from './DesktopShell';
 import type { ModelAuthorizationStatus } from '@computer-use/desktop-api';
@@ -54,11 +70,21 @@ export function App() {
   const [modelAuthorization, setModelAuthorization] = useState<ModelAuthorizationStatus | null>(null);
   const [providerSettings, setProviderSettings] = useState<ProviderSettingsSnapshot | null>(null);
   const [providerSettingsError, setProviderSettingsError] = useState<string | null>(null);
+  const [taskHistory, setTaskHistory] = useState<TaskCenterSnapshot | null>(null);
+  const [taskHistoryError, setTaskHistoryError] = useState<string | null>(null);
+  const [taskQueue, setTaskQueue] = useState<ProductTaskQueueSnapshot | null>(null);
+  const [taskQueueError, setTaskQueueError] = useState<string | null>(null);
+  const [workflowDrafts, setWorkflowDrafts] = useState<readonly WorkflowDraftRecord[] | null>(null);
+  const [workflowDraftsError, setWorkflowDraftsError] = useState<string | null>(null);
+  const [workflowExecution, setWorkflowExecution] = useState<WorkflowExecutionSnapshot | null>(null);
+  const [workflowExecutionError, setWorkflowExecutionError] = useState<string | null>(null);
   const [taskModelSelectionPending, setTaskModelSelectionPending] = useState(false);
   const [taskModelSelectionError, setTaskModelSelectionError] = useState<string | null>(null);
   const [ownedDocumentStatus, setOwnedDocumentStatus] = useState<OwnedDocumentStatus | null>(null);
   const [presentation, setPresentation] = useState<'console' | 'indicator'>('console');
   const [text, setText] = useState('');
+  const [taskSubmissionPending, setTaskSubmissionPending] = useState(false);
+  const taskSubmissionLock = useRef(false);
   const [limitToOneControl, setLimitToOneControl] = useState(false);
   const [allowedApplication, setAllowedApplication] = useState('');
   const [allowedControl, setAllowedControl] = useState('');
@@ -67,6 +93,40 @@ export function App() {
   const [frozenSelection, setFrozenSelection] = useState<FrozenTaskSelection | null>(null);
   const [activePage, setActivePage] = useState<DesktopPage>('tasks');
   const [error, setError] = useState<string | null>(null);
+
+  const reloadWorkflowDrafts = useCallback(async (): Promise<readonly WorkflowDraftRecord[]> => {
+    const next = await window.desktop.workflowDrafts();
+    setWorkflowDrafts(next);
+    setWorkflowDraftsError(null);
+    return next;
+  }, []);
+  const validateWorkflowDraft = useCallback((definition: WorkflowJsonValue): Promise<WorkflowDraftValidation> =>
+    window.desktop.validateWorkflowDraft(definition), []);
+  const reloadWorkflowExecution = useCallback(async (): Promise<WorkflowExecutionSnapshot> => {
+    const next = await window.desktop.workflowExecutionSnapshot();
+    setWorkflowExecution(next);
+    setWorkflowExecutionError(null);
+    return next;
+  }, []);
+  const loadTaskHistory = useCallback((request: TaskHistoryPageRequest) => window.desktop.taskHistoryPage(request), []);
+  const reloadTaskQueue = useCallback(async (): Promise<ProductTaskQueueSnapshot> => {
+    const next = await window.desktop.taskQueue();
+    setTaskQueue(next);
+    setTaskQueueError(null);
+    return next;
+  }, []);
+  const enqueueTask = useCallback(async (objective: string, taskId?: string): Promise<void> => {
+    await window.desktop.enqueueTask(objective, taskId);
+    void reloadTaskQueue().catch(() => setTaskQueueError('Task was queued, but queue status could not be refreshed.'));
+  }, [reloadTaskQueue]);
+  const listWorkflowVersions = useCallback((id: string) => window.desktop.workflowVersions(id), []);
+  const trialWorkflow = useCallback((id: string, revision: number, parameters: WorkflowParameterValues) =>
+    window.desktop.trialWorkflow(id, revision, parameters), []);
+  const publishWorkflow = useCallback((id: string, revision: number, parameters: WorkflowParameterValues) =>
+    window.desktop.publishWorkflow(id, revision, parameters), []);
+  const executeWorkflow = useCallback((id: string, version: number, parameters: WorkflowParameterValues) =>
+    window.desktop.executeWorkflow(id, version, parameters), []);
+  const stopWorkflow = useCallback((id: string) => window.desktop.stopWorkflow(id), []);
 
   useEffect(() => {
     let current = true;
@@ -104,6 +164,62 @@ export function App() {
     }).catch(() => {
       if (current && !providerSettingsPublished) setProviderSettingsError('Provider settings could not be loaded.');
     });
+    let taskHistoryPublished = false;
+    const offTaskHistory = window.desktop.onTaskHistory((value) => {
+      taskHistoryPublished = true;
+      setTaskHistory(value);
+      setTaskHistoryError(null);
+    });
+    void window.desktop.taskHistory().then((value) => {
+      if (current && !taskHistoryPublished) {
+        setTaskHistory(value);
+        setTaskHistoryError(null);
+      }
+    }).catch(() => {
+      if (current && !taskHistoryPublished) setTaskHistoryError('Task history could not be loaded.');
+    });
+    let taskQueuePublished = false;
+    const offTaskQueue = window.desktop.onTaskQueue((value) => {
+      taskQueuePublished = true;
+      setTaskQueue(value);
+      setTaskQueueError(null);
+    });
+    void window.desktop.taskQueue().then((value) => {
+      if (current && !taskQueuePublished) {
+        setTaskQueue(value);
+        setTaskQueueError(null);
+      }
+    }).catch(() => {
+      if (current && !taskQueuePublished) setTaskQueueError('Task queue status could not be loaded.');
+    });
+    let workflowDraftsPublished = false;
+    const offWorkflowDrafts = window.desktop.onWorkflowDrafts((value) => {
+      workflowDraftsPublished = true;
+      setWorkflowDrafts(value);
+      setWorkflowDraftsError(null);
+    });
+    void window.desktop.workflowDrafts().then((value) => {
+      if (current && !workflowDraftsPublished) {
+        setWorkflowDrafts(value);
+        setWorkflowDraftsError(null);
+      }
+    }).catch(() => {
+      if (current && !workflowDraftsPublished) setWorkflowDraftsError('Workflow drafts could not be loaded.');
+    });
+    let workflowExecutionPublished = false;
+    const offWorkflowExecution = window.desktop.onWorkflowExecution((value) => {
+      workflowExecutionPublished = true;
+      setWorkflowExecution(value);
+      setWorkflowExecutionError(null);
+    });
+    void window.desktop.workflowExecutionSnapshot().then((value) => {
+      if (current && !workflowExecutionPublished) {
+        setWorkflowExecution(value);
+        setWorkflowExecutionError(null);
+      }
+    }).catch(() => {
+      if (current && !workflowExecutionPublished) setWorkflowExecutionError('Workflow runtime status could not be loaded.');
+    });
     let ownedDocumentPublished = false;
     const offOwnedDocument = window.desktop.onOwnedDocumentStatus((value) => {
       ownedDocumentPublished = true;
@@ -121,6 +237,10 @@ export function App() {
       offPresentation();
       offModel();
       offProviderSettings();
+      offTaskHistory();
+      offTaskQueue();
+      offWorkflowDrafts();
+      offWorkflowExecution();
       offOwnedDocument();
     };
   }, []);
@@ -131,7 +251,7 @@ export function App() {
     || ownedDocumentBusy(ownedDocumentStatus) || providerSettings?.busy === true;
   const hasOwnedDocument = ownedDocumentExists(ownedDocumentStatus);
   const ownedPlanningAllowed = ownedDocumentPlanningAllowed(ownedDocumentStatus, modelAuthorization);
-  const taskEntryDisabled = changingSession || !view.canCreate || !ownedPlanningAllowed || frozenCatalog === null
+  const taskEntryDisabled = taskSubmissionPending || changingSession || !view.canCreate || !ownedPlanningAllowed || frozenCatalog === null
     || providerSettings === null || providerSettings.busy || taskModelSelectionPending
     || !taskModelSelectionReady(providerSettings, modelAuthorization);
   const explicitDemoAvailable = modelAuthorization?.phase === 'not_configured'
@@ -196,12 +316,18 @@ export function App() {
               ))}
             </select>
           </label>
-          {canSelectBrowserPageProfile ? <button className="no-drag" type="button" disabled={changingSession}
-            onClick={() => run(() => window.desktop.selectBrowserPageProfile())}>
-            Use fixture browser
-          </button> : null}
+          {canSelectBrowserPageProfile ? <label className="mode no-drag">
+            <span>Browser fixture</span>
+            <select aria-label="Browser test environment" value="" disabled={changingSession}
+              onChange={(event) => run(() => event.target.value === 'text'
+                ? window.desktop.selectBrowserTextPageProfile() : window.desktop.selectBrowserPageProfile())}>
+              <option value="" disabled>Choose fixture…</option>
+              <option value="checkbox">Background option</option>
+              <option value="text">Text entry</option>
+            </select>
+          </label> : null}
           <span className="desktop-runtime-state" role="status">{view.stateLabel}</span>
-          <button type="button" className="stop no-drag desktop-topbar-stop" disabled={!view.canStop && !changingSession}
+          <button type="button" className="stop no-drag desktop-topbar-stop"
             onClick={() => run(() => window.desktop.stop())}>
             Stop
           </button>
@@ -232,111 +358,139 @@ export function App() {
       )}
 
       <section className="workspace-page" aria-label="Tasks" hidden={activePage !== 'tasks'}>
-        <header className="workspace-intro">
-          <div className="workspace-heading">
-            <h1>What would you like to do?</h1>
-            <p>Describe the outcome you want. The app checks the target and asks for confirmation before a task runs.</p>
-          </div>
-        </header>
-        <section className="panel task-composer">
-          <TaskModelPicker snapshot={providerSettings}
-            authorization={modelAuthorization}
-            demoAvailable={explicitDemoAvailable === true}
-            disabled={taskModelChangeDisabled}
-            pending={taskModelSelectionPending}
-            error={taskModelSelectionError}
-            loadError={providerSettingsError}
-            onSelect={selectTaskModel} />
-          {frozenCatalog === null ? <>
-            <h1>Loading task options</h1>
-            <p role="status">Checking the configured task catalog.</p>
-          </> : frozenMode ? <>
-            <h1>Choose a frozen task</h1>
-            <p>Submit the selected task. The app checks the target window and goal, may ask you to authorize the window and confirm the task, and may refuse it.</p>
-            {frozenCatalog.status.state === 'unavailable' ? <p role="alert">
-              {catalogStatusMessage(frozenCatalog.status.reason)}
-            </p> : null}
-            {frozenCatalog.tasks.length > 0 ? <ol aria-label="Frozen task catalog">
-              {frozenCatalog.tasks.map((task, index) => <FrozenTaskOption key={`${task.catalog_id}:${task.selector}`}
-                task={task}
-                index={index}
-                selected={selectedFrozenTask?.catalog_id === task.catalog_id && selectedFrozenTask.selector === task.selector}
-                disabled={taskEntryDisabled}
-                onSelect={() => setFrozenSelection({ catalog_id: task.catalog_id, selector: task.selector })} />)}
-            </ol> : <p>No task records are available.</p>}
-            <button type="button" className="primary"
-              disabled={taskEntryDisabled || !selectedFrozenTask || modelAuthorization?.planning_available === false}
-              onClick={() => {
-                const selected = selectedFrozenTask;
-                if (!selected) return;
-                run(() => window.desktop.createFrozenTask({ catalog_id: selected.catalog_id, selector: selected.selector }));
-                setFrozenSelection(null);
-              }}>
-              Submit selected task
-            </button>
-          </> : <>
-            <textarea
-              aria-label="Task"
-              rows={3}
-              disabled={taskEntryDisabled}
-              value={text}
-              placeholder="Describe the task and the result you want"
-              onChange={(event) => setText(event.target.value)}
-            />
-            <label>
-              <input aria-label="Limit task to one control" type="checkbox" checked={limitToOneControl}
-                disabled={taskEntryDisabled} onChange={(event) => setLimitToOneControl(event.target.checked)} />
-              Limit this task to one control
-            </label>
-            {limitToOneControl ? <fieldset className="scope-fields">
-              <legend>Allowed scope</legend>
-              <p>Use this for a simple on/off control in a supported background app.</p>
-              <label>Application
-                <input aria-label="Allowed application" value={allowedApplication} disabled={taskEntryDisabled}
-                  onChange={(event) => setAllowedApplication(event.target.value)} />
-              </label>
-              <label>Control
-                <input aria-label="Allowed control" value={allowedControl} disabled={taskEntryDisabled}
-                  onChange={(event) => setAllowedControl(event.target.value)} />
-              </label>
-              <label>Group (optional)
-                <input aria-label="Allowed group" value={allowedGroup} disabled={taskEntryDisabled}
-                  onChange={(event) => setAllowedGroup(event.target.value)} />
-              </label>
-            </fieldset> : null}
-            <button
-              type="button"
-              className="primary"
-              disabled={taskEntryDisabled || scopeInputInvalid || text.trim() === '' || modelAuthorization?.planning_available === false}
-              onClick={() => {
-                if (limitToOneControl) {
-                  const group = allowedGroup.trim() ? allowedGroup : undefined;
-                  run(() => window.desktop.createScopedTask({
-                    objective: text,
-                    allowed_scope: {
-                      application: allowedApplication,
-                      targets: [{ control: allowedControl, ...(group !== undefined ? { group } : {}) }],
-                      no_unrelated_controls: true,
-                    },
-                  }));
-                } else {
-                  run(() => window.desktop.createTask(text.trim()));
-                }
-                setText('');
-              }}
-            >
-              Start
-            </button>
+        <TaskCenterPanel
+          snapshot={taskHistory}
+          loadError={taskHistoryError}
+          loadTask={(id) => window.desktop.taskDetail(id)}
+          loadTaskHistory={loadTaskHistory}
+          renameTask={(id, title) => window.desktop.renameTask(id, title)}
+          archiveTask={(id, archived) => window.desktop.archiveTask(id, archived)}
+          deleteTask={(id) => window.desktop.deleteTask(id)}
+          enqueueContinuation={enqueueTask}
+          canCreateFromHistory={!taskEntryDisabled && !frozenMode}
+          activeRootTaskId={view.canStop ? view.rootTaskId : null}
+          liveRunInspector={<>
+            {view.canStop && view.rootTaskId ? <div className="task-center-live-content" aria-live="polite">
+              {view.headline ? <p>{view.headline}</p> : null}
+              {view.progress ? <>
+                <progress max={view.progress.max} value={view.progress.used} aria-label="Attempts used" />
+                <span>{view.progress.used} of {view.progress.max} attempts</span>
+              </> : null}
+              <div className="task-center-live-actions">
+                <button type="button" disabled={changingSession || !view.canPause}
+                  onClick={() => run(() => window.desktop.pause(view.rootTaskId!))}>Pause</button>
+                <button type="button" disabled={changingSession || !view.canResume}
+                  onClick={() => run(() => window.desktop.resume(view.rootTaskId!))}>Resume</button>
+              </div>
+            </div> : <p className="task-center-inspector-empty">No task is running.</p>}
+            <TaskQueuePanel snapshot={taskQueue} loadError={taskQueueError} reload={reloadTaskQueue}
+              pause={() => window.desktop.pauseTaskQueue()} resume={() => window.desktop.resumeTaskQueue()}
+              cancel={(taskId, runId) => window.desktop.cancelQueuedTask(taskId, runId)} />
           </>}
-        </section>
-        {view.rootTaskId ? <section className="panel" aria-live="polite">
-          {view.headline && <div className="headline">{view.headline}</div>}
-          {view.progress && <progress max={view.progress.max} value={view.progress.used} aria-label="Attempts used" />}
-          <div className="row">
-            <button type="button" disabled={changingSession || !view.canPause} onClick={() => run(() => window.desktop.pause(view.rootTaskId!))}>Pause</button>
-            <button type="button" disabled={changingSession || !view.canResume} onClick={() => run(() => window.desktop.resume(view.rootTaskId!))}>Resume</button>
-          </div>
-        </section> : null}
+          composer={<section className="task-compose-document" aria-label="Compose task">
+            <TaskModelPicker compact onOpenProviders={() => setActivePage('connection')} snapshot={providerSettings}
+              authorization={modelAuthorization}
+              demoAvailable={explicitDemoAvailable === true}
+              disabled={taskModelChangeDisabled}
+              pending={taskModelSelectionPending}
+              error={taskModelSelectionError}
+              loadError={providerSettingsError}
+              onSelect={selectTaskModel} />
+            {frozenCatalog === null ? <>
+              <h1>Loading task options</h1>
+              <p role="status">Checking the configured task catalog.</p>
+            </> : frozenMode ? <>
+              <h1>Choose a frozen task</h1>
+              <p>Submit the selected task. The app checks the target window and goal, may ask you to authorize the window and confirm the task, and may refuse it.</p>
+              {frozenCatalog.status.state === 'unavailable' ? <p role="alert">
+                {catalogStatusMessage(frozenCatalog.status.reason)}
+              </p> : null}
+              {frozenCatalog.tasks.length > 0 ? <ol aria-label="Frozen task catalog">
+                {frozenCatalog.tasks.map((task, index) => <FrozenTaskOption key={`${task.catalog_id}:${task.selector}`}
+                  task={task}
+                  index={index}
+                  selected={selectedFrozenTask?.catalog_id === task.catalog_id && selectedFrozenTask.selector === task.selector}
+                  disabled={taskEntryDisabled}
+                  onSelect={() => setFrozenSelection({ catalog_id: task.catalog_id, selector: task.selector })} />)}
+              </ol> : <p>No task records are available.</p>}
+              <button type="button" className="primary task-run-button"
+                disabled={taskEntryDisabled || !selectedFrozenTask || modelAuthorization?.planning_available === false}
+                onClick={() => {
+                  const selected = selectedFrozenTask;
+                  if (!selected) return;
+                  run(() => window.desktop.createFrozenTask({ catalog_id: selected.catalog_id, selector: selected.selector }));
+                  setFrozenSelection(null);
+                }}>
+                Submit selected task
+              </button>
+            </> : <>
+              <textarea
+                aria-label="Task"
+                rows={3}
+                disabled={changingSession || frozenCatalog === null}
+                value={text}
+                placeholder="What would you like to get done?"
+                onChange={(event) => setText(event.target.value)}
+              />
+              <label>
+                <input aria-label="Limit task to one control" type="checkbox" checked={limitToOneControl}
+                  disabled={changingSession} onChange={(event) => setLimitToOneControl(event.target.checked)} />
+                Limit this task to one control
+              </label>
+              {limitToOneControl ? <fieldset className="scope-fields">
+                <legend>Allowed scope</legend>
+                <p>Limit changes to one supported control in the selected application.</p>
+                <label>Application
+                  <input aria-label="Allowed application" value={allowedApplication} disabled={changingSession}
+                    onChange={(event) => setAllowedApplication(event.target.value)} />
+                </label>
+                <label>Control
+                  <input aria-label="Allowed control" value={allowedControl} disabled={changingSession}
+                    onChange={(event) => setAllowedControl(event.target.value)} />
+                </label>
+                <label>Group (optional)
+                  <input aria-label="Allowed group" value={allowedGroup} disabled={changingSession}
+                    onChange={(event) => setAllowedGroup(event.target.value)} />
+                </label>
+              </fieldset> : null}
+              <button
+                type="button"
+                className="primary task-run-button"
+                disabled={taskEntryDisabled || scopeInputInvalid || text.trim() === '' || modelAuthorization?.planning_available === false}
+                onClick={async () => {
+                  if (taskSubmissionLock.current) return;
+                  taskSubmissionLock.current = true;
+                  setTaskSubmissionPending(true);
+                  setError(null);
+                  const submittedText = text;
+                  try {
+                    if (limitToOneControl) {
+                      const group = allowedGroup.trim() ? allowedGroup : undefined;
+                      await window.desktop.createScopedTask({
+                        objective: submittedText,
+                        allowed_scope: {
+                          application: allowedApplication,
+                          targets: [{ control: allowedControl, ...(group !== undefined ? { group } : {}) }],
+                          no_unrelated_controls: true,
+                        },
+                      });
+                    } else {
+                      await window.desktop.createTask(submittedText.trim());
+                    }
+                    setText(current => current === submittedText ? '' : current);
+                  } catch (failure) {
+                    setError(failure instanceof Error ? failure.message : 'The task could not be started.');
+                  } finally {
+                    taskSubmissionLock.current = false;
+                    setTaskSubmissionPending(false);
+                  }
+                }}
+              >
+                {taskSubmissionPending ? 'Starting…' : 'Run task'} <span aria-hidden="true">↗</span>
+              </button>
+            </>}
+          </section>}
+        />
       </section>
 
       <section className="workspace-page" aria-label="Model providers" hidden={activePage !== 'connection'}>
@@ -347,6 +501,30 @@ export function App() {
           refreshModels={(id) => window.desktop.refreshProviderModels(id)}
           removeConnection={(id) => window.desktop.removeProvider(id)}
           cancelSignIn={() => window.desktop.stop()} />
+      </section>
+
+      <section className="workspace-page workflow-page" aria-label="Workflows" hidden={activePage !== 'workflows'}>
+        <WorkflowDraftPanel
+          drafts={workflowDrafts}
+          loadError={workflowDraftsError}
+          reloadDrafts={reloadWorkflowDrafts}
+          createDraft={(definition) => window.desktop.createWorkflowDraft(definition)}
+          saveDraft={(id, revision, definition) => window.desktop.saveWorkflowDraft(id, revision, definition)}
+          deleteDraft={(id, revision) => window.desktop.deleteWorkflowDraft(id, revision)}
+          validateDraft={validateWorkflowDraft}
+          execution={workflowExecution}
+          executionError={workflowExecutionError}
+          reloadExecution={reloadWorkflowExecution}
+          listVersions={listWorkflowVersions}
+          trial={trialWorkflow}
+          publish={publishWorkflow}
+          execute={executeWorkflow}
+          stopWorkflow={stopWorkflow}
+        />
+      </section>
+
+      <section className="workspace-page workflow-page" aria-label="Schedules" hidden={activePage !== 'schedules'}>
+        <SchedulePanel api={window.desktop} />
       </section>
 
       <section className="workspace-page" aria-label="Workspace" hidden={activePage !== 'workspace'}>

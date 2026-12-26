@@ -277,6 +277,231 @@
         "control"
       ]
     },
+    "AllowedModalScope": {
+      "description": "Public, immutable scope for one of the fixed MODAL fixture tasks.\n\nThe tagged variants mirror Main's pinned catalog projection. They carry no\nlive AX references, modal state, reset state, or evaluator truth.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "application": {
+              "type": "string"
+            },
+            "background": {
+              "$ref": "#/$defs/ModalBackgroundPolicy"
+            },
+            "control": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "dismiss_notice"
+            },
+            "modal": {
+              "type": "string"
+            },
+            "no_unrelated_controls": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "application",
+            "modal",
+            "control",
+            "background",
+            "no_unrelated_controls"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "application": {
+              "type": "string"
+            },
+            "control": {
+              "type": "string"
+            },
+            "desired": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "set_reminder_category"
+            },
+            "modal": {
+              "type": "string"
+            },
+            "no_unrelated_controls": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "application",
+            "modal",
+            "control",
+            "desired",
+            "no_unrelated_controls"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "application": {
+              "type": "string"
+            },
+            "background": {
+              "$ref": "#/$defs/ModalBackgroundPolicy"
+            },
+            "control": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "keep_preferences"
+            },
+            "modal": {
+              "type": "string"
+            },
+            "no_unrelated_controls": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "application",
+            "modal",
+            "control",
+            "background",
+            "no_unrelated_controls"
+          ]
+        }
+      ]
+    },
+    "AllowedOwnedDocumentScope": {
+      "description": "Immutable, value-only authority for one task-specific owned document.\n\n`output_directory` is a lexical path assertion, not a filesystem\nauthorization. The caller must pass its independently verified Main-owned\nrun directory to [`Self::validate_for_profile`] before admitting this\nscope. In particular, do not use the serialized path as the source of the\ntrusted directory or private registration token.",
+      "type": "object",
+      "properties": {
+        "application": {
+          "$ref": "#/$defs/OwnedDocumentApplication"
+        },
+        "document_format": {
+          "$ref": "#/$defs/OwnedDocumentFormat"
+        },
+        "file_name": {
+          "description": "Exact fixed leaf assigned by Main from the frozen profile.",
+          "type": "string"
+        },
+        "initial_state": {
+          "$ref": "#/$defs/OwnedDocumentInitialState"
+        },
+        "no_other_files": {
+          "type": "boolean"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OwnedDocumentOperation"
+          }
+        },
+        "output_directory": {
+          "description": "Canonical lexical path to Main's per-run private directory.",
+          "type": "string",
+          "maxLength": 4096,
+          "minLength": 1
+        },
+        "seed": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "task_id",
+        "seed",
+        "application",
+        "output_directory",
+        "file_name",
+        "document_format",
+        "initial_state",
+        "no_other_files",
+        "operations"
+      ]
+    },
+    "AllowedRowEditScope": {
+      "description": "Immutable user authority to edit one public cell in one exact fixture row.\nThe desired value is explicit here so the frozen Host goal cannot accept a\ndifferent value merely because the application pack offers it as a choice.",
+      "type": "object",
+      "properties": {
+        "application": {
+          "description": "Exact trusted pack display name or bundle id, resolved once by Host.",
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "desired": {
+          "description": "Exact public value requested by the user.",
+          "type": "string",
+          "maxLength": 2048,
+          "minLength": 1
+        },
+        "editor": {
+          "description": "Exact localized public label of the one editable column control.",
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "no_unrelated_controls": {
+          "type": "boolean"
+        },
+        "no_unrelated_rows": {
+          "type": "boolean"
+        },
+        "target": {
+          "description": "Immutable public row identity. The edited column is deliberately not a\nrow condition because its value is expected to change.",
+          "$ref": "#/$defs/RowTargetSpec"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "application",
+        "target",
+        "editor",
+        "desired",
+        "no_unrelated_rows",
+        "no_unrelated_controls"
+      ]
+    },
+    "AllowedRowScope": {
+      "description": "Immutable user authority for one exact public row in one trusted app.\nThis admission constraint is persisted separately from the compiled goal;\nthe live table and row refs are resolved anew from each Source observation.",
+      "type": "object",
+      "properties": {
+        "application": {
+          "description": "Exact trusted pack display name or bundle id, resolved once by Host.",
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "no_unrelated_rows": {
+          "type": "boolean"
+        },
+        "target": {
+          "$ref": "#/$defs/RowTargetSpec"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "application",
+        "target",
+        "no_unrelated_rows"
+      ]
+    },
     "Answer": {
       "type": "object",
       "properties": {
@@ -990,6 +1215,26 @@
             }
           ]
         },
+        "modal_scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModalBindingScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "row_popup_scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RowPopupBindingScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "snapshot_id": {
           "$ref": "#/$defs/RequestId"
         }
@@ -1091,6 +1336,159 @@
             "visible_rows_complete",
             "columns_complete"
           ]
+        },
+        {
+          "description": "A local table census paired with one exact scroll-container binding.\nThis proof permits only the dedicated viewport-scroll route; it is\nneither whole-tree input authority nor row-selection authority.",
+          "type": "object",
+          "properties": {
+            "columns_complete": {
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "table_viewport_scroll"
+            },
+            "scroll_container_instance_ref": {
+              "$ref": "#/$defs/ObjectRef"
+            },
+            "table_instance_ref": {
+              "$ref": "#/$defs/ObjectRef"
+            },
+            "target": {
+              "$ref": "#/$defs/RowTargetSpec"
+            },
+            "viewport_frame": {
+              "$ref": "#/$defs/Rect"
+            },
+            "visible_rows_complete": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "table_instance_ref",
+            "scroll_container_instance_ref",
+            "viewport_frame",
+            "visible_rows_complete",
+            "columns_complete",
+            "target"
+          ]
+        },
+        {
+          "description": "A frozen LIST-04 row edit through one registered Status popup. This is\nseparate from generic menu selection and carries no live Source refs.",
+          "type": "object",
+          "properties": {
+            "allowed_choices": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "application": {
+              "type": "string"
+            },
+            "desired_choice": {
+              "type": "string"
+            },
+            "editor_label": {
+              "type": "string"
+            },
+            "editor_semantic": {
+              "$ref": "#/$defs/SemanticTargetRef"
+            },
+            "kind": {
+              "type": "string",
+              "const": "row_popup_edit"
+            },
+            "no_unrelated_controls": {
+              "type": "boolean"
+            },
+            "no_unrelated_rows": {
+              "type": "boolean"
+            },
+            "profile_id": {
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/RowTargetSpec"
+            },
+            "value_column": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "application",
+            "profile_id",
+            "target",
+            "value_column",
+            "editor_semantic",
+            "editor_label",
+            "allowed_choices",
+            "desired_choice",
+            "no_unrelated_rows",
+            "no_unrelated_controls"
+          ]
+        },
+        {
+          "description": "A fixed MODAL profile's immutable public sheet/control scope. The\ncurrent opener/menu stage is carried separately on `BindingProof`.",
+          "type": "object",
+          "properties": {
+            "allowed_scope": {
+              "$ref": "#/$defs/AllowedModalScope"
+            },
+            "kind": {
+              "type": "string",
+              "const": "modal_v1"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "allowed_scope"
+          ]
+        },
+        {
+          "description": "The fixed inactive MODAL parent window, bound from a partial Source\nprojection solely for the WindowActivation transition.",
+          "type": "object",
+          "properties": {
+            "allowed_scope": {
+              "$ref": "#/$defs/AllowedModalScope"
+            },
+            "kind": {
+              "type": "string",
+              "const": "modal_parent_activation_v1"
+            },
+            "parent_window_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "allowed_scope",
+            "parent_window_id"
+          ]
+        },
+        {
+          "description": "A fixed LIST-01 page-navigation transition. This scope carries no row\nidentity from Source and is not a generic incomplete-snapshot binding.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "row_revisit_navigation_v1"
+            },
+            "scope": {
+              "$ref": "#/$defs/RowRevisitNavigationBindingScope"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "scope"
+          ]
         }
       ]
     },
@@ -1101,7 +1499,7 @@
       "minLength": 1
     },
     "BrowserAction": {
-      "description": "The only browser action represented by this contract revision.",
+      "description": "One typed action against a fixed, Source-bound native browser control.",
       "oneOf": [
         {
           "type": "object",
@@ -1119,11 +1517,28 @@
             "type",
             "checked"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "set_text"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "value"
+          ]
         }
       ]
     },
     "BrowserActionIntent": {
-      "description": "One fixed-page checkbox action bound to a live Environment observation.",
+      "description": "One fixed-page control action bound to a live Environment observation.",
       "type": "object",
       "properties": {
         "action": {
@@ -1279,11 +1694,11 @@
       ]
     },
     "BrowserExecutionObservation": {
-      "description": "Browser execution evidence assembled from one Environment-admitted read\nand its exact source-derived checkbox binding.",
+      "description": "Browser execution evidence assembled from one Environment-admitted read\nand its exact source-derived control binding.",
       "type": "object",
       "properties": {
         "binding": {
-          "$ref": "#/$defs/BrowserCheckboxBinding"
+          "$ref": "#/$defs/BrowserTargetBinding"
         },
         "binding_ref": {
           "$ref": "#/$defs/BindingRef"
@@ -1411,8 +1826,30 @@
         "true"
       ]
     },
+    "BrowserObservedTextInput": {
+      "description": "DOM-backed text input evidence copied only for an actual top-document\nnative text input or textarea. Arbitrary page text is never projected.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/BrowserTextInputKind"
+        },
+        "read_only": {
+          "type": "boolean"
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 2048
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "value",
+        "read_only"
+      ]
+    },
     "BrowserPageNode": {
-      "description": "One bounded node in the real CDP accessibility tree.\n\n`role` and `name` are copied only when Chrome returned the corresponding\nvalues. No value/text/action support is projected into this DTO.",
+      "description": "One bounded node in the real CDP accessibility tree.\n\n`role` and `name` are copied only when Chrome returned the corresponding\nvalues. A bounded value appears only in `text_input` when Main separately\nvalidated the exact DOM node as a supported native text control.",
       "type": "object",
       "properties": {
         "ax_node_id": {
@@ -1464,6 +1901,16 @@
             "null"
           ],
           "maxLength": 128
+        },
+        "text_input": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BrowserObservedTextInput"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -1484,6 +1931,19 @@
             "kind": {
               "type": "string",
               "const": "fixture_background_option"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "fixture_text_input"
             }
           },
           "additionalProperties": false,
@@ -1730,6 +2190,45 @@
         "stopped"
       ]
     },
+    "BrowserTargetBinding": {
+      "description": "The bound target carried by one browser execution observation. The tagged\nrepresentation keeps checkbox authority disjoint from text input authority.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "checkbox"
+            },
+            "proof": {
+              "$ref": "#/$defs/BrowserCheckboxBinding"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "proof"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "text_input"
+            },
+            "proof": {
+              "$ref": "#/$defs/BrowserTextInputBinding"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "proof"
+          ]
+        }
+      ]
+    },
     "BrowserTargetContext": {
       "description": "Exact browser target and document identity for this owned read-only source.\n\nThe field order is part of the `tc1` hash contract. Keep this a fixed-field\nstruct and do not add snapshot sequence or read-time fields here.",
       "type": "object",
@@ -1786,6 +2285,96 @@
         "document_loader_id",
         "fixture_file_url",
         "session_epoch"
+      ]
+    },
+    "BrowserTextInputBinding": {
+      "description": "Read-only semantic binding derived from exactly one unique, enabled,\neditable native text input in the fixed fixture.",
+      "type": "object",
+      "properties": {
+        "ax_node_id": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "backend_dom_node_id": {
+          "type": "integer",
+          "format": "int32",
+          "minimum": 1
+        },
+        "clock_domain": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1
+        },
+        "context": {
+          "$ref": "#/$defs/BrowserTargetContext"
+        },
+        "disabled": {
+          "$ref": "#/$defs/BrowserObservedBool"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 512,
+          "minLength": 1
+        },
+        "observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0
+        },
+        "read_finished_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0
+        },
+        "role": {
+          "type": "string"
+        },
+        "snapshot_id": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "source_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 1
+        },
+        "target_context_hash": {
+          "type": "string",
+          "maxLength": 68,
+          "minLength": 68
+        },
+        "text_input": {
+          "$ref": "#/$defs/BrowserObservedTextInput"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "snapshot_id",
+        "source_sequence",
+        "observed_ms",
+        "read_finished_ms",
+        "clock_domain",
+        "context",
+        "target_context_hash",
+        "ax_node_id",
+        "backend_dom_node_id",
+        "role",
+        "name",
+        "disabled",
+        "text_input"
+      ]
+    },
+    "BrowserTextInputKind": {
+      "description": "The only native text control kinds exposed by the fixed browser fixture.",
+      "type": "string",
+      "enum": [
+        "input_text",
+        "textarea"
       ]
     },
     "Candidate": {
@@ -2180,6 +2769,11 @@
           "description": "Navigation postconditions only; root goals still require revisit or commit.",
           "type": "string",
           "const": "current_ui"
+        },
+        {
+          "description": "The exact typed modal outcome was observed in a fresh Source result.",
+          "type": "string",
+          "const": "modal_completion"
         }
       ]
     },
@@ -2792,6 +3386,367 @@
         }
       ]
     },
+    "DeviceContextModalActivationParent": {
+      "description": "A minimal value-only description of the configured normal parent window.\nWindow titles are omitted so arbitrary parent content cannot enter the\nDevice witness.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "kind": {
+          "$ref": "#/$defs/LayerKind"
+        },
+        "modal": {
+          "type": "boolean"
+        },
+        "window_id": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "z_index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window_id",
+        "frame",
+        "z_index",
+        "kind",
+        "modal"
+      ]
+    },
+    "DeviceContextModalActivationSheet": {
+      "description": "A minimal value-only description of the attached sheet. No Source AX\nobject reference, control label, value, or action declaration is included.",
+      "type": "object",
+      "properties": {
+        "ax_modal": {
+          "$ref": "#/$defs/ModalAxModalState"
+        },
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "kind": {
+          "$ref": "#/$defs/LayerKind"
+        },
+        "modal": {
+          "type": "boolean"
+        },
+        "parent_window_id": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "window_id": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "z_index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window_id",
+        "parent_window_id",
+        "frame",
+        "z_index",
+        "kind",
+        "modal",
+        "ax_modal"
+      ]
+    },
+    "DeviceContextModalControl": {
+      "description": "Value-only copy sent to Device for independent comparison against the live\nsheet. It never contains a Source object reference.",
+      "type": "object",
+      "properties": {
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AxActionName"
+          },
+          "maxItems": 8
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "fingerprint": {
+          "$ref": "#/$defs/DeviceContextFingerprint"
+        },
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "in_view": {
+          "type": "boolean"
+        },
+        "secure": {
+          "type": "boolean"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UiValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "fingerprint",
+        "frame",
+        "enabled",
+        "in_view",
+        "secure",
+        "actions"
+      ]
+    },
+    "DeviceContextModalMenuItem": {
+      "type": "object",
+      "properties": {
+        "direct_child": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "fingerprint": {
+          "$ref": "#/$defs/DeviceContextFingerprint"
+        },
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "in_view": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "fingerprint",
+        "label",
+        "frame",
+        "direct_child",
+        "enabled",
+        "in_view"
+      ]
+    },
+    "DeviceContextModalParentActivationV1": {
+      "description": "Current-read, value-only Device comparison context for one window\nactivation. It contains no Source `ObjectRef`s and cannot authorize a\ncontrol action or ordinary native input.",
+      "type": "object",
+      "properties": {
+        "app": {
+          "$ref": "#/$defs/DeviceContextApp"
+        },
+        "census": {
+          "$ref": "#/$defs/ModalActivationCensus"
+        },
+        "parent": {
+          "$ref": "#/$defs/DeviceContextModalActivationParent"
+        },
+        "process": {
+          "$ref": "#/$defs/KernelProcessIdentity"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sheet": {
+          "$ref": "#/$defs/DeviceContextModalActivationSheet"
+        },
+        "source_session_id": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "verified_observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "verified_source_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "app",
+        "source_session_id",
+        "session_epoch",
+        "process",
+        "parent",
+        "sheet",
+        "census",
+        "verified_source_sequence",
+        "verified_observed_ms"
+      ]
+    },
+    "DeviceContextModalSheet": {
+      "type": "object",
+      "properties": {
+        "ax_modal": {
+          "$ref": "#/$defs/ModalAxModalState"
+        },
+        "focused": {
+          "type": "boolean"
+        },
+        "parent_window_id": {
+          "type": "string"
+        },
+        "window": {
+          "$ref": "#/$defs/DeviceContextWindow"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window",
+        "parent_window_id",
+        "ax_modal",
+        "focused"
+      ]
+    },
+    "DeviceContextModalStage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "button"
+            },
+            "target": {
+              "$ref": "#/$defs/DeviceContextFingerprint"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "target"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "category_opener"
+            },
+            "target": {
+              "$ref": "#/$defs/DeviceContextFingerprint"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "target"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "drawing_window": {
+              "$ref": "#/$defs/DeviceContextDrawingWindow"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DeviceContextModalMenuItem"
+              },
+              "maxItems": 8,
+              "minItems": 1
+            },
+            "kind": {
+              "type": "string",
+              "const": "category_choice"
+            },
+            "menu": {
+              "$ref": "#/$defs/DeviceContextFingerprint"
+            },
+            "menu_frame": {
+              "$ref": "#/$defs/Rect"
+            },
+            "opener": {
+              "$ref": "#/$defs/DeviceContextFingerprint"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "opener",
+            "menu",
+            "menu_frame",
+            "drawing_window",
+            "items"
+          ]
+        }
+      ]
+    },
+    "DeviceContextModalV1": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "$ref": "#/$defs/DeviceContextApp"
+        },
+        "controls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeviceContextModalControl"
+          },
+          "maxItems": 32,
+          "minItems": 1
+        },
+        "controls_complete": {
+          "type": "boolean"
+        },
+        "focused_window_id": {
+          "type": "string"
+        },
+        "parent": {
+          "$ref": "#/$defs/DeviceContextWindow"
+        },
+        "sheet": {
+          "$ref": "#/$defs/DeviceContextModalSheet"
+        },
+        "stage": {
+          "$ref": "#/$defs/DeviceContextModalStage"
+        },
+        "verified_observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "verified_source_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "stage",
+        "app",
+        "parent",
+        "sheet",
+        "focused_window_id",
+        "controls_complete",
+        "controls",
+        "verified_source_sequence",
+        "verified_observed_ms"
+      ]
+    },
     "DeviceContextObject": {
       "type": "object",
       "properties": {
@@ -2839,6 +3794,245 @@
       "required": [
         "x",
         "y"
+      ]
+    },
+    "DeviceContextRowPopupCell": {
+      "type": "object",
+      "properties": {
+        "column_ax_index": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 63,
+          "minimum": 0
+        },
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "header": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "row_ax_index": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0
+        },
+        "value": {
+          "$ref": "#/$defs/UiValue"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "row_ax_index",
+        "column_ax_index",
+        "header",
+        "frame",
+        "value"
+      ]
+    },
+    "DeviceContextRowPopupControl": {
+      "type": "object",
+      "properties": {
+        "current_value": {
+          "$ref": "#/$defs/UiValue"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "fingerprint": {
+          "$ref": "#/$defs/DeviceContextFingerprint"
+        },
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "in_view": {
+          "type": "boolean"
+        },
+        "nearest_scroll_container": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "show_menu_action_available": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "fingerprint",
+        "frame",
+        "enabled",
+        "in_view",
+        "show_menu_action_available",
+        "nearest_scroll_container",
+        "current_value"
+      ]
+    },
+    "DeviceContextRowPopupMenuItem": {
+      "type": "object",
+      "properties": {
+        "direct_child": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "fingerprint": {
+          "$ref": "#/$defs/DeviceContextFingerprint"
+        },
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "in_view": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "fingerprint",
+        "frame",
+        "label",
+        "direct_child",
+        "enabled",
+        "in_view"
+      ]
+    },
+    "DeviceContextRowPopupRow": {
+      "type": "object",
+      "properties": {
+        "ax_index": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0
+        },
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "selected": {
+          "type": "boolean"
+        },
+        "selector_values": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UiValue"
+          },
+          "maxItems": 32,
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ax_index",
+        "frame",
+        "selected",
+        "selector_values"
+      ]
+    },
+    "DeviceContextRowPopupStage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "opener"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "drawing_window": {
+              "$ref": "#/$defs/DeviceContextDrawingWindow"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DeviceContextRowPopupMenuItem"
+              },
+              "maxItems": 16,
+              "minItems": 1
+            },
+            "kind": {
+              "type": "string",
+              "const": "choice"
+            },
+            "menu_fingerprint": {
+              "$ref": "#/$defs/DeviceContextFingerprint"
+            },
+            "menu_frame": {
+              "$ref": "#/$defs/Rect"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "menu_fingerprint",
+            "menu_frame",
+            "drawing_window",
+            "items"
+          ]
+        }
+      ]
+    },
+    "DeviceContextRowRevisitChild": {
+      "description": "One ordered actual direct child in a LIST-01 navigation witness. There are\nno AX object references in this value-only type. `enabled` and `selected`\nstay optional so unknown reads cannot be coerced into safe values.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256
+        },
+        "has_scroll": {
+          "type": "boolean"
+        },
+        "in_view": {
+          "type": "boolean"
+        },
+        "object": {
+          "$ref": "#/$defs/DeviceContextObject"
+        },
+        "press_action": {
+          "type": "boolean"
+        },
+        "secure": {
+          "type": "boolean"
+        },
+        "selected": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "object",
+        "secure",
+        "in_view",
+        "has_scroll",
+        "press_action"
       ]
     },
     "DeviceContextRowSelectorColumn": {
@@ -3272,6 +4466,231 @@
           ]
         },
         {
+          "description": "A value-only current table census which proves only that the frozen\ntarget is not in this viewport and that the bound AXScrollArea is the\ntable's exact nearest scroll container. It has no selection or generic\ninput authority.",
+          "type": "object",
+          "properties": {
+            "app": {
+              "$ref": "#/$defs/DeviceContextApp"
+            },
+            "ordered_columns": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DeviceContextTableColumn"
+              },
+              "maxItems": 64,
+              "minItems": 1
+            },
+            "scope": {
+              "type": "string",
+              "const": "table_viewport_scroll_v1"
+            },
+            "scroll_path": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DeviceContextObject"
+              },
+              "maxItems": 8,
+              "minItems": 1
+            },
+            "selector_columns": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DeviceContextRowSelectorColumn"
+              },
+              "maxItems": 32,
+              "minItems": 1
+            },
+            "table": {
+              "$ref": "#/$defs/DeviceContextObject"
+            },
+            "table_scope": {
+              "$ref": "#/$defs/RowTableScope"
+            },
+            "target": {
+              "description": "The exact active AXScrollArea that the scroll primitive targets.",
+              "$ref": "#/$defs/DeviceContextTarget"
+            },
+            "viewport_frame": {
+              "$ref": "#/$defs/Rect"
+            },
+            "visible_rows": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DeviceContextVisibleRow"
+              },
+              "maxItems": 256,
+              "minItems": 1
+            },
+            "window": {
+              "$ref": "#/$defs/DeviceContextWindow"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scope",
+            "app",
+            "window",
+            "table",
+            "target",
+            "scroll_path",
+            "viewport_frame",
+            "table_scope",
+            "ordered_columns",
+            "selector_columns",
+            "visible_rows"
+          ]
+        },
+        {
+          "description": "A complete local Record census plus the exact Status-cell popup. The\nchoice stage adds only the current menu/window facts; generic input\ncapability is intentionally not implied by this witness.",
+          "type": "object",
+          "properties": {
+            "app": {
+              "$ref": "#/$defs/DeviceContextApp"
+            },
+            "ordered_columns": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DeviceContextTableColumn"
+              },
+              "maxItems": 64,
+              "minItems": 1
+            },
+            "popup": {
+              "$ref": "#/$defs/DeviceContextRowPopupControl"
+            },
+            "scope": {
+              "type": "string",
+              "const": "row_popup_edit_v1"
+            },
+            "scroll_path": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DeviceContextObject"
+              },
+              "maxItems": 8,
+              "minItems": 1
+            },
+            "selector_columns": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DeviceContextRowSelectorColumn"
+              },
+              "maxItems": 32,
+              "minItems": 1
+            },
+            "stage": {
+              "$ref": "#/$defs/DeviceContextRowPopupStage"
+            },
+            "status_cell": {
+              "$ref": "#/$defs/DeviceContextRowPopupCell"
+            },
+            "table": {
+              "$ref": "#/$defs/DeviceContextObject"
+            },
+            "table_scope": {
+              "$ref": "#/$defs/RowTableScope"
+            },
+            "viewport_frame": {
+              "$ref": "#/$defs/Rect"
+            },
+            "visible_rows": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DeviceContextRowPopupRow"
+              },
+              "maxItems": 32,
+              "minItems": 1
+            },
+            "window": {
+              "$ref": "#/$defs/DeviceContextWindow"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scope",
+            "stage",
+            "app",
+            "window",
+            "table",
+            "scroll_path",
+            "viewport_frame",
+            "table_scope",
+            "ordered_columns",
+            "selector_columns",
+            "visible_rows",
+            "status_cell",
+            "popup"
+          ]
+        },
+        {
+          "description": "A bounded value-only census of every actual direct child of the fixed\nLIST-01 AXWindow. This supports only one registered page-radio AXPress.",
+          "type": "object",
+          "properties": {
+            "app": {
+              "$ref": "#/$defs/DeviceContextApp"
+            },
+            "children": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DeviceContextRowRevisitChild"
+              },
+              "maxItems": 64,
+              "minItems": 2
+            },
+            "root": {
+              "$ref": "#/$defs/DeviceContextObject"
+            },
+            "scope": {
+              "type": "string",
+              "const": "row_revisit_navigation_v1"
+            },
+            "source": {
+              "$ref": "#/$defs/SourceWindowContext"
+            },
+            "target_child_index": {
+              "type": "integer",
+              "format": "uint8",
+              "maximum": 63,
+              "minimum": 0
+            },
+            "transition": {
+              "$ref": "#/$defs/RowRevisitTransition"
+            },
+            "window": {
+              "$ref": "#/$defs/DeviceContextWindow"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scope",
+            "transition",
+            "app",
+            "window",
+            "root",
+            "source",
+            "children",
+            "target_child_index"
+          ]
+        },
+        {
+          "description": "A scoped attached-sheet census and the single fixed modal control.\nGeneric whole-structure and generic menu capabilities remain closed.",
+          "type": "object",
+          "properties": {
+            "context": {
+              "$ref": "#/$defs/DeviceContextModalV1"
+            },
+            "scope": {
+              "type": "string",
+              "const": "modal_sheet_v1"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scope",
+            "context"
+          ]
+        },
+        {
           "description": "A same-read, value-only normal-window root proof for one activation.\nIt carries no Source object reference and proves no sibling closure,\nfocused control, or general input authority.",
           "type": "object",
           "properties": {
@@ -3299,6 +4718,24 @@
             "window",
             "root",
             "source"
+          ]
+        },
+        {
+          "description": "A minimal value-only inactive parent/sheet context. This is accepted\nonly by the dedicated MODAL parent WindowActivation proof.",
+          "type": "object",
+          "properties": {
+            "context": {
+              "$ref": "#/$defs/DeviceContextModalParentActivationV1"
+            },
+            "scope": {
+              "type": "string",
+              "const": "modal_parent_activation_v1"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scope",
+            "context"
           ]
         },
         {
@@ -3850,6 +5287,36 @@
           "required": [
             "kind",
             "observation"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "dependencies": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "grant": {
+              "$ref": "#/$defs/OwnedFirstSaveOneShotGrant"
+            },
+            "kind": {
+              "type": "string",
+              "const": "owned_first_save"
+            },
+            "surface": {
+              "$ref": "#/$defs/SurfaceRef"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "grant",
+            "surface",
+            "dependencies"
           ]
         }
       ]
@@ -4414,6 +5881,39 @@
       "description": "A goal in words the user can check before anything runs.",
       "type": "object",
       "properties": {
+        "allowed_modal_scope": {
+          "description": "Host-frozen MODAL action and background policy being confirmed.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AllowedModalScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "allowed_owned_document_scope": {
+          "description": "Host-frozen absent-file TextEdit first-save destination being confirmed.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AllowedOwnedDocumentScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "allowed_row_edit_scope": {
+          "description": "The Host-frozen LIST-04 editor and requested value, when this goal edits\none row cell rather than merely selecting a row.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AllowedRowEditScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "allowed_scope": {
           "description": "The immutable control boundary approved with this goal, when present.",
           "anyOf": [
@@ -5349,6 +6849,23 @@
           "type": "object",
           "properties": {
             "payload": {
+              "$ref": "#/$defs/OwnedFirstSaveExecutionRequest"
+            },
+            "type": {
+              "type": "string",
+              "const": "owned_first_save_execute"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
               "$ref": "#/$defs/Receipt"
             },
             "type": {
@@ -5687,6 +7204,24 @@
           ]
         },
         {
+          "description": "Source-only typed evidence for the closed TextEdit first-save lifecycle.",
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/OwnedFirstSaveSourceEvent"
+            },
+            "type": {
+              "type": "string",
+              "const": "owned_first_save_source_event"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
           "type": "object",
           "properties": {
             "payload": {
@@ -5744,6 +7279,751 @@
       "type": "string",
       "maxLength": 256,
       "minLength": 1
+    },
+    "ModalActivationCensus": {
+      "description": "Non-content summary of the complete, bounded same-read sheet census.\nSource emits it only after validating every sheet descendant against the\nfrozen modal profile and finding exactly one matching interactive control\nand no secure nodes. It contains no control identity or user value.",
+      "type": "object",
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "interactive_controls": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 1,
+          "minimum": 1
+        },
+        "matching_scope_controls": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 1,
+          "minimum": 1
+        },
+        "scanned_nodes": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 128,
+          "minimum": 1
+        },
+        "secure_nodes": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 0,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "complete",
+        "scanned_nodes",
+        "interactive_controls",
+        "matching_scope_controls",
+        "secure_nodes"
+      ]
+    },
+    "ModalActivationSheet": {
+      "description": "Same-read attached-sheet facts needed only to bind the inactive window\nactivation. Focus is deliberately verified after activation by the regular\n`ModalSourceContext` path.",
+      "type": "object",
+      "properties": {
+        "ax_modal": {
+          "$ref": "#/$defs/ModalAxModalState"
+        },
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "instance_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "parent_window_id": {
+          "type": "string"
+        },
+        "window_id": {
+          "type": "string"
+        },
+        "z_index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "instance_ref",
+        "window_id",
+        "parent_window_id",
+        "frame",
+        "z_index",
+        "ax_modal"
+      ]
+    },
+    "ModalAxModalState": {
+      "description": "The fixture publishes AXModal only when it is explicitly false or absent.\nUnknown, malformed and true values are intentionally unrepresentable.",
+      "type": "string",
+      "enum": [
+        "absent",
+        "false"
+      ]
+    },
+    "ModalBackgroundPolicy": {
+      "description": "What the frozen MODAL task permits the controls behind a dialog to do.\nThis policy is part of the public task scope; it does not itself authorize\nany native input or claim that the policy was verified.",
+      "type": "string",
+      "enum": [
+        "unchanged",
+        "read_only"
+      ]
+    },
+    "ModalBindingScope": {
+      "description": "The exact popup actions allowed by a frozen modal scope. Generic menu\nbindings intentionally remain unavailable for AXSheet descendants.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "button"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "anchor": {
+              "$ref": "#/$defs/ModalMenuAnchor"
+            },
+            "attempt_deadline_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "category_opener"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "anchor",
+            "attempt_deadline_ms"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "context": {
+              "$ref": "#/$defs/ModalMenuContext"
+            },
+            "kind": {
+              "type": "string",
+              "const": "category_choice"
+            },
+            "opened_by": {
+              "$ref": "#/$defs/MenuOpeningRef"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "context",
+            "opened_by"
+          ]
+        }
+      ]
+    },
+    "ModalCompletionContext": {
+      "description": "Read-only result produced after a submitted modal action. It is deliberately\nseparate from `DeviceContextWitness`, so a successful result cannot become\nan input authorization.",
+      "type": "object",
+      "properties": {
+        "allowed_scope": {
+          "$ref": "#/$defs/AllowedModalScope"
+        },
+        "process": {
+          "$ref": "#/$defs/KernelProcessIdentity"
+        },
+        "result": {
+          "$ref": "#/$defs/ModalCompletionResult"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "source_session_id": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "verified_observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "verified_source_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "allowed_scope",
+        "source_session_id",
+        "session_epoch",
+        "process",
+        "result",
+        "verified_source_sequence",
+        "verified_observed_ms"
+      ]
+    },
+    "ModalCompletionResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "background_policy": {
+              "$ref": "#/$defs/ModalBackgroundPolicy"
+            },
+            "focused_window_id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "closed"
+            },
+            "matching_sheet_absent": {
+              "type": "boolean"
+            },
+            "parent_window_frame": {
+              "$ref": "#/$defs/Rect"
+            },
+            "parent_window_id": {
+              "type": "string"
+            },
+            "parent_z_index": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "parent_window_id",
+            "parent_window_frame",
+            "parent_z_index",
+            "focused_window_id",
+            "matching_sheet_absent",
+            "background_policy"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "control_label": {
+              "type": "string"
+            },
+            "focused_window_id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "category_readback"
+            },
+            "parent_window_frame": {
+              "$ref": "#/$defs/Rect"
+            },
+            "parent_window_id": {
+              "type": "string"
+            },
+            "sheet_frame": {
+              "$ref": "#/$defs/Rect"
+            },
+            "sheet_window_id": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "parent_window_id",
+            "parent_window_frame",
+            "sheet_window_id",
+            "sheet_frame",
+            "focused_window_id",
+            "control_label",
+            "value"
+          ]
+        }
+      ]
+    },
+    "ModalControlProjection": {
+      "description": "One interactive descendant in the complete, bounded sheet-content control\ncensus. Static text and the sheet's native title-bar chrome are excluded.",
+      "type": "object",
+      "properties": {
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AxActionName"
+          },
+          "maxItems": 8
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "fingerprint": {
+          "$ref": "#/$defs/InstanceFingerprint"
+        },
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "in_view": {
+          "type": "boolean"
+        },
+        "instance_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 512,
+          "minLength": 1
+        },
+        "secure": {
+          "type": "boolean"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UiValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "instance_ref",
+        "fingerprint",
+        "label",
+        "frame",
+        "enabled",
+        "in_view",
+        "secure",
+        "actions"
+      ]
+    },
+    "ModalMenuAnchor": {
+      "description": "Value-only continuation identity for a category popup. No Source object\nreferences or private AX identifiers survive the opener read.",
+      "type": "object",
+      "properties": {
+        "allowed_scope": {
+          "$ref": "#/$defs/AllowedModalScope"
+        },
+        "anchor_id": {
+          "type": "string"
+        },
+        "anchor_revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "continuity": {
+          "$ref": "#/$defs/MenuAnchorContinuity"
+        },
+        "parent_window_frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "parent_window_id": {
+          "type": "string"
+        },
+        "popup_fingerprint": {
+          "$ref": "#/$defs/InstanceFingerprint"
+        },
+        "popup_frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "process": {
+          "$ref": "#/$defs/KernelProcessIdentity"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sheet_frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "sheet_window_id": {
+          "type": "string"
+        },
+        "source_session_id": {
+          "type": "string"
+        },
+        "verified_observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "verified_source_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "anchor_id",
+        "anchor_revision",
+        "allowed_scope",
+        "source_session_id",
+        "session_epoch",
+        "process",
+        "parent_window_id",
+        "parent_window_frame",
+        "sheet_window_id",
+        "sheet_frame",
+        "popup_fingerprint",
+        "popup_frame",
+        "verified_source_sequence",
+        "verified_observed_ms",
+        "continuity"
+      ]
+    },
+    "ModalMenuContext": {
+      "description": "Fresh menu facts from one Source read. The opener remains value-only and is\nrechecked against the current popup before the menu's desired item is used.",
+      "type": "object",
+      "properties": {
+        "context_id": {
+          "type": "string"
+        },
+        "drawing_window": {
+          "$ref": "#/$defs/MenuDrawingWindow"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModalMenuItemProjection"
+          },
+          "maxItems": 8,
+          "minItems": 1
+        },
+        "menu_fingerprint": {
+          "$ref": "#/$defs/InstanceFingerprint"
+        },
+        "menu_frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "menu_instance_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "opener": {
+          "$ref": "#/$defs/ModalMenuAnchor"
+        },
+        "source_session_id": {
+          "type": "string"
+        },
+        "verified_observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "verified_source_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "context_id",
+        "opener",
+        "source_session_id",
+        "menu_instance_ref",
+        "menu_fingerprint",
+        "menu_frame",
+        "drawing_window",
+        "items",
+        "verified_source_sequence",
+        "verified_observed_ms"
+      ]
+    },
+    "ModalMenuItemProjection": {
+      "type": "object",
+      "properties": {
+        "direct_child": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "fingerprint": {
+          "$ref": "#/$defs/InstanceFingerprint"
+        },
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "in_view": {
+          "type": "boolean"
+        },
+        "instance_ref": {
+          "description": "Current-read Source registry reference; never retained in the opener.",
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "instance_ref",
+        "fingerprint",
+        "label",
+        "frame",
+        "direct_child",
+        "enabled",
+        "in_view"
+      ]
+    },
+    "ModalParentActivationContext": {
+      "description": "Read-only certificate for the exact fixed parent window and its attached\nsheet while another application owns global focus. The two `ObjectRef`s\naddress only this Source read; the activation Device witness is value-only.",
+      "type": "object",
+      "properties": {
+        "allowed_scope": {
+          "$ref": "#/$defs/AllowedModalScope"
+        },
+        "census": {
+          "$ref": "#/$defs/ModalActivationCensus"
+        },
+        "parent": {
+          "$ref": "#/$defs/ModalParentWindow"
+        },
+        "process": {
+          "$ref": "#/$defs/KernelProcessIdentity"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sheet": {
+          "$ref": "#/$defs/ModalActivationSheet"
+        },
+        "source_session_id": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "verified_observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "verified_source_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "allowed_scope",
+        "source_session_id",
+        "session_epoch",
+        "process",
+        "parent",
+        "sheet",
+        "census",
+        "verified_source_sequence",
+        "verified_observed_ms"
+      ]
+    },
+    "ModalParentWindow": {
+      "description": "Source's same-read normal parent window identity. `instance_ref` is a\ncurrent-read reference and must never be retained as a menu anchor.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "instance_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "window_id": {
+          "type": "string"
+        },
+        "z_index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "instance_ref",
+        "window_id",
+        "frame",
+        "z_index"
+      ]
+    },
+    "ModalSheetWindow": {
+      "description": "Source's same-read attached sheet facts. `ax_modal` describes the actual\nAXModal attribute separately from the window's semantic sheet layer.",
+      "type": "object",
+      "properties": {
+        "ax_modal": {
+          "$ref": "#/$defs/ModalAxModalState"
+        },
+        "focused": {
+          "type": "boolean"
+        },
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "instance_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "parent_window_id": {
+          "type": "string"
+        },
+        "window_id": {
+          "type": "string"
+        },
+        "z_index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "instance_ref",
+        "window_id",
+        "parent_window_id",
+        "frame",
+        "z_index",
+        "ax_modal",
+        "focused"
+      ]
+    },
+    "ModalSourceContext": {
+      "description": "A modal scope is requested for one sample. The current sheet and complete\nbounded content-control census are tied to that exact request and Source\nread; this does not promote the rest of the application tree to complete.",
+      "type": "object",
+      "properties": {
+        "allowed_scope": {
+          "$ref": "#/$defs/AllowedModalScope"
+        },
+        "controls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModalControlProjection"
+          },
+          "maxItems": 32,
+          "minItems": 1
+        },
+        "controls_complete": {
+          "type": "boolean"
+        },
+        "focused_window_id": {
+          "type": "string"
+        },
+        "menu_stage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModalSourceMenuStage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent": {
+          "$ref": "#/$defs/ModalParentWindow"
+        },
+        "process": {
+          "$ref": "#/$defs/KernelProcessIdentity"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sheet": {
+          "$ref": "#/$defs/ModalSheetWindow"
+        },
+        "source_session_id": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "verified_observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "verified_source_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "allowed_scope",
+        "source_session_id",
+        "session_epoch",
+        "process",
+        "parent",
+        "sheet",
+        "focused_window_id",
+        "controls_complete",
+        "controls",
+        "verified_source_sequence",
+        "verified_observed_ms"
+      ]
+    },
+    "ModalSourceMenuStage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "anchor": {
+              "$ref": "#/$defs/ModalMenuAnchor"
+            },
+            "kind": {
+              "type": "string",
+              "const": "anchor"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "anchor"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "context": {
+              "$ref": "#/$defs/ModalMenuContext"
+            },
+            "kind": {
+              "type": "string",
+              "const": "choice"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "context"
+          ]
+        }
+      ]
     },
     "Modifiers": {
       "description": "Modifier keys travel as event flags on an atomic primitive. They are never\npressed on their own, so a dead device cannot leave one held down.",
@@ -6063,6 +8343,46 @@
           "const": "row_selection"
         },
         {
+          "description": "One exact AXPress on the destination radio of a fixed LIST-01 page\ntransition, authorized by its current direct-child census.",
+          "type": "string",
+          "const": "row_revisit_navigation"
+        },
+        {
+          "description": "One bounded wheel action authorized by an exact complete local table\nviewport census. This does not authorize selection or generic input.",
+          "type": "string",
+          "const": "row_viewport_scroll"
+        },
+        {
+          "description": "One bounded pointer-position preparation at the exact center of the\nsame local table viewport, before a later fresh-read wheel action.",
+          "type": "string",
+          "const": "row_viewport_scroll_prepare"
+        },
+        {
+          "description": "One exact ShowMenu on the frozen LIST-04 Status popup, before a fresh\nanchored menu read. This is not generic menu-opener authority.",
+          "type": "string",
+          "const": "row_popup_edit_open"
+        },
+        {
+          "description": "One exact Press on the immutable desired LIST-04 popup item.",
+          "type": "string",
+          "const": "row_popup_edit_choice"
+        },
+        {
+          "description": "One exact AXPress on a fixed-profile modal sheet button.",
+          "type": "string",
+          "const": "modal_button"
+        },
+        {
+          "description": "One exact AXShowMenu on the fixed reminder-category popup.",
+          "type": "string",
+          "const": "modal_category_open"
+        },
+        {
+          "description": "One exact AXPress on the desired direct child of that popup menu.",
+          "type": "string",
+          "const": "modal_category_choice"
+        },
+        {
           "description": "One purpose-bound AXPress in the background native AX domain.",
           "type": "string",
           "const": "background_ax_action"
@@ -6071,6 +8391,11 @@
           "description": "One fixed-profile action in the isolated headless browser domain.",
           "type": "string",
           "const": "headless_browser_action"
+        },
+        {
+          "description": "One exact native operation authorized by a typed TextEdit first-save grant.",
+          "type": "string",
+          "const": "owned_first_save"
         },
         {
           "description": "Reserved for a future real app-integration adapter.",
@@ -6379,6 +8704,110 @@
           ]
         },
         {
+          "description": "Main supplies a pinned LIST row objective, with its exact public row\nscope stored separately from the planner's frozen goal.",
+          "type": "object",
+          "properties": {
+            "allowed_row_scope": {
+              "$ref": "#/$defs/AllowedRowScope"
+            },
+            "command": {
+              "type": "string",
+              "const": "create_frozen_row_task"
+            },
+            "objective": {
+              "type": "string"
+            },
+            "profile": {
+              "$ref": "#/$defs/FrozenTaskProfile"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "command",
+            "objective",
+            "allowed_row_scope",
+            "profile"
+          ]
+        },
+        {
+          "description": "Main supplies the exact public row and cell value selected from its\npinned LIST-04 catalog. The Host re-resolves the registered popup\nprofile before compiling or permitting any action.",
+          "type": "object",
+          "properties": {
+            "allowed_row_edit_scope": {
+              "$ref": "#/$defs/AllowedRowEditScope"
+            },
+            "command": {
+              "type": "string",
+              "const": "create_frozen_row_edit_task"
+            },
+            "objective": {
+              "type": "string"
+            },
+            "profile": {
+              "$ref": "#/$defs/FrozenTaskProfile"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "command",
+            "objective",
+            "allowed_row_edit_scope",
+            "profile"
+          ]
+        },
+        {
+          "description": "A typed MODAL fixture request. Host validation keeps its separate\nmodal boundary; it is never downgraded to `CreateScopedTask` or generic\ndialog input.",
+          "type": "object",
+          "properties": {
+            "allowed_modal_scope": {
+              "$ref": "#/$defs/AllowedModalScope"
+            },
+            "command": {
+              "type": "string",
+              "const": "create_frozen_modal_task"
+            },
+            "objective": {
+              "type": "string"
+            },
+            "profile": {
+              "$ref": "#/$defs/FrozenTaskProfile"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "command",
+            "objective",
+            "allowed_modal_scope",
+            "profile"
+          ]
+        },
+        {
+          "description": "Main supplies an absent-file TextEdit task and its exact public scope.\nEngine keeps it separate from generic owned-file and control scopes.",
+          "type": "object",
+          "properties": {
+            "allowed_owned_document_scope": {
+              "$ref": "#/$defs/AllowedOwnedDocumentScope"
+            },
+            "command": {
+              "type": "string",
+              "const": "create_frozen_owned_document_task"
+            },
+            "objective": {
+              "type": "string"
+            },
+            "profile": {
+              "$ref": "#/$defs/FrozenTaskProfile"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "command",
+            "objective",
+            "allowed_owned_document_scope",
+            "profile"
+          ]
+        },
+        {
           "type": "object",
           "properties": {
             "approved": {
@@ -6495,6 +8924,23 @@
         "role"
       ]
     },
+    "OwnedDocumentApplication": {
+      "description": "The one application that can receive these frozen document tasks.",
+      "type": "object",
+      "properties": {
+        "bundle_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "bundle_id"
+      ]
+    },
     "OwnedDocumentBindingProof": {
       "type": "object",
       "properties": {
@@ -6536,6 +8982,31 @@
         "surface",
         "snapshot_observed_ms",
         "receiver"
+      ]
+    },
+    "OwnedDocumentFormat": {
+      "description": "The only document format available to this scope.",
+      "type": "string",
+      "enum": [
+        "plain_text"
+      ]
+    },
+    "OwnedDocumentInitialState": {
+      "description": "Public initial-state branch for the task. It does not carry the private\ninitial bytes or overwrite-confirmation token.",
+      "type": "string",
+      "enum": [
+        "absent_untitled_first_save",
+        "existing_disposable_overwrite_confirmation"
+      ]
+    },
+    "OwnedDocumentOperation": {
+      "description": "The ordered operations granted by the frozen TextEdit task.",
+      "type": "string",
+      "enum": [
+        "write_requested_contents",
+        "save",
+        "close",
+        "reopen_and_read_back"
       ]
     },
     "OwnedDocumentProfile": {
@@ -6769,6 +9240,812 @@
         "utf8_byte_count"
       ]
     },
+    "OwnedFirstSaveActionTargetEvidence": {
+      "description": "One uniquely rebindable native target from a fresh complete parent-child\ncensus. The Device repeats this lookup from its own AX connection.",
+      "type": "object",
+      "properties": {
+        "containing_window_id": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "identifier": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "object_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "parent_census_complete": {
+          "type": "boolean"
+        },
+        "parent_children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OwnedFirstSaveTargetChild"
+          },
+          "maxItems": 128,
+          "minItems": 1
+        },
+        "parent_object_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "parent_role": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1
+        },
+        "press_action": {
+          "type": "boolean"
+        },
+        "role": {
+          "$ref": "#/$defs/OwnedFirstSaveActionTargetRole"
+        },
+        "secure": {
+          "type": "boolean"
+        },
+        "target_child_index": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 127,
+          "minimum": 0
+        },
+        "value_settable": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "object_ref",
+        "parent_object_ref",
+        "containing_window_id",
+        "parent_role",
+        "role",
+        "frame",
+        "parent_children",
+        "target_child_index",
+        "parent_census_complete",
+        "enabled",
+        "secure",
+        "value_settable",
+        "press_action"
+      ]
+    },
+    "OwnedFirstSaveActionTargetRole": {
+      "description": "Semantic role for a first-save action target. The role is paired with a\ncomplete direct-child census so Native can rebind the same target freshly.",
+      "type": "string",
+      "enum": [
+        "text_receiver",
+        "save_as_menu_item",
+        "save_panel_directory_field",
+        "save_panel_filename_field",
+        "save_panel_save_button"
+      ]
+    },
+    "OwnedFirstSaveDocumentFormat": {
+      "description": "The only accepted document format for this five-stage route.",
+      "type": "string",
+      "enum": [
+        "plain_text",
+        "rich_text",
+        "unknown"
+      ]
+    },
+    "OwnedFirstSaveDocumentFormatEvidence": {
+      "description": "Source evidence for the current TextEdit format-menu state. A bounded,\ncomplete census showing exactly one enabled “Make Rich Text” command and\nno “Make Plain Text” command proves the document is currently plain text.",
+      "type": "object",
+      "properties": {
+        "document_format": {
+          "$ref": "#/$defs/OwnedFirstSaveDocumentFormat"
+        },
+        "enabled_make_rich_text_item_count": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 64,
+          "minimum": 0
+        },
+        "format_menu_census_complete": {
+          "type": "boolean"
+        },
+        "make_plain_text_item_count": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 64,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "document_format",
+        "format_menu_census_complete",
+        "enabled_make_rich_text_item_count",
+        "make_plain_text_item_count"
+      ]
+    },
+    "OwnedFirstSaveExecutionRequest": {
+      "description": "Public stage submission. Private registration and destination are recovered\nonly from the dedicated Main-issued Device bootstrap.",
+      "type": "object",
+      "properties": {
+        "acked_stop_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "grant": {
+          "$ref": "#/$defs/OwnedFirstSaveOneShotGrant"
+        },
+        "intent": {
+          "$ref": "#/$defs/ActionIntent"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "grant",
+        "intent",
+        "acked_stop_seq"
+      ]
+    },
+    "OwnedFirstSaveLinkedPanelEvidence": {
+      "description": "A verified current SavePanel-to-TextEdit parent relationship.\n\nNSSavePanel may have its own process birth. The owner process remains the\nTextEdit process pinned in the scope; the panel is accepted only when both\nsides of the unique parent-sheet link and both focus reads agree.",
+      "type": "object",
+      "properties": {
+        "application_focused_window_id": {
+          "type": "string"
+        },
+        "census_complete": {
+          "type": "boolean"
+        },
+        "owner_process": {
+          "$ref": "#/$defs/KernelProcessIdentity"
+        },
+        "owner_sheet_window_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 1,
+          "minItems": 1
+        },
+        "owner_window_id": {
+          "type": "string"
+        },
+        "panel_parent_window_id": {
+          "type": "string"
+        },
+        "panel_process": {
+          "$ref": "#/$defs/KernelProcessIdentity"
+        },
+        "panel_window_id": {
+          "type": "string"
+        },
+        "plain_text": {
+          "description": "Source verified the owner's Format-menu census while the panel was open.",
+          "type": "boolean"
+        },
+        "system_focused_window_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "owner_process",
+        "owner_window_id",
+        "panel_process",
+        "panel_window_id",
+        "panel_parent_window_id",
+        "owner_sheet_window_ids",
+        "application_focused_window_id",
+        "system_focused_window_id",
+        "census_complete",
+        "plain_text"
+      ]
+    },
+    "OwnedFirstSaveOneShotGrant": {
+      "description": "One fresh Source proof and one Device operation authorization.",
+      "type": "object",
+      "properties": {
+        "expires_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "grant_id": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string"
+        },
+        "issued_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "scope": {
+          "$ref": "#/$defs/OwnedFirstSaveScope"
+        },
+        "source_proof": {
+          "$ref": "#/$defs/OwnedFirstSaveSourceProof"
+        },
+        "stage": {
+          "$ref": "#/$defs/OwnedFirstSaveStage"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "stage",
+        "grant_id",
+        "intent_id",
+        "source_proof",
+        "issued_ms",
+        "expires_ms"
+      ]
+    },
+    "OwnedFirstSaveReadIdentity": {
+      "description": "The identity and freshness boundary of one Source read used by a stage.",
+      "type": "object",
+      "properties": {
+        "clock_domain": {
+          "type": "string"
+        },
+        "identity_boundary": {
+          "$ref": "#/$defs/SourceIdentityBoundary"
+        },
+        "observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "session_epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "snapshot_id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "source_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "source_session_id": {
+          "type": "string"
+        },
+        "valid_until_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source_session_id",
+        "session_epoch",
+        "snapshot_id",
+        "clock_domain",
+        "identity_boundary",
+        "source_sequence",
+        "observed_ms",
+        "valid_until_ms"
+      ]
+    },
+    "OwnedFirstSaveSavedDocumentProof": {
+      "description": "Post-commit Source proof that AXDocument and AXValue still name the exact\nrequested file and content. It contains hashes, never raw path or text.",
+      "type": "object",
+      "properties": {
+        "application_focused_object_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "ax_document_path_sha256_after": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 64
+        },
+        "ax_document_path_sha256_before": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 64
+        },
+        "ax_document_read_after_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ax_document_read_before_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "clock_domain": {
+          "type": "string"
+        },
+        "document_format": {
+          "$ref": "#/$defs/OwnedFirstSaveDocumentFormatEvidence"
+        },
+        "identity_boundary": {
+          "$ref": "#/$defs/SourceIdentityBoundary"
+        },
+        "no_active_save_panel": {
+          "type": "boolean"
+        },
+        "observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "observer_state": {
+          "$ref": "#/$defs/OwnedScopeObserverState"
+        },
+        "owner_process": {
+          "$ref": "#/$defs/KernelProcessIdentity"
+        },
+        "owner_window_id": {
+          "type": "string"
+        },
+        "receiver_object_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "scope": {
+          "$ref": "#/$defs/OwnedFirstSaveScope"
+        },
+        "scope_complete": {
+          "type": "boolean"
+        },
+        "secure": {
+          "type": "boolean"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "snapshot_id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "source_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "source_session_id": {
+          "type": "string"
+        },
+        "system_focused_object_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "valid_until_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "value_byte_count": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 2048,
+          "minimum": 1
+        },
+        "value_observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "value_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 64
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "source_session_id",
+        "session_epoch",
+        "snapshot_id",
+        "clock_domain",
+        "identity_boundary",
+        "source_sequence",
+        "observed_ms",
+        "valid_until_ms",
+        "owner_process",
+        "owner_window_id",
+        "document_format",
+        "no_active_save_panel",
+        "receiver_object_ref",
+        "ax_document_path_sha256_before",
+        "ax_document_path_sha256_after",
+        "ax_document_read_before_ms",
+        "ax_document_read_after_ms",
+        "value_sha256",
+        "value_byte_count",
+        "value_observed_ms",
+        "application_focused_object_ref",
+        "system_focused_object_ref",
+        "scope_complete",
+        "observer_state",
+        "secure"
+      ]
+    },
+    "OwnedFirstSaveScope": {
+      "description": "The fixed identity shared by every first-save proof and receipt.\n\nPath and requested contents are represented only by commitments. Raw path\nand requested text exist only in [`OwnedFirstSaveDeviceAuthorization`],\nwhich Main sends over the private Device channel.",
+      "type": "object",
+      "properties": {
+        "attempt_id": {
+          "$ref": "#/$defs/AttemptId"
+        },
+        "owner_process": {
+          "$ref": "#/$defs/KernelProcessIdentity"
+        },
+        "owner_window_id": {
+          "type": "string"
+        },
+        "requested_content_byte_count": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 2048,
+          "minimum": 1
+        },
+        "requested_content_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 64
+        },
+        "root_epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "root_task_id": {
+          "$ref": "#/$defs/RootTaskId"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "target_directory_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 64
+        },
+        "target_path_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 64
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "task_revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "untitled_registration_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "root_task_id",
+        "task_revision",
+        "root_epoch",
+        "attempt_id",
+        "session_epoch",
+        "task_id",
+        "untitled_registration_id",
+        "owner_process",
+        "owner_window_id",
+        "target_path_sha256",
+        "target_directory_sha256",
+        "requested_content_sha256",
+        "requested_content_byte_count"
+      ]
+    },
+    "OwnedFirstSaveSourceEvent": {
+      "description": "Dedicated Source-to-Host transport for first-save lifecycle evidence.\nThese events are not `StructureSnapshot`s and never imply generic or\nfile-backed interaction authority by themselves.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "stage"
+            },
+            "proof": {
+              "$ref": "#/$defs/OwnedFirstSaveSourceProof"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "proof"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "saved_document"
+            },
+            "proof": {
+              "$ref": "#/$defs/OwnedFirstSaveSavedDocumentProof"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "proof"
+          ]
+        }
+      ]
+    },
+    "OwnedFirstSaveSourceFact": {
+      "description": "Source facts required before one corresponding first-save action.",
+      "oneOf": [
+        {
+          "description": "Current unsaved document receiver. AXDocument must remain explicitly\nabsent/unsupported under the existing untitled receiver contract.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "untitled_receiver"
+            },
+            "plain_text": {
+              "type": "boolean"
+            },
+            "receiver": {
+              "$ref": "#/$defs/OwnedUntitledDocumentReceiverEvidence"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "receiver",
+            "plain_text"
+          ]
+        },
+        {
+          "description": "The requested value is visible before opening Save As.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "edited_receiver"
+            },
+            "plain_text": {
+              "type": "boolean"
+            },
+            "receiver": {
+              "$ref": "#/$defs/OwnedUntitledDocumentReceiverEvidence"
+            },
+            "value_readback": {
+              "$ref": "#/$defs/OwnedFirstSaveValueReadback"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "receiver",
+            "value_readback",
+            "plain_text"
+          ]
+        },
+        {
+          "description": "A current, unique, focused SavePanel linked to the pinned owner window.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "save_panel"
+            },
+            "panel": {
+              "$ref": "#/$defs/OwnedFirstSaveLinkedPanelEvidence"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "panel"
+          ]
+        },
+        {
+          "description": "The selected directory is represented by a source-computed digest of\nthe observed directory plus the task's fixed filename.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "directory_selected"
+            },
+            "observed_directory_sha256": {
+              "type": "string"
+            },
+            "panel": {
+              "$ref": "#/$defs/OwnedFirstSaveLinkedPanelEvidence"
+            },
+            "plain_text": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "panel",
+            "observed_directory_sha256",
+            "plain_text"
+          ]
+        },
+        {
+          "description": "Both SavePanel fields resolve to the exact Main-issued target digest.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "target_selected"
+            },
+            "observed_target_path_sha256": {
+              "type": "string"
+            },
+            "panel": {
+              "$ref": "#/$defs/OwnedFirstSaveLinkedPanelEvidence"
+            },
+            "plain_text": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "panel",
+            "observed_target_path_sha256",
+            "plain_text"
+          ]
+        }
+      ]
+    },
+    "OwnedFirstSaveSourceProof": {
+      "description": "Same-read Source evidence consumed by one exact first-save stage.",
+      "type": "object",
+      "properties": {
+        "action_target": {
+          "$ref": "#/$defs/OwnedFirstSaveActionTargetEvidence"
+        },
+        "document_format": {
+          "$ref": "#/$defs/OwnedFirstSaveDocumentFormatEvidence"
+        },
+        "fact": {
+          "$ref": "#/$defs/OwnedFirstSaveSourceFact"
+        },
+        "read": {
+          "$ref": "#/$defs/OwnedFirstSaveReadIdentity"
+        },
+        "scope": {
+          "$ref": "#/$defs/OwnedFirstSaveScope"
+        },
+        "stage": {
+          "$ref": "#/$defs/OwnedFirstSaveStage"
+        },
+        "target_ref": {
+          "description": "The semantic target carried by the dedicated Device intent.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "stage",
+        "read",
+        "target_ref",
+        "document_format",
+        "action_target",
+        "fact"
+      ]
+    },
+    "OwnedFirstSaveStage": {
+      "description": "The only Device operations in the first-save chain, in their fixed order.",
+      "type": "string",
+      "enum": [
+        "edit_receiver",
+        "open_save_panel",
+        "set_directory",
+        "set_filename",
+        "commit_save"
+      ]
+    },
+    "OwnedFirstSaveTargetChild": {
+      "description": "Minimal, privacy-safe direct-child identity used to rebind an action target\nin Device. Values and document text are never included in this census.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "identifier": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "object_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "role": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "object_ref",
+        "role",
+        "frame"
+      ]
+    },
+    "OwnedFirstSaveValueReadback": {
+      "description": "A privacy-preserving readback of the one requested value on the receiver.",
+      "type": "object",
+      "properties": {
+        "observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "receiver_object_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "receiver_same_cf_as_actual_object_ref": {
+          "type": "boolean"
+        },
+        "value_byte_count": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 2048,
+          "minimum": 1
+        },
+        "value_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 64
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "receiver_object_ref",
+        "receiver_same_cf_as_actual_object_ref",
+        "value_sha256",
+        "value_byte_count",
+        "observed_ms"
+      ]
+    },
     "OwnedScopeObserverState": {
       "description": "Whether the registered Source-owned observer set is still suitable for a\ncurrent receiver read. Registration alone is not notification delivery.",
       "type": "string",
@@ -6777,6 +10054,152 @@
         "coverage_incomplete",
         "changed_during_read",
         "not_attempted"
+      ]
+    },
+    "OwnedUntitledDocumentProfile": {
+      "description": "Observation-only profile. It is distinct from the file-backed setter\nprofile and does not imply permission to edit or save.",
+      "type": "string",
+      "enum": [
+        "owned_untitled_text_edit_receiver_v1"
+      ]
+    },
+    "OwnedUntitledDocumentReceiverEvidence": {
+      "description": "One complete Source-produced receiver proof for a registered unsaved\nTextEdit document. It carries no document bytes, file digest, or inode.",
+      "type": "object",
+      "properties": {
+        "actual_object_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "ancestry": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OwnedDocumentAncestor"
+          },
+          "maxItems": 8,
+          "minItems": 1
+        },
+        "application_focused_object_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "ax_document": {
+          "$ref": "#/$defs/UntitledDocumentAttributeEvidence"
+        },
+        "eligible_receiver_count": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 512,
+          "minimum": 1
+        },
+        "enabled": {
+          "$ref": "#/$defs/AxPropertyObservation2"
+        },
+        "focused": {
+          "$ref": "#/$defs/AxPropertyObservation2"
+        },
+        "marked_range_after": {
+          "$ref": "#/$defs/MarkedRangeRead"
+        },
+        "marked_range_before": {
+          "$ref": "#/$defs/MarkedRangeRead"
+        },
+        "marked_range_stable_unmarked": {
+          "type": "boolean"
+        },
+        "observer_state": {
+          "$ref": "#/$defs/OwnedScopeObserverState"
+        },
+        "owned_window_count": {
+          "description": "Counts come from the complete process-scoped census, not a label match.",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 512,
+          "minimum": 1
+        },
+        "process": {
+          "$ref": "#/$defs/KernelProcessIdentity"
+        },
+        "profile": {
+          "$ref": "#/$defs/OwnedUntitledDocumentProfile"
+        },
+        "profile_eligible": {
+          "type": "boolean"
+        },
+        "provenance": {
+          "$ref": "#/$defs/OwnedDocumentSourceProvenance"
+        },
+        "receiver_frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "registration_id": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "role": {
+          "$ref": "#/$defs/AxPropertyObservation"
+        },
+        "scope_complete": {
+          "type": "boolean"
+        },
+        "secure": {
+          "type": "boolean"
+        },
+        "subrole": {
+          "$ref": "#/$defs/AxPropertyObservation"
+        },
+        "system_focused_object_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "task_id": {
+          "type": "string",
+          "maxLength": 32,
+          "minLength": 1
+        },
+        "value_settable": {
+          "$ref": "#/$defs/AxPropertyObservation2"
+        },
+        "window_frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "window_id": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "window_object_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "registration_id",
+        "task_id",
+        "profile",
+        "provenance",
+        "process",
+        "window_id",
+        "window_object_ref",
+        "window_frame",
+        "actual_object_ref",
+        "receiver_frame",
+        "application_focused_object_ref",
+        "system_focused_object_ref",
+        "ancestry",
+        "owned_window_count",
+        "eligible_receiver_count",
+        "scope_complete",
+        "profile_eligible",
+        "marked_range_stable_unmarked",
+        "observer_state",
+        "secure",
+        "ax_document",
+        "role",
+        "subrole",
+        "enabled",
+        "focused",
+        "value_settable",
+        "marked_range_before",
+        "marked_range_after"
       ]
     },
     "PeerRole": {
@@ -7833,6 +11256,355 @@
         "label"
       ]
     },
+    "RowPopupAnchor": {
+      "description": "Source-retained identity for one in-row popup opening. It deliberately\ncontains no table, row, cell, popup or menu ObjectRefs or AX identifiers.",
+      "type": "object",
+      "properties": {
+        "anchor_id": {
+          "type": "string"
+        },
+        "anchor_revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "continuity": {
+          "$ref": "#/$defs/MenuAnchorContinuity"
+        },
+        "origin_window_frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "origin_window_id": {
+          "type": "string"
+        },
+        "popup_fingerprint": {
+          "$ref": "#/$defs/InstanceFingerprint"
+        },
+        "popup_frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "process": {
+          "$ref": "#/$defs/KernelProcessIdentity"
+        },
+        "source_session_id": {
+          "type": "string"
+        },
+        "verified_observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "verified_source_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "anchor_id",
+        "source_session_id",
+        "anchor_revision",
+        "process",
+        "origin_window_id",
+        "origin_window_frame",
+        "popup_fingerprint",
+        "popup_frame",
+        "verified_source_sequence",
+        "verified_observed_ms",
+        "continuity"
+      ]
+    },
+    "RowPopupBindingScope": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "anchor": {
+              "$ref": "#/$defs/RowPopupAnchor"
+            },
+            "attempt_deadline_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "opener"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "anchor",
+            "attempt_deadline_ms"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "context": {
+              "$ref": "#/$defs/RowPopupMenuContext"
+            },
+            "kind": {
+              "type": "string",
+              "const": "item"
+            },
+            "opened_by": {
+              "$ref": "#/$defs/MenuOpeningRef"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "context",
+            "opened_by"
+          ]
+        }
+      ]
+    },
+    "RowPopupMenuContext": {
+      "description": "One currently open menu tied to the same private Source-retained popup\nanchor, with only public value-level menu/window facts on the wire.",
+      "type": "object",
+      "properties": {
+        "context_id": {
+          "type": "string"
+        },
+        "drawing_window": {
+          "$ref": "#/$defs/MenuDrawingWindow"
+        },
+        "menu_fingerprint": {
+          "$ref": "#/$defs/InstanceFingerprint"
+        },
+        "menu_frame": {
+          "$ref": "#/$defs/Rect"
+        },
+        "opener": {
+          "$ref": "#/$defs/RowPopupAnchor"
+        },
+        "source_session_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "context_id",
+        "source_session_id",
+        "opener",
+        "menu_fingerprint",
+        "menu_frame",
+        "drawing_window"
+      ]
+    },
+    "RowPopupSourceProjection": {
+      "description": "Optional current-read companion to the one exact table census. It carries\nonly opaque public popup/menu identity and never Source object references.",
+      "type": "object",
+      "properties": {
+        "anchor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RowPopupAnchor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "menu_context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RowPopupMenuContext"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "profile_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "profile_id"
+      ]
+    },
+    "RowRevisitNavigationBindingScope": {
+      "description": "Immutable profile/row/transition authorization for one LIST-01 page-radio\naction. Attempt-specific Away completion stays in the Engine and Device\nauthority ledgers; this scope never claims that the prior input completed.",
+      "type": "object",
+      "properties": {
+        "profile_id": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 1
+        },
+        "target": {
+          "$ref": "#/$defs/RowTargetSpec"
+        },
+        "transition": {
+          "$ref": "#/$defs/RowRevisitTransition"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "profile_id",
+        "target",
+        "transition"
+      ]
+    },
+    "RowRevisitNavigationCensus": {
+      "description": "Producer attestation that it fully enumerated the actual AXWindow's direct\nchildren in one stable read. `scanned_nodes` counts those children,\nexcluding the root itself. The page-radio references must have that exact\nAXWindow as their parent in the accompanying snapshot; any truncation,\nreparenting, or extra radio prevents an admissible projection.",
+      "type": "object",
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "matching_away": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 1,
+          "minimum": 1
+        },
+        "matching_home": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 1,
+          "minimum": 1
+        },
+        "radio_controls": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 2,
+          "minimum": 2
+        },
+        "scanned_nodes": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 64,
+          "minimum": 2
+        },
+        "secure_nodes": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 0,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "complete",
+        "scanned_nodes",
+        "matching_home",
+        "matching_away",
+        "radio_controls",
+        "secure_nodes"
+      ]
+    },
+    "RowRevisitPage": {
+      "description": "The current page established by the two registered page-radio values.",
+      "type": "string",
+      "enum": [
+        "home",
+        "away"
+      ]
+    },
+    "RowRevisitReadIdentity": {
+      "description": "Exact identity of the Source read that reported the navigation pair.",
+      "type": "object",
+      "properties": {
+        "clock_domain": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "identity_boundary": {
+          "$ref": "#/$defs/SourceIdentityBoundary"
+        },
+        "observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "session_epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "snapshot_id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "source_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "surface": {
+          "$ref": "#/$defs/SurfaceRef"
+        },
+        "window": {
+          "description": "The normal-window context carries Source session, kernel process birth,\nwindow identity, geometry, and this read's source stamps.",
+          "$ref": "#/$defs/SourceWindowContext"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "snapshot_id",
+        "session_epoch",
+        "surface",
+        "clock_domain",
+        "source_sequence",
+        "observed_ms",
+        "identity_boundary",
+        "window"
+      ]
+    },
+    "RowRevisitSourceProjection": {
+      "description": "Same-read bounded census of the two exact, registered LIST-01 page radios.\nThe referenced objects must also exist uniquely in `StructureSnapshot`;\nthat enclosing snapshot remains globally partial when its row subtree was\nomitted.",
+      "type": "object",
+      "properties": {
+        "away_instance_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "current_page": {
+          "$ref": "#/$defs/RowRevisitPage"
+        },
+        "home_instance_ref": {
+          "$ref": "#/$defs/ObjectRef"
+        },
+        "navigation_census": {
+          "$ref": "#/$defs/RowRevisitNavigationCensus"
+        },
+        "profile_id": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 1
+        },
+        "read": {
+          "$ref": "#/$defs/RowRevisitReadIdentity"
+        },
+        "target": {
+          "$ref": "#/$defs/RowTargetSpec"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "profile_id",
+        "target",
+        "read",
+        "navigation_census",
+        "home_instance_ref",
+        "away_instance_ref",
+        "current_page"
+      ]
+    },
+    "RowRevisitTransition": {
+      "description": "One exact, profile-fixed page transition derived from a fresh row-revisit\nprojection. This is separate from generic target binding and input authority.",
+      "type": "string",
+      "enum": [
+        "home_to_away",
+        "away_to_home"
+      ]
+    },
     "RowTableScope": {
       "description": "A stable table scope made only from its actual labelled scroll ancestry\nand its exact public header set. `column_headers` is a set encoded as a\nbounded vector; callers must not interpret its order as AX column order.",
       "type": "object",
@@ -8490,6 +12262,46 @@
             "request_id",
             "watch_id"
           ]
+        },
+        {
+          "description": "Request a fresh first-save proof for exactly one already-authorized\nlifecycle stage. This read command never restarts the retained watch.",
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "const": "observe_owned_first_save_stage"
+            },
+            "scope": {
+              "$ref": "#/$defs/OwnedFirstSaveScope"
+            },
+            "stage": {
+              "$ref": "#/$defs/OwnedFirstSaveStage"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "command",
+            "scope",
+            "stage"
+          ]
+        },
+        {
+          "description": "Request a fresh saved-document proof after the final Completed receipt.",
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "const": "observe_owned_first_save_saved_document"
+            },
+            "scope": {
+              "$ref": "#/$defs/OwnedFirstSaveScope"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "command",
+            "scope"
+          ]
         }
       ]
     },
@@ -9016,6 +12828,39 @@
             }
           ]
         },
+        "modal_completion_context": {
+          "description": "Typed read-only result evidence; never an input binding or witness.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModalCompletionContext"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "modal_context": {
+          "description": "Fixed-profile attached-sheet evidence. This local proof does not make\nthe rest of a partial application tree complete or input-authorized.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModalSourceContext"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "modal_parent_activation_context": {
+          "description": "Read-only, bounded evidence for a fixed attached sheet while another\napplication owns global focus. This never grants input authority.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModalParentActivationContext"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "objects": {
           "type": "array",
           "items": {
@@ -9037,6 +12882,28 @@
           "anyOf": [
             {
               "$ref": "#/$defs/OwnedDocumentReceiverEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "owned_untitled_document_evidence": {
+          "description": "Observation-only proof for a Main-owned unsaved TextEdit document.\nIt never grants file-backed, editing or saving authority.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OwnedUntitledDocumentReceiverEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "row_revisit": {
+          "description": "Same-read, bounded LIST-01 direct-child navigation evidence. This\nprojection does not alter global completeness or generic input scope.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RowRevisitSourceProjection"
             },
             {
               "type": "null"
@@ -9294,6 +13161,17 @@
         },
         "requested_scope": {
           "$ref": "#/$defs/RowTableScope"
+        },
+        "row_popup_edit": {
+          "description": "Optional LIST-04 proof material tied to this exact one-table census.\nNative producers merge it only after validating the requested scope.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RowPopupSourceProjection"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "state": {
           "$ref": "#/$defs/TableScopeSearchState"
@@ -10092,6 +13970,85 @@
           "required": [
             "type",
             "value"
+          ]
+        }
+      ]
+    },
+    "UntitledDocumentAttributeEvidence": {
+      "type": "object",
+      "properties": {
+        "after": {
+          "$ref": "#/$defs/UntitledDocumentAttributeRead"
+        },
+        "before": {
+          "$ref": "#/$defs/UntitledDocumentAttributeRead"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "before",
+        "after"
+      ]
+    },
+    "UntitledDocumentAttributeRead": {
+      "type": "object",
+      "properties": {
+        "observed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/UntitledDocumentAttributeStatus"
+        },
+        "timely": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "observed_ms",
+        "timely"
+      ]
+    },
+    "UntitledDocumentAttributeStatus": {
+      "description": "A privacy-preserving result for one AXDocument read on an unsaved window.\nThere is intentionally no `Value` variant that could bind a path.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "status": {
+              "type": "string",
+              "const": "no_value"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "status": {
+              "type": "string",
+              "const": "unsupported"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "code"
           ]
         }
       ]

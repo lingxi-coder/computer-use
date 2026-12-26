@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use interaction_contracts::desktop::browser::{
-    BrowserCheckboxBinding, BrowserPageSnapshot, BrowserReadScope, BrowserSourceInvalidation,
-    derive_browser_checkbox_binding,
+    BrowserPageSnapshot, BrowserReadScope, BrowserSourceInvalidation, BrowserTargetBinding,
+    derive_browser_checkbox_binding, derive_browser_text_input_binding,
 };
 use interaction_contracts::desktop::ids::{BindingRef, SemanticTargetRef};
 use sha2::{Digest, Sha256};
@@ -35,13 +35,13 @@ pub struct BrowserAdmitted {
     pub source_sequence: u64,
 }
 
-/// A live semantic reference to one source-only browser checkbox binding.
+/// A live semantic reference to one source-only browser control binding.
 /// The proof establishes target identity; it grants no browser input authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserLiveBinding {
     pub binding_ref: BindingRef,
     pub semantic_target: SemanticTargetRef,
-    pub proof: BrowserCheckboxBinding,
+    pub proof: BrowserTargetBinding,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,7 +411,55 @@ impl BrowserState {
         }
 
         let proof = match derive_browser_checkbox_binding(snapshot, name) {
-            Ok(binding) => binding,
+            Ok(binding) => BrowserTargetBinding::Checkbox(binding),
+            Err(_) => {
+                self.live_bindings.remove(&semantic_target);
+                return None;
+            }
+        };
+        let binding_ref = self.binding_ref(&scope, latest, &semantic_target, name)?;
+        let live = BrowserLiveBinding {
+            binding_ref,
+            semantic_target: semantic_target.clone(),
+            proof,
+        };
+        if !self.live_bindings.contains_key(&semantic_target)
+            && self.live_bindings.len() >= MAX_LIVE_BINDINGS
+        {
+            return None;
+        }
+        self.live_bindings.insert(semantic_target, live.clone());
+        Some(live)
+    }
+
+    pub(crate) fn text_input_binding(
+        &mut self,
+        semantic_target: SemanticTargetRef,
+        name: &str,
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> Option<BrowserLiveBinding> {
+        if max_age_ms == 0 {
+            self.live_bindings.remove(&semantic_target);
+            return None;
+        }
+        let scope = self.scope.as_ref()?.clone();
+        let latest = self.latest.as_ref()?;
+        let snapshot = &latest.snapshot;
+        let age_limit = max_age_ms.min(MAX_BINDING_AGE_MS);
+        if now_ms > MAX_BROWSER_SAFE_INTEGER
+            || snapshot.read_finished_ms > now_ms
+            || self
+                .invalidation_floor_ms
+                .is_some_and(|floor| snapshot.observed_ms <= floor)
+            || now_ms.saturating_sub(snapshot.observed_ms) >= age_limit
+        {
+            self.clear_current();
+            return None;
+        }
+
+        let proof = match derive_browser_text_input_binding(snapshot, name) {
+            Ok(binding) => BrowserTargetBinding::TextInput(binding),
             Err(_) => {
                 self.live_bindings.remove(&semantic_target);
                 return None;
@@ -525,6 +573,7 @@ mod tests {
                     name: Some("Fixture".into()),
                     disabled: BrowserObservedBool::Unknown,
                     checked: BrowserObservedBool::Unknown,
+                    text_input: None,
                 },
                 BrowserPageNode {
                     ax_node_id: "checkbox".into(),
@@ -536,6 +585,7 @@ mod tests {
                     name: Some("Background option".into()),
                     disabled: BrowserObservedBool::False,
                     checked: BrowserObservedBool::False,
+                    text_input: None,
                 },
             ],
         }
@@ -858,7 +908,7 @@ mod tests {
             .unwrap();
         assert_eq!(first.binding_ref, second.binding_ref);
         assert_eq!(first.semantic_target, semantic_target);
-        assert_eq!(first.proof.snapshot_id, "snapshot-1");
+        assert_eq!(first.proof.snapshot_id(), "snapshot-1");
         assert!(state.current_binding(&first.binding_ref).is_some());
     }
 }

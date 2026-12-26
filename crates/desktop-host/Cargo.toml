@@ -16,6 +16,8 @@ harness-adapter.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
+# Already pinned in the workspace lockfile; bounds private AF_UNIX connects.
+socket2 = "=0.6.5"
 # Explicit test backends remain available for the simulator/native fixture.
 sim-world.workspace = true
 

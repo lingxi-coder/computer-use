@@ -8,6 +8,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod row_revisit;
+
+use interaction_contracts::desktop::binding::{
+    BindingProof, BindingProofScope, RowPopupAnchor, RowPopupBindingScope,
+};
 use interaction_contracts::desktop::browser::BrowserReadScope;
 use interaction_contracts::desktop::browser_execution::{
     BrowserAction, BrowserActionIntent, BrowserExecutionObservation,
@@ -20,11 +25,20 @@ use interaction_contracts::desktop::device::{
 };
 use interaction_contracts::desktop::domain::ExecutionDomain;
 use interaction_contracts::desktop::error::FailureCode;
+use interaction_contracts::desktop::owned_first_save::{
+    OwnedFirstSaveDeviceAuthorization, OwnedFirstSaveExecutionRequest,
+    OwnedFirstSaveOneShotGrant,
+};
+use interaction_contracts::desktop::owned_overwrite::{
+    OwnedDocumentOverwriteDeviceAuthorization, OwnedDocumentOverwriteExecutionRequest,
+    OwnedDocumentOverwriteOneShotGrant, OwnedDocumentOverwriteScope, OwnedDocumentOverwriteStage,
+};
 use interaction_contracts::desktop::primitive::{Primitive, PrimitivePolicy};
+use interaction_contracts::desktop::task::RowTargetSpec;
 
 use crate::backend::{
-    HeldState, HitTestOutcome, HitTestRequest, InputBackend, SubmissionAuthority, SubmitContext,
-    SubmitOutcome,
+    HeldState, HitTestOutcome, HitTestRequest, InputBackend, OwnedDocumentOverwriteSubmitContext,
+    OwnedFirstSaveSubmitContext, SubmissionAuthority, SubmitContext, SubmitOutcome,
 };
 use crate::latch::{ResumeError, StopLatch};
 use crate::ledger::{InputLedger, Key};
@@ -33,6 +47,8 @@ use crate::ledger::{InputLedger, Key};
 const MAX_PENDING_EVENTS: usize = 65_536;
 const OWNED_DOCUMENT_PROOF_MAX_AGE_MS: u64 = 2_000;
 const OWNED_DOCUMENT_DEPENDENCIES: [&str; 4] = ["authorization", "focus", "window", "owned_scope"];
+const OWNED_FIRST_SAVE_DEPENDENCIES: [&str; 4] = ["authorization", "focus", "window", "owned_scope"];
+const OWNED_DOCUMENT_OVERWRITE_DEPENDENCIES: [&str; 4] = ["authorization", "focus", "window", "owned_scope"];
 
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
@@ -62,6 +78,8 @@ pub struct CoreConfig {
     pub allow_owned_document_value_setter: bool,
     /// Enable the dedicated owned-document Save proof path.
     pub allow_owned_document_save: bool,
+    /// Enable the separately typed TextEdit first-save route.
+    pub allow_owned_first_save: bool,
     /// The exact Main-installed browser read scope for a headless profile.
     /// Native and simulated profiles must leave this unset.
     pub browser_scope: Option<Box<BrowserReadScope>>,
@@ -88,6 +106,7 @@ impl CoreConfig {
             require_lease: false,
             allow_owned_document_value_setter: false,
             allow_owned_document_save: false,
+            allow_owned_first_save: false,
             browser_scope: None,
         }
     }
@@ -147,6 +166,44 @@ impl CoreConfig {
         config
     }
 
+    /// A closed first-save-only native profile. Source evidence remains a
+    /// typed grant and never becomes a generic BindingProof.
+    pub fn owned_first_save(clock_domain_prefix: impl Into<String>) -> Self {
+        let mut config = Self::production(clock_domain_prefix);
+        config.execution_domain = ExecutionDomain::ForegroundNative;
+        config.policy = PrimitivePolicy::AtomicOnly;
+        config.dependencies = OWNED_FIRST_SAVE_DEPENDENCIES
+            .map(String::from)
+            .to_vec();
+        config.required_dependencies = config.dependencies.clone();
+        config.geometry_dependency = "window".into();
+        config.require_hit_test = false;
+        config.allow_owned_document_value_setter = false;
+        config.allow_owned_document_save = false;
+        config.allow_owned_first_save = true;
+        config.browser_scope = None;
+        config
+    }
+
+    /// Closed profile for the two-stage, confirmed TextEdit 11–20 overwrite
+    /// transaction. Generic owned-document setters and Save stay disabled.
+    pub fn owned_document_overwrite(clock_domain_prefix: impl Into<String>) -> Self {
+        let mut config = Self::production(clock_domain_prefix);
+        config.execution_domain = ExecutionDomain::ForegroundNative;
+        config.policy = PrimitivePolicy::AtomicOnly;
+        config.dependencies = OWNED_DOCUMENT_OVERWRITE_DEPENDENCIES
+            .map(String::from)
+            .to_vec();
+        config.required_dependencies = config.dependencies.clone();
+        config.geometry_dependency = "owned_scope".into();
+        config.require_hit_test = false;
+        config.allow_owned_document_value_setter = false;
+        config.allow_owned_document_save = false;
+        config.allow_owned_first_save = false;
+        config.browser_scope = None;
+        config
+    }
+
     /// A closed browser profile bound to one trusted Main-installed scope.
     /// The core starts in the scope's epoch; reconnects require a newly
     /// constructed profile and scope rather than rebinding browser identity.
@@ -170,6 +227,7 @@ impl CoreConfig {
         config.policy = PrimitivePolicy::AtomicOnly;
         config.allow_owned_document_value_setter = false;
         config.allow_owned_document_save = false;
+        config.allow_owned_first_save = false;
         config.browser_scope = Some(Box::new(scope));
         Ok(config)
     }
@@ -255,6 +313,17 @@ struct Permit {
     /// A row-selection permit can admit only its first immutable intent.
     /// Dispatch revalidation may repeat that same intent, never another one.
     row_intent_id: Option<String>,
+    /// A viewport-scroll permit is likewise tied to one exact one-wheel intent.
+    row_viewport_scroll_intent_id: Option<String>,
+    /// A viewport-preparation permit can admit only its one exact center move.
+    row_viewport_scroll_prepare_intent_id: Option<String>,
+    /// LIST-04 popup permits admit one exact stage intent only.
+    row_popup_edit_intent_id: Option<String>,
+    modal_intent_id: Option<String>,
+    /// One typed first-save permit admits only its exact stage intent.
+    owned_first_save_intent_id: Option<String>,
+    /// One typed overwrite permit admits only its exact stage intent.
+    owned_document_overwrite_intent_id: Option<String>,
 }
 
 /// A row read may grant only one permit, even if the same read is aliased under
@@ -268,12 +337,110 @@ struct RowReadKey {
     source_sequence: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RowViewportScrollAttemptKey {
+    task_id: String,
+    task_revision: u64,
+    root_epoch: u64,
+    attempt_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RowPopupEditAttemptKey {
+    task_id: String,
+    task_revision: u64,
+    root_epoch: u64,
+    attempt_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct RowPopupEditOpening {
+    session_epoch: u64,
+    surface: SurfaceRef,
+    source_sequence: u64,
+    input_end_ms: u64,
+    intent_id: String,
+    deadline_ms: u64,
+    target_ref: String,
+    execution_domain: ExecutionDomain,
+    static_scope: BindingProofScope,
+    anchor: RowPopupAnchor,
+}
+
+#[derive(Debug, Clone)]
+struct ModalOpening {
+    session_epoch: u64,
+    surface: SurfaceRef,
+    source_sequence: u64,
+    input_end_ms: u64,
+    intent_id: String,
+    deadline_ms: u64,
+    anchor: interaction_contracts::desktop::modal::ModalMenuAnchor,
+}
+
+#[derive(Debug, Clone)]
+struct ModalAttemptState {
+    static_scope: BindingProofScope,
+    target_ref: String,
+    opener_intent: Option<String>,
+    final_intent: Option<String>,
+    opening: Option<ModalOpening>,
+    fenced: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RowViewportScrollPreparation {
+    session_epoch: u64,
+    source_sequence: u64,
+    input_end_ms: u64,
+    target_ref: String,
+    target: RowTargetSpec,
+    app: String,
+    app_pid: u32,
+    window_id: String,
+    execution_domain: ExecutionDomain,
+}
+
+const MAX_ROW_VIEWPORT_SCROLL_ACTIONS_PER_ATTEMPT: u8 = 16;
+
 #[derive(Debug, Clone)]
 struct Record {
     intent: ExecutionIntent,
     receipt: Receipt,
     started_ms: Option<u64>,
     next_step: usize,
+    owned_first_save_grant: Option<Box<OwnedFirstSaveOneShotGrant>>,
+    owned_document_overwrite_grant: Option<Box<OwnedDocumentOverwriteOneShotGrant>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct OwnedDocumentOverwriteAttemptKey {
+    root_task_id: String,
+    task_revision: u64,
+    root_epoch: u64,
+    attempt_id: String,
+    session_epoch: u64,
+}
+
+#[derive(Debug, Clone)]
+struct OwnedDocumentOverwriteAttempt {
+    scope: Box<OwnedDocumentOverwriteScope>,
+    edit_intent_id: Option<String>,
+    edit_receipt: Option<Receipt>,
+    save_intent_id: Option<String>,
+    fenced: bool,
+}
+
+impl OwnedDocumentOverwriteAttemptKey {
+    fn from_scope(scope: &OwnedDocumentOverwriteScope) -> Self {
+        Self {
+            root_task_id: scope.root_task_id.to_string(),
+            task_revision: scope.task_revision,
+            root_epoch: scope.root_epoch,
+            attempt_id: scope.attempt_id.to_string(),
+            session_epoch: scope.session_epoch,
+        }
+    }
 }
 
 struct InFlight {
@@ -302,7 +469,7 @@ impl PendingAction {
             },
             Self::Browser(action) => SubmittedAction::Browser {
                 at_ms,
-                action: *action,
+                action: action.clone(),
             },
         }
     }
@@ -340,7 +507,7 @@ fn pending_action_at(intent: &ExecutionIntent, index: usize) -> Option<(PendingA
             )
         }),
         ExecutionIntent::Browser { intent } if index == 0 => {
-            Some((PendingAction::Browser(intent.action), 0))
+            Some((PendingAction::Browser(intent.action.clone()), 0))
         }
         ExecutionIntent::Browser { .. } => None,
     }
@@ -358,6 +525,25 @@ pub struct ExecutionCore<B: InputBackend> {
     observations: BTreeMap<String, ExecutionObservation>,
     latest_observation_by_target: BTreeMap<String, String>,
     spent_row_reads: BTreeSet<RowReadKey>,
+    spent_row_viewport_scroll_reads: BTreeSet<RowReadKey>,
+    spent_row_viewport_scroll_prepare_reads: BTreeSet<RowReadKey>,
+    spent_row_popup_edit_open_reads: BTreeSet<RowReadKey>,
+    spent_row_popup_edit_choice_reads: BTreeSet<RowReadKey>,
+    spent_modal_reads: BTreeSet<RowReadKey>,
+    spent_owned_first_save_grants: BTreeSet<String>,
+    spent_owned_document_overwrite_grants: BTreeSet<String>,
+    owned_document_overwrite_attempts:
+        BTreeMap<OwnedDocumentOverwriteAttemptKey, OwnedDocumentOverwriteAttempt>,
+    row_viewport_scroll_actions: BTreeMap<RowViewportScrollAttemptKey, u8>,
+    row_viewport_scroll_prepared_attempts: BTreeSet<RowViewportScrollAttemptKey>,
+    row_viewport_scroll_preparations:
+        BTreeMap<RowViewportScrollAttemptKey, RowViewportScrollPreparation>,
+    fenced_row_viewport_scroll_attempts: BTreeSet<RowViewportScrollAttemptKey>,
+    row_popup_edit_open_attempts: BTreeSet<RowPopupEditAttemptKey>,
+    row_popup_edit_choice_attempts: BTreeSet<RowPopupEditAttemptKey>,
+    row_popup_edit_openings: BTreeMap<RowPopupEditAttemptKey, RowPopupEditOpening>,
+    modal_attempts: BTreeMap<RowPopupEditAttemptKey, ModalAttemptState>,
+    fenced_row_popup_edit_attempts: BTreeSet<RowPopupEditAttemptKey>,
     last_source_sequence: Option<u64>,
     last_observed_ms: Option<u64>,
     source_verified: bool,
@@ -410,6 +596,23 @@ impl<B: InputBackend> ExecutionCore<B> {
             observations: BTreeMap::new(),
             latest_observation_by_target: BTreeMap::new(),
             spent_row_reads: BTreeSet::new(),
+            spent_row_viewport_scroll_reads: BTreeSet::new(),
+            spent_row_viewport_scroll_prepare_reads: BTreeSet::new(),
+            spent_row_popup_edit_open_reads: BTreeSet::new(),
+            spent_row_popup_edit_choice_reads: BTreeSet::new(),
+            spent_modal_reads: BTreeSet::new(),
+            spent_owned_first_save_grants: BTreeSet::new(),
+            spent_owned_document_overwrite_grants: BTreeSet::new(),
+            owned_document_overwrite_attempts: BTreeMap::new(),
+            row_viewport_scroll_actions: BTreeMap::new(),
+            row_viewport_scroll_prepared_attempts: BTreeSet::new(),
+            row_viewport_scroll_preparations: BTreeMap::new(),
+            fenced_row_viewport_scroll_attempts: BTreeSet::new(),
+            row_popup_edit_open_attempts: BTreeSet::new(),
+            row_popup_edit_choice_attempts: BTreeSet::new(),
+            row_popup_edit_openings: BTreeMap::new(),
+            modal_attempts: BTreeMap::new(),
+            fenced_row_popup_edit_attempts: BTreeSet::new(),
             last_source_sequence: None,
             last_observed_ms: None,
             source_verified: false,
@@ -509,6 +712,75 @@ impl<B: InputBackend> ExecutionCore<B> {
         })
     }
 
+    fn is_exact_row_viewport_scroll_observation_alias(
+        &self,
+        observation: &ExecutionObservation,
+    ) -> bool {
+        let Some(native) = observation.native() else {
+            return false;
+        };
+        let Some(read) = row_viewport_scroll_read_key(native) else {
+            return false;
+        };
+        self.observations.values().any(|existing| {
+            let Some(existing_native) = existing.native() else {
+                return false;
+            };
+            if row_viewport_scroll_read_key(existing_native).as_ref() != Some(&read) {
+                return false;
+            }
+            let mut alias = native.clone();
+            alias.observation_id = existing_native.observation_id.clone();
+            existing_native == &alias
+        })
+    }
+
+    fn is_exact_row_viewport_scroll_prepare_observation_alias(
+        &self,
+        observation: &ExecutionObservation,
+    ) -> bool {
+        let Some(native) = observation.native() else {
+            return false;
+        };
+        let Some(read) = row_viewport_scroll_prepare_read_key(native) else {
+            return false;
+        };
+        self.observations.values().any(|existing| {
+            let Some(existing_native) = existing.native() else {
+                return false;
+            };
+            if row_viewport_scroll_prepare_read_key(existing_native).as_ref() != Some(&read) {
+                return false;
+            }
+            let mut alias = native.clone();
+            alias.observation_id = existing_native.observation_id.clone();
+            existing_native == &alias
+        })
+    }
+
+    fn is_exact_row_popup_edit_observation_alias(
+        &self,
+        observation: &ExecutionObservation,
+    ) -> bool {
+        let Some(native) = observation.native() else {
+            return false;
+        };
+        let Some(key) = row_popup_edit_read_key(native) else {
+            return false;
+        };
+        self.observations.values().any(|existing| {
+            let Some(existing_native) = existing.native() else {
+                return false;
+            };
+            if row_popup_edit_read_key(existing_native).as_ref() != Some(&key) {
+                return false;
+            }
+            let mut alias = native.clone();
+            alias.observation_id = existing_native.observation_id.clone();
+            existing_native == &alias
+        })
+    }
+
     pub fn dependency_validity(&self) -> BTreeMap<String, Option<bool>> {
         self.dependencies
             .iter()
@@ -582,6 +854,24 @@ impl<B: InputBackend> ExecutionCore<B> {
             (ExecutionObservation::Browser { observation }, Some(scope)) => {
                 self.validate_browser_observation(observation, scope)?;
             }
+            (
+                ExecutionObservation::OwnedFirstSave {
+                    grant,
+                    surface,
+                    dependencies,
+                },
+                None,
+            ) => self.validate_owned_first_save_observation(grant, surface, dependencies)?,
+            (
+                ExecutionObservation::OwnedDocumentOverwrite {
+                    grant,
+                    surface,
+                    dependencies,
+                },
+                None,
+            ) => self.validate_owned_document_overwrite_observation(
+                grant, surface, dependencies,
+            )?,
             _ => return Err("observation kind differs from the trusted device profile".into()),
         }
         if observation.session_epoch() != self.session_epoch
@@ -604,7 +894,10 @@ impl<B: InputBackend> ExecutionCore<B> {
         let target_key = observation_target_key(&observation);
         let exact_row_alias = self.last_source_sequence == Some(observation.source_sequence())
             && self.last_observed_ms == Some(observation.observed_ms())
-            && self.is_exact_row_observation_alias(&observation);
+            && (self.is_exact_row_observation_alias(&observation)
+                || self.is_exact_row_viewport_scroll_observation_alias(&observation)
+                || self.is_exact_row_viewport_scroll_prepare_observation_alias(&observation)
+                || self.is_exact_row_popup_edit_observation_alias(&observation));
         if (self
             .last_source_sequence
             .is_some_and(|value| observation.source_sequence() <= value)
@@ -703,6 +996,199 @@ impl<B: InputBackend> ExecutionCore<B> {
                 );
             }
         }
+        if matches!(
+            observation.purpose,
+            ObservationPurpose::RowViewportScroll | ObservationPurpose::RowViewportScrollPrepare
+        ) {
+            let proof = observation
+                .binding_proof
+                .as_ref()
+                .ok_or("row viewport scroll requires a dedicated table viewport proof")?;
+            if !proof.supports_row_viewport_scroll()
+                || proof.continuity.source_sequence != observation.source_sequence
+                || observation.freshness != SourceFreshness::Verified
+                || observation.owned_document_proof.is_some()
+                || !matches!(
+                    observation.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                )
+                || proof.row_viewport_scroll_target_semantic()
+                    != Some(observation.target_ref.as_str())
+            {
+                return Err(
+                    "row viewport scroll requires its exact fresh dedicated Source proof and target"
+                        .into(),
+                );
+            }
+        }
+        if matches!(
+            observation.purpose,
+            ObservationPurpose::RowPopupEditOpen | ObservationPurpose::RowPopupEditChoice
+        ) {
+            let proof = observation
+                .binding_proof
+                .as_ref()
+                .ok_or("LIST-04 requires its dedicated row-popup proof")?;
+            let stage_matches = match observation.purpose {
+                ObservationPurpose::RowPopupEditOpen => proof.supports_row_popup_edit_open(),
+                ObservationPurpose::RowPopupEditChoice => proof.supports_row_popup_edit_choice(),
+                _ => false,
+            };
+            if !stage_matches
+                || proof.continuity.source_sequence != observation.source_sequence
+                || observation.freshness != SourceFreshness::Verified
+                || observation.owned_document_proof.is_some()
+                || !matches!(
+                    observation.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                )
+                || proof.row_popup_edit_target_semantic() != Some(observation.target_ref.as_str())
+            {
+                return Err(
+                    "LIST-04 requires an exact fresh stage-specific row-popup proof and target"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_owned_first_save_observation(
+        &self,
+        grant: &OwnedFirstSaveOneShotGrant,
+        surface: &SurfaceRef,
+        dependencies: &BTreeMap<String, u64>,
+    ) -> Result<(), String> {
+        if !self.config.allow_owned_first_save
+            || self.config.execution_domain != ExecutionDomain::ForegroundNative
+            || self.config.browser_scope.is_some()
+        {
+            return Err("typed first-save profile is disabled".into());
+        }
+        grant.validate_at(self.now_ms)?;
+        let required: BTreeSet<_> = OWNED_FIRST_SAVE_DEPENDENCIES.into_iter().collect();
+        let configured_required: BTreeSet<_> = self
+            .config
+            .required_dependencies
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if surface != &self.surface
+            || grant.scope.session_epoch != self.session_epoch
+            || dependencies
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>()
+                != configured_required
+            || configured_required != required
+        {
+            return Err("first-save observation differs from the fixed profile or dependencies".into());
+        }
+        self.check_dependencies(dependencies, false)?;
+        let task = self
+            .tasks
+            .get(grant.scope.root_task_id.as_str())
+            .ok_or("first-save observation has no registered root")?;
+        if !task.active
+            || task.authorized_epoch != self.session_epoch
+            || task.revision != grant.scope.task_revision
+            || task.root_epoch != grant.scope.root_epoch
+            || task.deadline_ms <= self.now_ms
+        {
+            return Err("first-save observation is outside its active root scope".into());
+        }
+        Ok(())
+    }
+
+    fn validate_owned_document_overwrite_observation(
+        &self,
+        grant: &OwnedDocumentOverwriteOneShotGrant,
+        surface: &SurfaceRef,
+        dependencies: &BTreeMap<String, u64>,
+    ) -> Result<(), String> {
+        if self.config.allow_owned_document_value_setter
+            || self.config.allow_owned_document_save
+            || self.config.allow_owned_first_save
+            || self.config.execution_domain != ExecutionDomain::ForegroundNative
+            || self.config.browser_scope.is_some()
+        {
+            return Err("typed TextEdit overwrite profile is disabled".into());
+        }
+        grant.validate_at(self.now_ms)?;
+        let scope = grant.scope.as_ref();
+        let configured: BTreeSet<_> = self
+            .config
+            .required_dependencies
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let required: BTreeSet<_> = OWNED_DOCUMENT_OVERWRITE_DEPENDENCIES.into_iter().collect();
+        if surface != &self.surface
+            || scope.session_epoch != self.session_epoch
+            || scope.clock_domain != self.clock_domain()
+            || grant.source_proof.session_epoch != self.session_epoch
+            || grant.source_proof.surface != self.surface
+            || grant.source_proof.receiver.registration_id != scope.registration_id
+            || grant.source_proof.receiver.process != scope.owner_process
+            || grant.source_proof.receiver.provenance.clock_domain != scope.clock_domain
+            || scope
+                .confirmation
+                .validate_for(
+                    &scope.root_task_id,
+                    scope.task_revision,
+                    scope.root_epoch,
+                    &scope.target_file_name,
+                )
+                .is_err()
+            || configured != required
+            || dependencies.keys().map(String::as_str).collect::<BTreeSet<_>>() != required
+        {
+            return Err("overwrite observation differs from its approved frozen scope".into());
+        }
+        self.check_dependencies(dependencies, false)?;
+        let task = self
+            .tasks
+            .get(scope.root_task_id.as_str())
+            .ok_or("overwrite observation has no registered root")?;
+        if !task.active
+            || task.authorized_epoch != self.session_epoch
+            || task.revision != scope.task_revision
+            || task.root_epoch != scope.root_epoch
+            || task.deadline_ms <= self.now_ms
+        {
+            return Err("overwrite observation is outside its active root scope".into());
+        }
+        if grant.stage == OwnedDocumentOverwriteStage::SaveDocument {
+            let key = OwnedDocumentOverwriteAttemptKey::from_scope(scope);
+            let attempt = self
+                .owned_document_overwrite_attempts
+                .get(&key)
+                .ok_or("SaveDocument grant has no completed EditReceiver stage")?;
+            let previous = grant
+                .previous_stage
+                .as_deref()
+                .ok_or("SaveDocument grant lacks its causal edit receipt")?;
+            let edit_receipt = attempt
+                .edit_receipt
+                .as_ref()
+                .ok_or("EditReceiver did not complete with a known receipt")?;
+            if attempt.fenced
+                || attempt.scope.as_ref() != scope
+                || attempt.edit_intent_id.as_deref() != Some(edit_receipt.intent_id.as_str())
+                || attempt.save_intent_id.is_some()
+                || previous.scope.as_ref() != scope
+                || previous.stage != OwnedDocumentOverwriteStage::EditReceiver
+                || previous.effect_class
+                    != interaction_contracts::desktop::effect::EffectClass::Destructive
+                || previous.receipt.as_ref() != edit_receipt
+                || previous.intent_id != edit_receipt.intent_id
+                || previous.file_version.observed_ms < edit_receipt.input_end_ms.unwrap_or(u64::MAX)
+                || grant.source_proof.snapshot_observed_ms
+                    <= edit_receipt.input_end_ms.unwrap_or(u64::MAX)
+            {
+                return Err("SaveDocument grant is not causally bound to this completed edit".into());
+            }
+        }
         Ok(())
     }
 
@@ -722,7 +1208,7 @@ impl<B: InputBackend> ExecutionCore<B> {
             || observation.scope.context.session_epoch != self.session_epoch
             || observation.scope.clock_domain != self.clock_domain()
             || observation.scope.issued_ms > self.now_ms
-            || observation.binding.disabled
+            || observation.binding.disabled()
                 != interaction_contracts::desktop::browser::BrowserObservedBool::False
             || observation.valid_until_ms <= self.now_ms
         {
@@ -730,7 +1216,7 @@ impl<B: InputBackend> ExecutionCore<B> {
                 "browser observation differs from its fixed session, scope or target".into(),
             );
         }
-        if observation.binding.read_finished_ms > self.now_ms {
+        if observation.binding.read_finished_ms() > self.now_ms {
             return Err("browser read has a future finish time".into());
         }
         let names: BTreeSet<_> = observation
@@ -770,14 +1256,88 @@ impl<B: InputBackend> ExecutionCore<B> {
             .ok_or_else(|| Denial::plain("unknown evidence"))?;
         self.check_observation(observation, &request.target_ref)?;
         self.check_observation_dependencies(observation)?;
-        let row_read = if observation
-            .native()
-            .is_some_and(|native| native.purpose == ObservationPurpose::RowSelection)
-        {
-            let read = row_read_key(observation.native().expect("checked native observation"))
-                .ok_or_else(|| {
-                    Denial::plain("row selection evidence has no Source read identity")
-                })?;
+        let owned_first_save_grant_id =
+            if let Some(grant) = observation.owned_first_save_grant() {
+                if request.task_id != grant.scope.root_task_id.as_str()
+                    || request.target_ref != grant.source_proof.target_ref
+                    || request.evidence_id != grant.source_proof.read.snapshot_id.to_string()
+                    || self
+                        .spent_owned_first_save_grants
+                        .contains(&grant.grant_id)
+                {
+                    return Err(Denial::plain(
+                        "first-save Source grant has already been used or its scope changed",
+                    ));
+                }
+                Some(grant.grant_id.clone())
+            } else {
+                None
+            };
+        let owned_document_overwrite_grant =
+            if let Some(grant) = observation.owned_document_overwrite_grant() {
+                let scope = grant.scope.as_ref();
+                let attempt_key = OwnedDocumentOverwriteAttemptKey::from_scope(scope);
+                if request.task_id != scope.root_task_id.as_str()
+                    || request.target_ref != grant.source_proof.binding.as_str()
+                    || request.evidence_id
+                        != grant.source_proof.receiver.provenance.snapshot_id.to_string()
+                    || self
+                        .spent_owned_document_overwrite_grants
+                        .contains(&grant.grant_id)
+                {
+                    return Err(Denial::plain(
+                        "overwrite Source grant has already been used or its scope changed",
+                    ));
+                }
+                match grant.stage {
+                    OwnedDocumentOverwriteStage::EditReceiver => {
+                        if self
+                            .owned_document_overwrite_attempts
+                            .get(&attempt_key)
+                            .is_some_and(|attempt| {
+                                attempt.fenced
+                                    || attempt.scope.as_ref() != scope
+                                    || attempt.edit_intent_id.is_some()
+                                    || attempt.edit_receipt.is_some()
+                            })
+                        {
+                            return Err(Denial::plain(
+                                "overwrite attempt already admitted its EditReceiver stage",
+                            ));
+                        }
+                    }
+                    OwnedDocumentOverwriteStage::SaveDocument => {
+                        self.validate_owned_document_overwrite_observation(
+                            grant,
+                            observation.surface(),
+                            observation.dependencies(),
+                        )
+                        .map_err(Denial::plain)?;
+                    }
+                }
+                Some(grant.clone())
+            } else {
+                None
+            };
+        let row_read = if observation.native().is_some_and(|native| {
+            matches!(
+                native.purpose,
+                ObservationPurpose::RowSelection | ObservationPurpose::RowRevisitNavigation
+            )
+        }) {
+            let native = observation.native().expect("checked native observation");
+            let read = if native.purpose == ObservationPurpose::RowRevisitNavigation {
+                native.binding_proof.as_ref().map(|proof| RowReadKey {
+                    session_epoch: native.session_epoch,
+                    surface_id: native.surface.id.clone(),
+                    surface_epoch: native.surface.epoch,
+                    snapshot_id: proof.snapshot_id.as_str().to_owned(),
+                    source_sequence: native.source_sequence,
+                })
+            } else {
+                row_read_key(native)
+            }
+            .ok_or_else(|| Denial::plain("row selection evidence has no Source read identity"))?;
             if self.spent_row_reads.contains(&read) {
                 return Err(Denial::plain(
                     "this Source read has already granted a row-selection permit",
@@ -787,6 +1347,96 @@ impl<B: InputBackend> ExecutionCore<B> {
         } else {
             None
         };
+        let row_viewport_scroll_read = if observation
+            .native()
+            .is_some_and(|native| native.purpose == ObservationPurpose::RowViewportScroll)
+        {
+            let read = row_viewport_scroll_read_key(
+                observation
+                    .native()
+                    .expect("checked row viewport scroll observation"),
+            )
+            .ok_or_else(|| {
+                Denial::plain("row viewport scroll evidence has no exact Source read identity")
+            })?;
+            if self.spent_row_viewport_scroll_reads.contains(&read) {
+                return Err(Denial::plain(
+                    "this Source read has already granted a row viewport scroll permit",
+                ));
+            }
+            Some(read)
+        } else {
+            None
+        };
+        let row_viewport_scroll_prepare_read = if observation
+            .native()
+            .is_some_and(|native| native.purpose == ObservationPurpose::RowViewportScrollPrepare)
+        {
+            let read = row_viewport_scroll_prepare_read_key(
+                observation
+                    .native()
+                    .expect("checked row viewport prepare observation"),
+            )
+            .ok_or_else(|| {
+                Denial::plain("row viewport preparation evidence has no exact Source read identity")
+            })?;
+            if self.spent_row_viewport_scroll_prepare_reads.contains(&read) {
+                return Err(Denial::plain(
+                    "this Source read has already granted a row viewport preparation permit",
+                ));
+            }
+            Some(read)
+        } else {
+            None
+        };
+        let row_popup_edit_read = if observation.native().is_some_and(|native| {
+            matches!(
+                native.purpose,
+                ObservationPurpose::RowPopupEditOpen | ObservationPurpose::RowPopupEditChoice
+            )
+        }) {
+            let key = row_popup_edit_read_key(
+                observation
+                    .native()
+                    .expect("checked LIST-04 row-popup observation"),
+            )
+            .ok_or_else(|| Denial::plain("LIST-04 evidence has no exact Source read identity"))?;
+            let spent = if key.0 {
+                &self.spent_row_popup_edit_open_reads
+            } else {
+                &self.spent_row_popup_edit_choice_reads
+            };
+            if spent.contains(&key.1) {
+                return Err(Denial::plain(
+                    "this LIST-04 Source read has already granted a permit",
+                ));
+            }
+            Some(key)
+        } else {
+            None
+        };
+        let modal_read =
+            if let Some(native) = observation.native().filter(|e| is_modal_purpose(e.purpose)) {
+                let proof = native
+                    .binding_proof
+                    .as_ref()
+                    .ok_or_else(|| Denial::plain("MODAL proof missing"))?;
+                let read = RowReadKey {
+                    session_epoch: native.session_epoch,
+                    surface_id: native.surface.id.clone(),
+                    surface_epoch: native.surface.epoch,
+                    snapshot_id: proof.snapshot_id.as_str().to_owned(),
+                    source_sequence: native.source_sequence,
+                };
+                if self.spent_modal_reads.contains(&read) {
+                    return Err(Denial::plain(
+                        "this MODAL Source read already granted a permit",
+                    ));
+                }
+                Some(read)
+            } else {
+                None
+            };
         if request.valid_until_ms <= self.now_ms
             || request.valid_until_ms > task.deadline_ms
             || request.valid_until_ms > observation.valid_until_ms()
@@ -816,9 +1466,50 @@ impl<B: InputBackend> ExecutionCore<B> {
             valid_until_ms: request.valid_until_ms,
             revoked: false,
             row_intent_id: None,
+            row_viewport_scroll_intent_id: None,
+            row_viewport_scroll_prepare_intent_id: None,
+            row_popup_edit_intent_id: None,
+            modal_intent_id: None,
+            owned_first_save_intent_id: None,
+            owned_document_overwrite_intent_id: None,
         };
         if let Some(read) = row_read {
             self.spent_row_reads.insert(read);
+        }
+        if let Some(read) = row_viewport_scroll_read {
+            self.spent_row_viewport_scroll_reads.insert(read);
+        }
+        if let Some(read) = row_viewport_scroll_prepare_read {
+            self.spent_row_viewport_scroll_prepare_reads.insert(read);
+        }
+        if let Some((opening, read)) = row_popup_edit_read {
+            if opening {
+                self.spent_row_popup_edit_open_reads.insert(read);
+            } else {
+                self.spent_row_popup_edit_choice_reads.insert(read);
+            }
+        }
+        if let Some(read) = modal_read {
+            self.spent_modal_reads.insert(read);
+        }
+        if let Some(grant_id) = owned_first_save_grant_id {
+            self.spent_owned_first_save_grants.insert(grant_id);
+        }
+        if let Some(grant) = owned_document_overwrite_grant {
+            let key = OwnedDocumentOverwriteAttemptKey::from_scope(&grant.scope);
+            if grant.stage == OwnedDocumentOverwriteStage::EditReceiver {
+                self.owned_document_overwrite_attempts
+                    .entry(key)
+                    .or_insert_with(|| OwnedDocumentOverwriteAttempt {
+                        scope: grant.scope.clone(),
+                        edit_intent_id: None,
+                        edit_receipt: None,
+                        save_intent_id: None,
+                        fenced: false,
+                    });
+            }
+            self.spent_owned_document_overwrite_grants
+                .insert(grant.grant_id.clone());
         }
         self.next_permit = next_permit;
         self.permits.insert(reference.id.clone(), permit);
@@ -865,10 +1556,117 @@ impl<B: InputBackend> ExecutionCore<B> {
                 .observations
                 .get(intent.evidence_id())
                 .and_then(ExecutionObservation::native)
-                .is_some_and(|evidence| evidence.purpose == ObservationPurpose::RowSelection)
+                .is_some_and(|evidence| {
+                    matches!(
+                        evidence.purpose,
+                        ObservationPurpose::RowSelection | ObservationPurpose::RowRevisitNavigation
+                    )
+                })
                 && let Some(permit) = self.permits.get_mut(&intent.permit().id)
             {
                 permit.row_intent_id = Some(intent.intent_id().to_string());
+            }
+            if self
+                .observations
+                .get(intent.evidence_id())
+                .and_then(ExecutionObservation::native)
+                .is_some_and(|evidence| evidence.purpose == ObservationPurpose::RowViewportScroll)
+                && let Some(permit) = self.permits.get_mut(&intent.permit().id)
+            {
+                permit.row_viewport_scroll_intent_id = Some(intent.intent_id().to_string());
+            }
+            if self
+                .observations
+                .get(intent.evidence_id())
+                .and_then(ExecutionObservation::native)
+                .is_some_and(|evidence| {
+                    evidence.purpose == ObservationPurpose::RowViewportScrollPrepare
+                })
+                && let Some(permit) = self.permits.get_mut(&intent.permit().id)
+            {
+                permit.row_viewport_scroll_prepare_intent_id = Some(intent.intent_id().to_string());
+            }
+            if self
+                .observations
+                .get(intent.evidence_id())
+                .and_then(ExecutionObservation::native)
+                .is_some_and(|evidence| {
+                    matches!(
+                        evidence.purpose,
+                        ObservationPurpose::RowPopupEditOpen
+                            | ObservationPurpose::RowPopupEditChoice
+                    )
+                })
+                && let Some(permit) = self.permits.get_mut(&intent.permit().id)
+            {
+                permit.row_popup_edit_intent_id = Some(intent.intent_id().to_string());
+            }
+            if let (Some(native), Some(evidence)) = (
+                intent.native(),
+                self.observations
+                    .get(intent.evidence_id())
+                    .and_then(ExecutionObservation::native),
+            ) && evidence.purpose == ObservationPurpose::RowViewportScrollPrepare
+                && let Some(attempt) = row_viewport_scroll_attempt_key(native)
+            {
+                self.row_viewport_scroll_prepared_attempts.insert(attempt);
+            }
+            if let (Some(native), Some(evidence)) = (
+                intent.native(),
+                self.observations
+                    .get(intent.evidence_id())
+                    .and_then(ExecutionObservation::native),
+            ) && evidence.purpose == ObservationPurpose::RowViewportScroll
+                && let Some(attempt) = row_viewport_scroll_attempt_key(native)
+            {
+                let count = self.row_viewport_scroll_actions.entry(attempt).or_default();
+                *count = count.saturating_add(1);
+            }
+            if let (Some(native), Some(evidence)) = (
+                intent.native(),
+                self.observations
+                    .get(intent.evidence_id())
+                    .and_then(ExecutionObservation::native),
+            ) && let Some(attempt) = row_popup_edit_attempt_key(native)
+            {
+                match evidence.purpose {
+                    ObservationPurpose::RowPopupEditOpen => {
+                        self.row_popup_edit_open_attempts.insert(attempt);
+                    }
+                    ObservationPurpose::RowPopupEditChoice => {
+                        self.row_popup_edit_choice_attempts.insert(attempt);
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(native), Some(evidence)) = (
+                intent.native(),
+                self.observations
+                    .get(intent.evidence_id())
+                    .and_then(ExecutionObservation::native),
+            ) && is_modal_purpose(evidence.purpose)
+                && let Some(attempt) = row_popup_edit_attempt_key(native)
+                && let Some(proof) = evidence.binding_proof.as_ref()
+            {
+                let state =
+                    self.modal_attempts
+                        .entry(attempt)
+                        .or_insert_with(|| ModalAttemptState {
+                            static_scope: proof.continuity.scope.clone(),
+                            target_ref: native.target_ref.clone(),
+                            opener_intent: None,
+                            final_intent: None,
+                            opening: None,
+                            fenced: false,
+                        });
+                if evidence.purpose == ObservationPurpose::ModalCategoryOpen {
+                    state.opener_intent = Some(native.intent_id.clone());
+                } else {
+                    state.final_intent = Some(native.intent_id.clone());
+                }
+                if let Some(permit) = self.permits.get_mut(&native.permit.id) {
+                    permit.modal_intent_id = Some(native.intent_id.clone());
+                }
             }
             self.queue.push_back(key.clone());
         }
@@ -880,9 +1678,249 @@ impl<B: InputBackend> ExecutionCore<B> {
                 receipt: receipt.clone(),
                 started_ms: None,
                 next_step: 0,
+                owned_first_save_grant: None,
+                owned_document_overwrite_grant: None,
             },
         );
         receipt
+    }
+
+    /// Submit one exact first-save stage through the shared Root, Stop,
+    /// permit, queue, receipt, and cancellation lifecycle.
+    pub fn submit_owned_first_save(
+        &mut self,
+        request: OwnedFirstSaveExecutionRequest,
+        authorization: Option<&OwnedFirstSaveDeviceAuthorization>,
+    ) -> Receipt {
+        let intent: ExecutionIntent = (*request.intent).clone().into();
+        let key = (intent.session_epoch(), intent.intent_id().to_string());
+        if let Some(record) = self.records.get(&key) {
+            return if record.intent == intent
+                && record.owned_first_save_grant.as_deref() == Some(request.grant.as_ref())
+            {
+                record.receipt.clone()
+            } else {
+                self.rejected(&intent, "intent ID payload conflict", None)
+            };
+        }
+
+        let validation = request
+            .validate()
+            .map_err(Denial::plain)
+            .and_then(|()| {
+                authorization
+                    .ok_or_else(|| Denial::plain("private first-save authorization unavailable"))
+                    .and_then(|authorization| {
+                        request
+                            .validate_for_authorization(authorization)
+                            .map_err(Denial::plain)
+                    })
+            })
+            .and_then(|()| request.grant.validate_at(self.now_ms).map_err(Denial::plain))
+            .and_then(|()| {
+                if self.config.policy == PrimitivePolicy::AtomicOnly
+                    && request
+                        .intent
+                        .steps
+                        .iter()
+                        .any(|step| step.primitive.is_held_class())
+                {
+                    return Err(Denial::coded(
+                        FailureCode::InputRejected,
+                        "held-class primitives are not enabled",
+                    ));
+                }
+                if !self.config.allow_owned_first_save
+                    || self.config.execution_domain != ExecutionDomain::ForegroundNative
+                    || self.config.browser_scope.is_some()
+                {
+                    return Err(Denial::coded(
+                        FailureCode::InputRejected,
+                        "typed first-save profile is disabled",
+                    ));
+                }
+                self.check_latch(
+                    request.acked_stop_seq,
+                    request.grant.scope.root_task_id.as_str(),
+                )?;
+                self.check_owned_first_save_intent(
+                    &request.intent,
+                    &request.grant,
+                    None,
+                )
+                .map_err(Denial::plain)
+            });
+        let receipt = match validation {
+            Ok(()) => Receipt {
+                intent_id: intent.intent_id().to_string(),
+                attempt_id: intent.attempt_id().map(str::to_string),
+                session_epoch: intent.session_epoch(),
+                status: ReceiptStatus::Accepted,
+                reason_code: None,
+                reason: None,
+                submitted: vec![],
+                release_status: ReleaseStatus::NotNeeded,
+                command_end_ms: None,
+                input_end_ms: None,
+                at_ms: self.now_ms,
+            },
+            Err(denial) => self.rejected(&intent, &denial.reason, denial.code),
+        };
+        if receipt.status == ReceiptStatus::Accepted {
+            if let Some(permit) = self.permits.get_mut(&request.intent.permit.id) {
+                permit.owned_first_save_intent_id = Some(request.intent.intent_id.clone());
+            }
+            self.queue.push_back(key.clone());
+        }
+        self.push_event(CoreEvent::ReceiptChanged(receipt.clone()));
+        self.records.insert(
+            key,
+            Record {
+                intent,
+                receipt: receipt.clone(),
+                started_ms: None,
+                next_step: 0,
+                owned_first_save_grant: Some(request.grant),
+                owned_document_overwrite_grant: None,
+            },
+        );
+        receipt
+    }
+
+    /// Admit one exact stage of the confirmed frozen TEXTEDIT-11..20
+    /// overwrite transaction through the ordinary Root/Stop/permit/receipt
+    /// lifecycle. The typed request and private startup authorization stay
+    /// separate from generic owned-document SetValue/Save.
+    pub fn submit_owned_document_overwrite(
+        &mut self,
+        request: OwnedDocumentOverwriteExecutionRequest,
+        authorization: Option<&OwnedDocumentOverwriteDeviceAuthorization>,
+    ) -> Receipt {
+        let intent: ExecutionIntent = (*request.intent).clone().into();
+        let key = (intent.session_epoch(), intent.intent_id().to_string());
+        if let Some(record) = self.records.get(&key) {
+            return if record.intent == intent
+                && record.owned_document_overwrite_grant.as_deref()
+                    == Some(request.grant.as_ref())
+            {
+                record.receipt.clone()
+            } else {
+                self.rejected(&intent, "intent ID payload conflict", None)
+            };
+        }
+
+        let validation = request
+            .validate()
+            .map_err(Denial::plain)
+            .and_then(|()| {
+                let authorization = authorization.ok_or_else(|| {
+                    Denial::plain("private overwrite authorization unavailable")
+                })?;
+                request
+                    .validate_for_authorization(authorization)
+                    .map_err(Denial::plain)
+            })
+            .and_then(|()| request.grant.validate_at(self.now_ms).map_err(Denial::plain))
+            .and_then(|()| {
+                if self.config.policy == PrimitivePolicy::AtomicOnly
+                    && request
+                        .intent
+                        .steps
+                        .iter()
+                        .any(|step| step.primitive.is_held_class())
+                {
+                    return Err(Denial::coded(
+                        FailureCode::InputRejected,
+                        "held-class primitives are not enabled",
+                    ));
+                }
+                if !self.owned_document_overwrite_profile_enabled() {
+                    return Err(Denial::coded(
+                        FailureCode::InputRejected,
+                        "typed TextEdit overwrite profile is disabled",
+                    ));
+                }
+                self.check_latch(
+                    request.acked_stop_seq,
+                    request.grant.scope.root_task_id.as_str(),
+                )?;
+                self.check_owned_document_overwrite_intent(
+                    &request.intent,
+                    &request.grant,
+                    None,
+                )
+                .map_err(Denial::plain)
+            });
+        let receipt = match validation {
+            Ok(()) => Receipt {
+                intent_id: intent.intent_id().to_string(),
+                attempt_id: intent.attempt_id().map(str::to_string),
+                session_epoch: intent.session_epoch(),
+                status: ReceiptStatus::Accepted,
+                reason_code: None,
+                reason: None,
+                submitted: vec![],
+                release_status: ReleaseStatus::NotNeeded,
+                command_end_ms: None,
+                input_end_ms: None,
+                at_ms: self.now_ms,
+            },
+            Err(denial) => self.rejected(&intent, &denial.reason, denial.code),
+        };
+        if receipt.status == ReceiptStatus::Accepted {
+            if let Some(permit) = self.permits.get_mut(&request.intent.permit.id) {
+                permit.owned_document_overwrite_intent_id =
+                    Some(request.intent.intent_id.clone());
+            }
+            let attempt_key = OwnedDocumentOverwriteAttemptKey::from_scope(&request.grant.scope);
+            if let Some(attempt) = self.owned_document_overwrite_attempts.get_mut(&attempt_key) {
+                match request.grant.stage {
+                    OwnedDocumentOverwriteStage::EditReceiver => {
+                        attempt.edit_intent_id = Some(request.intent.intent_id.clone());
+                    }
+                    OwnedDocumentOverwriteStage::SaveDocument => {
+                        attempt.save_intent_id = Some(request.intent.intent_id.clone());
+                    }
+                }
+            }
+            self.queue.push_back(key.clone());
+        }
+        self.push_event(CoreEvent::ReceiptChanged(receipt.clone()));
+        self.records.insert(
+            key,
+            Record {
+                intent,
+                receipt: receipt.clone(),
+                started_ms: None,
+                next_step: 0,
+                owned_first_save_grant: None,
+                owned_document_overwrite_grant: Some(request.grant),
+            },
+        );
+        receipt
+    }
+
+    fn check_record_intent(
+        &self,
+        intent: &ExecutionIntent,
+        owned_first_save_grant: Option<&OwnedFirstSaveOneShotGrant>,
+        owned_document_overwrite_grant: Option<&OwnedDocumentOverwriteOneShotGrant>,
+        started_ms: Option<u64>,
+    ) -> Result<(), String> {
+        if let Some(grant) = owned_document_overwrite_grant {
+            let native = intent
+                .native()
+                .ok_or("overwrite record has no native action intent")?;
+            return self.check_owned_document_overwrite_intent(native, grant, started_ms);
+        }
+        if let Some(grant) = owned_first_save_grant {
+            let native = intent
+                .native()
+                .ok_or("first-save record has no native action intent")?;
+            self.check_owned_first_save_intent(native, grant, started_ms)
+        } else {
+            self.check_intent(intent, started_ms)
+        }
     }
 
     /// Does not advance time. Resource contention leaves the next intent queued.
@@ -897,7 +1935,12 @@ impl<B: InputBackend> ExecutionCore<B> {
                 continue;
             }
             let intent = record.intent.clone();
-            if let Err(reason) = self.check_intent(&intent, None) {
+            if let Err(reason) = self.check_record_intent(
+                &intent,
+                record.owned_first_save_grant.as_deref(),
+                record.owned_document_overwrite_grant.as_deref(),
+                None,
+            ) {
                 self.finish(&key, ReceiptStatus::Rejected, reason, None);
                 return self.query_receipt(key.0, &key.1);
             }
@@ -972,15 +2015,39 @@ impl<B: InputBackend> ExecutionCore<B> {
         if self
             .observations
             .get(&permit.evidence_id)
+            .is_some_and(|evidence| evidence.owned_first_save_grant().is_some())
+            || self
+                .observations
+                .get(&request.evidence_id)
+                .is_some_and(|evidence| evidence.owned_first_save_grant().is_some())
+            || self
+                .observations
+                .get(&permit.evidence_id)
             .and_then(ExecutionObservation::native)
-            .is_some_and(|evidence| evidence.purpose == ObservationPurpose::RowSelection)
+            .is_some_and(|evidence| {
+                matches!(
+                    evidence.purpose,
+                    ObservationPurpose::RowSelection
+                        | ObservationPurpose::RowViewportScroll
+                        | ObservationPurpose::RowViewportScrollPrepare
+                )
+            })
             || self
                 .observations
                 .get(&request.evidence_id)
                 .and_then(ExecutionObservation::native)
-                .is_some_and(|evidence| evidence.purpose == ObservationPurpose::RowSelection)
+                .is_some_and(|evidence| {
+                    matches!(
+                        evidence.purpose,
+                        ObservationPurpose::RowSelection
+                            | ObservationPurpose::RowViewportScroll
+                            | ObservationPurpose::RowViewportScrollPrepare
+                            | ObservationPurpose::RowPopupEditOpen
+                            | ObservationPurpose::RowPopupEditChoice
+                    )
+                })
         {
-            return Err("row-selection permits are single-use and cannot be renewed".into());
+            return Err("row-selection, row-viewport-scroll, preparation and LIST-04 popup permits are single-use and cannot be renewed".into());
         }
         self.check_permit(permit, &request.permit)?;
         let observation = self
@@ -1063,9 +2130,27 @@ impl<B: InputBackend> ExecutionCore<B> {
             .expect("surface epoch exhausted");
         // Preserve root deadlines and cancellation tombstones. Re-authorization
         // must explicitly use the original revision and deadline in the new epoch.
+        for state in self.modal_attempts.values_mut() {
+            state.fenced = true;
+        }
         self.observations.clear();
         self.latest_observation_by_target.clear();
         self.spent_row_reads.clear();
+        self.spent_row_viewport_scroll_reads.clear();
+        self.spent_row_viewport_scroll_prepare_reads.clear();
+        self.spent_row_popup_edit_open_reads.clear();
+        self.spent_row_popup_edit_choice_reads.clear();
+        self.spent_modal_reads.clear();
+        self.fenced_row_popup_edit_attempts.extend(
+            self.row_popup_edit_open_attempts
+                .iter()
+                .chain(self.row_popup_edit_choice_attempts.iter())
+                .cloned(),
+        );
+        // A reconnect invalidates the read and permit namespaces, but it must
+        // not forget an Unknown/Cancelled wheel or reset the attempt quota.
+        // Attempt identity is rooted in task/revision/root epoch and survives
+        // a transport epoch change.
         self.last_source_sequence = None;
         self.last_observed_ms = None;
         self.source_verified = false;
@@ -1103,6 +2188,33 @@ impl<B: InputBackend> ExecutionCore<B> {
     /// here waits for the host, a model or a verification result.
     pub fn stop(&mut self, command: &StopCommand) -> StopAck {
         let roots = self.roots_in_scope(&command.scope);
+        for attempt in self.owned_document_overwrite_attempts.values_mut() {
+            if roots.contains(&attempt.scope.root_task_id.to_string()) {
+                attempt.fenced = true;
+            }
+        }
+        for observation in self.observations.values() {
+            if let Some(grant) = observation.owned_document_overwrite_grant()
+                && roots.contains(&grant.scope.root_task_id.to_string())
+            {
+                // Stop revokes every still-pending stage grant, including
+                // grants observed but not yet submitted to the backend.
+                self.spent_owned_document_overwrite_grants
+                    .insert(grant.grant_id.clone());
+            }
+        }
+        self.fenced_row_popup_edit_attempts.extend(
+            self.row_popup_edit_open_attempts
+                .iter()
+                .chain(self.row_popup_edit_choice_attempts.iter())
+                .filter(|attempt| roots.contains(&attempt.task_id))
+                .cloned(),
+        );
+        for (attempt, state) in &mut self.modal_attempts {
+            if roots.contains(&attempt.task_id) {
+                state.fenced = true;
+            }
+        }
         let owed_before = self.owned_in_scope(&roots);
         let seq = self.latch.latch(command.disposition, &roots);
         let code = if command.source == StopSource::HumanInput {
@@ -1412,7 +2524,7 @@ impl<B: InputBackend> ExecutionCore<B> {
             || observation.valid_until_ms() <= self.now_ms
             || observation
                 .browser()
-                .is_some_and(|browser| browser.binding.read_finished_ms > self.now_ms)
+                .is_some_and(|browser| browser.binding.read_finished_ms() > self.now_ms)
             || observation.freshness() != SourceFreshness::Verified
         {
             return Err("evidence expired, uncertain, incomplete, or clock mismatch".into());
@@ -1436,6 +2548,16 @@ impl<B: InputBackend> ExecutionCore<B> {
                     .ok_or("browser observation has no trusted browser profile")?;
                 self.validate_browser_observation(observation, scope)
             }
+            ExecutionObservation::OwnedFirstSave {
+                grant,
+                surface,
+                dependencies,
+            } => self.validate_owned_first_save_observation(grant, surface, dependencies),
+            ExecutionObservation::OwnedDocumentOverwrite {
+                grant,
+                surface,
+                dependencies,
+            } => self.validate_owned_document_overwrite_observation(grant, surface, dependencies),
         }
     }
 
@@ -1449,7 +2571,60 @@ impl<B: InputBackend> ExecutionCore<B> {
         {
             return Err("observation execution domain differs from the device profile".into());
         }
+        let modal_purpose = matches!(
+            observation.purpose,
+            ObservationPurpose::ModalButton
+                | ObservationPurpose::ModalCategoryOpen
+                | ObservationPurpose::ModalCategoryChoice
+        );
+        let modal_claim = observation.binding_proof.as_ref().is_some_and(|proof| {
+            proof.modal_scope.is_some()
+                || matches!(&proof.continuity.scope, BindingProofScope::ModalV1 { .. })
+                || matches!(&proof.device_context,
+                    interaction_contracts::desktop::binding::DeviceContextWitness::ModalSheetV1 { .. })
+        });
+        if modal_claim != modal_purpose {
+            return Err("MODAL evidence is restricted to its dedicated purposes".into());
+        }
         match observation.purpose {
+            ObservationPurpose::RowRevisitNavigation => {
+                if observation.owned_document_proof.is_some()
+                    || !observation.binding_proof.as_ref().is_some_and(|proof| {
+                        proof.supports_row_revisit_navigation()
+                            && proof.continuity.source_sequence == observation.source_sequence
+                            && proof.row_revisit_navigation_target_semantic()
+                                == Some(observation.target_ref.as_str())
+                    })
+                {
+                    return Err("row navigation requires its exact current dedicated proof".into());
+                }
+                return self.check_dependencies(&observation.dependencies, true);
+            }
+            ObservationPurpose::ModalButton
+            | ObservationPurpose::ModalCategoryOpen
+            | ObservationPurpose::ModalCategoryChoice => {
+                let proof = observation
+                    .binding_proof
+                    .as_ref()
+                    .ok_or("MODAL input needs its exact sheet proof")?;
+                let supported = match observation.purpose {
+                    ObservationPurpose::ModalButton => proof.supports_modal_button(),
+                    ObservationPurpose::ModalCategoryOpen => proof.supports_modal_category_open(),
+                    ObservationPurpose::ModalCategoryChoice => {
+                        proof.supports_modal_category_choice()
+                    }
+                    _ => false,
+                };
+                if !supported
+                    || proof.continuity.source_sequence != observation.source_sequence
+                    || proof.modal_target_semantic() != Some(observation.target_ref.as_str())
+                    || observation.freshness != SourceFreshness::Verified
+                    || observation.owned_document_proof.is_some()
+                {
+                    return Err("MODAL input needs its exact fresh stage proof".into());
+                }
+                return self.check_dependencies(&observation.dependencies, true);
+            }
             ObservationPurpose::TargetInput => {
                 return self.check_dependencies(&observation.dependencies, false);
             }
@@ -1473,6 +2648,55 @@ impl<B: InputBackend> ExecutionCore<B> {
                 }
                 return self.check_dependencies(&observation.dependencies, true);
             }
+            ObservationPurpose::RowViewportScroll
+            | ObservationPurpose::RowViewportScrollPrepare => {
+                if !observation.binding_proof.as_ref().is_some_and(|proof| {
+                    proof.supports_row_viewport_scroll()
+                        && proof.continuity.source_sequence == observation.source_sequence
+                        && proof.row_viewport_scroll_target_semantic()
+                            == Some(observation.target_ref.as_str())
+                }) || observation.freshness != SourceFreshness::Verified
+                    || observation.owned_document_proof.is_some()
+                    || !matches!(
+                        observation.execution_domain,
+                        ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                    )
+                {
+                    return Err(
+                        "row viewport scroll requires its exact fresh dedicated table proof".into(),
+                    );
+                }
+                return self.check_dependencies(&observation.dependencies, true);
+            }
+            ObservationPurpose::RowPopupEditOpen | ObservationPurpose::RowPopupEditChoice => {
+                let proof = observation
+                    .binding_proof
+                    .as_ref()
+                    .ok_or("LIST-04 requires its dedicated row-popup proof")?;
+                let supported_stage = match observation.purpose {
+                    ObservationPurpose::RowPopupEditOpen => proof.supports_row_popup_edit_open(),
+                    ObservationPurpose::RowPopupEditChoice => {
+                        proof.supports_row_popup_edit_choice()
+                    }
+                    _ => false,
+                };
+                if !supported_stage
+                    || proof.continuity.source_sequence != observation.source_sequence
+                    || proof.row_popup_edit_target_semantic()
+                        != Some(observation.target_ref.as_str())
+                    || observation.freshness != SourceFreshness::Verified
+                    || observation.owned_document_proof.is_some()
+                    || !matches!(
+                        observation.execution_domain,
+                        ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                    )
+                {
+                    return Err(
+                        "LIST-04 requires an exact fresh stage-specific row-popup proof".into(),
+                    );
+                }
+                return self.check_dependencies(&observation.dependencies, true);
+            }
             ObservationPurpose::BackgroundAxAction => {
                 if self.config.execution_domain != ExecutionDomain::BackgroundAx
                     || !observation
@@ -1485,7 +2709,9 @@ impl<B: InputBackend> ExecutionCore<B> {
                 return self.check_dependencies(&observation.dependencies, true);
             }
             ObservationPurpose::HeadlessBrowserAction
-            | ObservationPurpose::AppIntegrationAction => {
+            | ObservationPurpose::AppIntegrationAction
+            | ObservationPurpose::OwnedFirstSave
+            | ObservationPurpose::OwnedDocumentOverwrite => {
                 return Err(
                     "this device profile has no headless or integration input backend".into(),
                 );
@@ -1622,6 +2848,259 @@ impl<B: InputBackend> ExecutionCore<B> {
         }
     }
 
+    fn check_owned_first_save_intent(
+        &self,
+        intent: &ActionIntent,
+        grant: &OwnedFirstSaveOneShotGrant,
+        started_ms: Option<u64>,
+    ) -> Result<(), String> {
+        if !self.config.allow_owned_first_save
+            || self.config.execution_domain != ExecutionDomain::ForegroundNative
+            || self.config.browser_scope.is_some()
+        {
+            return Err("typed first-save profile is disabled".into());
+        }
+        grant.validate_at(self.now_ms)?;
+        let request = OwnedFirstSaveExecutionRequest {
+            grant: Box::new(grant.clone()),
+            intent: Box::new(intent.clone()),
+            acked_stop_seq: self.latch.floor(),
+        };
+        request.validate()?;
+        if intent.execution_domain != ExecutionDomain::ForegroundNative
+            || intent.session_epoch != self.session_epoch
+            || intent.surface != self.surface
+        {
+            return Err("first-save intent differs from the trusted device session".into());
+        }
+        if started_ms.is_none() && self.now_ms > intent.latest_start_ms {
+            return Err("latest first-save start deadline missed".into());
+        }
+
+        let permit = self
+            .permits
+            .get(&intent.permit.id)
+            .ok_or("unknown first-save permit")?;
+        self.check_permit(permit, &intent.permit)?;
+        if permit.owned_first_save_intent_id
+            .as_deref()
+            .is_some_and(|admitted| admitted != intent.intent_id)
+        {
+            return Err("first-save permit already admitted another intent".into());
+        }
+
+        let issue = self
+            .observations
+            .get(&intent.evidence_id)
+            .ok_or("unknown first-save Source grant")?;
+        if issue.owned_first_save_grant() != Some(grant)
+            || intent.evidence_id != grant.source_proof.read.snapshot_id.to_string()
+            || permit.evidence_id != intent.evidence_id
+            || permit.task_id != grant.scope.root_task_id.as_str()
+            || permit.task_revision != grant.scope.task_revision
+            || permit.root_epoch != grant.scope.root_epoch
+            || permit.session_epoch != grant.scope.session_epoch
+            || permit.surface != intent.surface
+            || permit.target_ref != intent.target_ref
+            || permit.dependencies != intent.dependencies
+        {
+            return Err("first-save intent does not match its exact grant and permit".into());
+        }
+        self.check_observation(issue, &intent.target_ref)?;
+        let task = self
+            .tasks
+            .get(&intent.task_id)
+            .ok_or("unknown first-save root")?;
+        if !task.active
+            || task.authorized_epoch != self.session_epoch
+            || task.revision != grant.scope.task_revision
+            || task.root_epoch != grant.scope.root_epoch
+        {
+            return Err("first-save task or attempt scope changed".into());
+        }
+        self.check_dependencies(&intent.dependencies, false)?;
+        let end = started_ms
+            .unwrap_or(self.now_ms)
+            .checked_add(intent.duration_ms)
+            .ok_or("first-save command end overflow")?;
+        if end > grant.expires_ms
+            || end > permit.valid_until_ms
+            || end > issue.valid_until_ms()
+            || end > task.deadline_ms
+            || self.lease_until.is_some_and(|until| end > until)
+        {
+            return Err("first-save command end exceeds its grant, permit, root, or lease".into());
+        }
+        Ok(())
+    }
+
+    fn owned_document_overwrite_profile_enabled(&self) -> bool {
+        let required: BTreeSet<_> = OWNED_DOCUMENT_OVERWRITE_DEPENDENCIES.into_iter().collect();
+        self.config.execution_domain == ExecutionDomain::ForegroundNative
+            && self.config.policy == PrimitivePolicy::AtomicOnly
+            && !self.config.require_hit_test
+            && self.config.require_lease
+            && self.config.clock_domain_kind == "wall"
+            && self.config.geometry_dependency == "owned_scope"
+            && !self.config.allow_owned_document_value_setter
+            && !self.config.allow_owned_document_save
+            && !self.config.allow_owned_first_save
+            && self.config.browser_scope.is_none()
+            && self.config.required_dependencies.iter().map(String::as_str).collect::<BTreeSet<_>>()
+                == required
+            && self.config.dependencies.iter().map(String::as_str).collect::<BTreeSet<_>>()
+                == required
+            && self.config.required_dependencies.len() == required.len()
+            && self.config.dependencies.len() == required.len()
+    }
+
+    fn check_owned_document_overwrite_intent(
+        &self,
+        intent: &ActionIntent,
+        grant: &OwnedDocumentOverwriteOneShotGrant,
+        started_ms: Option<u64>,
+    ) -> Result<(), String> {
+        if !self.owned_document_overwrite_profile_enabled() {
+            return Err("typed TextEdit overwrite profile is disabled".into());
+        }
+        grant.validate_at(self.now_ms)?;
+        let request = OwnedDocumentOverwriteExecutionRequest {
+            grant: Box::new(grant.clone()),
+            intent: Box::new(intent.clone()),
+            acked_stop_seq: self.latch.floor(),
+        };
+        request.validate()?;
+        let scope = grant.scope.as_ref();
+        if intent.execution_domain != ExecutionDomain::ForegroundNative
+            || intent.session_epoch != self.session_epoch
+            || intent.surface != self.surface
+            || intent.task_id != scope.root_task_id.as_str()
+            || intent.task_revision != scope.task_revision
+            || intent.root_epoch != scope.root_epoch
+            || intent.attempt_id.as_deref() != Some(scope.attempt_id.as_str())
+            || intent.target_ref != grant.source_proof.binding.as_str()
+            || intent.evidence_id != grant.source_proof.receiver.provenance.snapshot_id.to_string()
+            || intent.owned_document_proof.as_deref() != Some(grant.source_proof.as_ref())
+            || intent.binding_proof.is_some()
+            || intent.binding_fingerprint.is_some()
+        {
+            return Err("overwrite intent differs from its exact Main stage grant".into());
+        }
+        let permit = self
+            .permits
+            .get(&intent.permit.id)
+            .ok_or("unknown overwrite permit")?;
+        self.check_permit(permit, &intent.permit)?;
+        if permit.owned_document_overwrite_intent_id
+            .as_deref()
+            .is_some_and(|admitted| admitted != intent.intent_id)
+        {
+            return Err("overwrite permit already admitted another stage intent".into());
+        }
+        let issue = self
+            .observations
+            .get(&intent.evidence_id)
+            .ok_or("unknown overwrite Source grant")?;
+        if issue.owned_document_overwrite_grant() != Some(grant)
+            || permit.evidence_id != intent.evidence_id
+            || permit.task_id != scope.root_task_id.as_str()
+            || permit.task_revision != scope.task_revision
+            || permit.root_epoch != scope.root_epoch
+            || permit.session_epoch != scope.session_epoch
+            || permit.surface != intent.surface
+            || permit.target_ref != intent.target_ref
+            || permit.dependencies != intent.dependencies
+        {
+            return Err("overwrite intent does not match its exact proof and permit".into());
+        }
+        let task = self
+            .tasks
+            .get(scope.root_task_id.as_str())
+            .ok_or("unknown overwrite Root")?;
+        if !task.active
+            || task.authorized_epoch != self.session_epoch
+            || task.revision != scope.task_revision
+            || task.root_epoch != scope.root_epoch
+        {
+            return Err("overwrite Root or Attempt scope changed".into());
+        }
+        self.check_dependencies(&intent.dependencies, false)?;
+
+        let attempt_key = OwnedDocumentOverwriteAttemptKey::from_scope(scope);
+        let attempt = self
+            .owned_document_overwrite_attempts
+            .get(&attempt_key)
+            .ok_or("overwrite Attempt has no stage-one grant")?;
+        if attempt.fenced || attempt.scope.as_ref() != scope {
+            return Err("overwrite Attempt was stopped or its scope changed".into());
+        }
+        let effect_class = match grant.stage {
+            OwnedDocumentOverwriteStage::EditReceiver => {
+                interaction_contracts::desktop::effect::EffectClass::Destructive
+            }
+            OwnedDocumentOverwriteStage::SaveDocument => {
+                interaction_contracts::desktop::effect::EffectClass::Commit
+            }
+        };
+        if grant.effect_class != effect_class {
+            return Err("overwrite stage has the wrong effect class".into());
+        }
+        match grant.stage {
+            OwnedDocumentOverwriteStage::EditReceiver => {
+                if attempt.edit_receipt.is_some()
+                    || attempt.edit_intent_id.as_deref().is_some_and(|id| id != intent.intent_id)
+                    || attempt.save_intent_id.is_some()
+                    || grant.previous_stage.is_some()
+                {
+                    return Err("EditReceiver stage is duplicated or out of order".into());
+                }
+            }
+            OwnedDocumentOverwriteStage::SaveDocument => {
+                let edit_receipt = attempt
+                    .edit_receipt
+                    .as_ref()
+                    .ok_or("SaveDocument has no known completed EditReceiver receipt")?;
+                let previous = grant
+                    .previous_stage
+                    .as_deref()
+                    .ok_or("SaveDocument lacks its causal edit receipt")?;
+                if attempt.edit_intent_id.as_deref() != Some(edit_receipt.intent_id.as_str())
+                    || attempt.save_intent_id.as_deref().is_some_and(|id| id != intent.intent_id)
+                    || previous.scope.as_ref() != scope
+                    || previous.stage != OwnedDocumentOverwriteStage::EditReceiver
+                    || previous.effect_class
+                        != interaction_contracts::desktop::effect::EffectClass::Destructive
+                    || previous.receipt.as_ref() != edit_receipt
+                    || previous.intent_id != edit_receipt.intent_id
+                    || previous.previous_intent_id.is_some()
+                    || previous.file_version.observed_ms
+                        < edit_receipt.input_end_ms.unwrap_or(u64::MAX)
+                    || grant.source_proof.snapshot_observed_ms
+                        <= edit_receipt.input_end_ms.unwrap_or(u64::MAX)
+                {
+                    return Err("SaveDocument is not causally bound to the completed edit".into());
+                }
+            }
+        }
+        if started_ms.is_none() && self.now_ms > intent.latest_start_ms {
+            return Err("latest overwrite stage start deadline missed".into());
+        }
+        let end = started_ms
+            .unwrap_or(self.now_ms)
+            .checked_add(intent.duration_ms)
+            .ok_or("overwrite stage command end overflow")?;
+        if end > grant.expires_ms
+            || end > grant.source_proof.receiver.provenance.valid_until_ms
+            || end > permit.valid_until_ms
+            || end > issue.valid_until_ms()
+            || end > task.deadline_ms
+            || self.lease_until.is_some_and(|until| end > until)
+        {
+            return Err("overwrite stage command end exceeds its proof, permit, Root or lease".into());
+        }
+        Ok(())
+    }
+
     fn check_browser_intent(
         &self,
         intent: &BrowserActionIntent,
@@ -1675,7 +3154,9 @@ impl<B: InputBackend> ExecutionCore<B> {
             .browser()
             .ok_or("browser permit references native evidence")?;
         if !same_binding_identity(issue, permit_evidence)
-            || permit_browser.binding.checked != issue_browser.binding.checked
+            || !permit_browser
+                .binding
+                .same_observed_value(&issue_browser.binding)
         {
             return Err("browser target or observed state changed after permit admission".into());
         }
@@ -1688,7 +3169,9 @@ impl<B: InputBackend> ExecutionCore<B> {
             .browser()
             .ok_or("browser target has native latest evidence")?;
         if !same_binding_identity(issue, latest)
-            || latest_browser.binding.checked != issue_browser.binding.checked
+            || !latest_browser
+                .binding
+                .same_observed_value(&issue_browser.binding)
         {
             return Err("browser target or checked state changed after evidence admission".into());
         }
@@ -1722,12 +3205,120 @@ impl<B: InputBackend> ExecutionCore<B> {
             .get(&intent.permit.id)
             .ok_or("unknown permit")?;
         self.check_permit(permit, &intent.permit)?;
+        let issue_execution = self
+            .observations
+            .get(&intent.evidence_id)
+            .ok_or("unknown issue evidence")?;
+        let issue = issue_execution
+            .native()
+            .ok_or("native intent references browser issue evidence")?;
+        if issue.purpose == ObservationPurpose::RowViewportScroll {
+            let attempt = row_viewport_scroll_attempt_key(intent)
+                .ok_or("row viewport scroll requires a nonempty attempt identity")?;
+            if self.fenced_row_viewport_scroll_attempts.contains(&attempt) {
+                return Err("row viewport scroll attempt ended unknown or cancelled".into());
+            }
+            let admitted_same_intent =
+                permit.row_viewport_scroll_intent_id.as_deref() == Some(intent.intent_id.as_str());
+            if self
+                .row_viewport_scroll_actions
+                .get(&attempt)
+                .copied()
+                .unwrap_or_default()
+                >= MAX_ROW_VIEWPORT_SCROLL_ACTIONS_PER_ATTEMPT
+                && !admitted_same_intent
+            {
+                return Err(
+                    "row viewport scroll exceeded its 16 wheel action attempt budget".into(),
+                );
+            }
+            let preparation = self
+                .row_viewport_scroll_preparations
+                .get(&attempt)
+                .ok_or("row viewport scroll requires a completed center preparation")?;
+            if !row_viewport_scroll_preparation_matches(preparation, intent, issue) {
+                return Err(
+                    "row viewport scroll requires a newer verified read of the prepared table scope"
+                        .into(),
+                );
+            }
+        } else if issue.purpose == ObservationPurpose::RowViewportScrollPrepare {
+            let attempt = row_viewport_scroll_attempt_key(intent)
+                .ok_or("row viewport preparation requires a nonempty attempt identity")?;
+            if self.fenced_row_viewport_scroll_attempts.contains(&attempt) {
+                return Err("row viewport scroll attempt ended unknown or cancelled".into());
+            }
+            let admitted_same_intent = permit.row_viewport_scroll_prepare_intent_id.as_deref()
+                == Some(intent.intent_id.as_str());
+            if self
+                .row_viewport_scroll_prepared_attempts
+                .contains(&attempt)
+                && !admitted_same_intent
+            {
+                return Err("row viewport scroll attempt already used its one preparation".into());
+            }
+        }
+        let row_popup_open = issue.purpose == ObservationPurpose::RowPopupEditOpen;
+        let row_popup_choice = issue.purpose == ObservationPurpose::RowPopupEditChoice;
+        if row_popup_open || row_popup_choice {
+            let attempt = row_popup_edit_attempt_key(intent)
+                .ok_or("LIST-04 action requires a nonempty active attempt identity")?;
+            if self.fenced_row_popup_edit_attempts.contains(&attempt) {
+                return Err(
+                    "LIST-04 attempt ended unknown, cancelled, stopped, or reconnected".into(),
+                );
+            }
+            let admitted_same_intent =
+                permit.row_popup_edit_intent_id.as_deref() == Some(intent.intent_id.as_str());
+            if row_popup_open {
+                if self.row_popup_edit_open_attempts.contains(&attempt) && !admitted_same_intent {
+                    return Err("LIST-04 attempt already used its single popup open".into());
+                }
+                if self.row_popup_edit_choice_attempts.contains(&attempt) && !admitted_same_intent {
+                    return Err("LIST-04 attempt already used its single popup choice".into());
+                }
+            } else {
+                if self.row_popup_edit_choice_attempts.contains(&attempt) && !admitted_same_intent {
+                    return Err("LIST-04 attempt already used its single popup choice".into());
+                }
+                let opening = self
+                    .row_popup_edit_openings
+                    .get(&attempt)
+                    .ok_or("LIST-04 choice has no completed popup opener in this attempt")?;
+                if !row_popup_edit_choice_matches_opening(opening, intent, issue) {
+                    return Err(
+                        "LIST-04 choice does not match its confirmed opener and a newer same-session read".into(),
+                    );
+                }
+            }
+        }
         if permit
             .row_intent_id
             .as_deref()
             .is_some_and(|admitted| admitted != intent.intent_id)
         {
             return Err("row-selection permit already admitted another intent".into());
+        }
+        if permit
+            .row_viewport_scroll_intent_id
+            .as_deref()
+            .is_some_and(|admitted| admitted != intent.intent_id)
+        {
+            return Err("row viewport scroll permit already admitted another intent".into());
+        }
+        if permit
+            .row_viewport_scroll_prepare_intent_id
+            .as_deref()
+            .is_some_and(|admitted| admitted != intent.intent_id)
+        {
+            return Err("row viewport preparation permit already admitted another intent".into());
+        }
+        if permit
+            .row_popup_edit_intent_id
+            .as_deref()
+            .is_some_and(|admitted| admitted != intent.intent_id)
+        {
+            return Err("LIST-04 popup permit already admitted another intent".into());
         }
         if intent.task_id != permit.task_id
             || intent.task_revision != permit.task_revision
@@ -1760,13 +3351,6 @@ impl<B: InputBackend> ExecutionCore<B> {
             .steps
             .iter()
             .any(|step| step.primitive.is_pointer_class());
-        let issue_execution = self
-            .observations
-            .get(&intent.evidence_id)
-            .ok_or("unknown issue evidence")?;
-        let issue = issue_execution
-            .native()
-            .ok_or("native intent references browser issue evidence")?;
         let permit_execution = self
             .observations
             .get(&permit.evidence_id)
@@ -1776,6 +3360,7 @@ impl<B: InputBackend> ExecutionCore<B> {
             .ok_or("native permit references browser evidence")?;
         let tagged: ExecutionIntent = intent.clone().into();
         tagged.validate_against_observation(issue_execution)?;
+        self.check_row_revisit_intent(intent, issue, permit_evidence)?;
         if permit_evidence.execution_domain != intent.execution_domain {
             return Err("permit evidence execution domain differs from the intent".into());
         }
@@ -1791,6 +3376,45 @@ impl<B: InputBackend> ExecutionCore<B> {
                 "row-selection intent must use the permit's exact evidence and Source proof".into(),
             );
         }
+        if (matches!(
+            issue.purpose,
+            ObservationPurpose::RowViewportScroll | ObservationPurpose::RowViewportScrollPrepare
+        ) || matches!(
+            permit_evidence.purpose,
+            ObservationPurpose::RowViewportScroll | ObservationPurpose::RowViewportScrollPrepare
+        )) && (issue.purpose != permit_evidence.purpose
+            || intent.evidence_id != permit.evidence_id
+            || intent.binding_proof.as_ref() != issue.binding_proof.as_ref()
+            || intent.binding_proof.as_ref() != permit_evidence.binding_proof.as_ref()
+            || issue.source_sequence != permit_evidence.source_sequence
+            || issue.freshness != SourceFreshness::Verified
+            || permit_evidence.freshness != SourceFreshness::Verified)
+        {
+            return Err(
+                "row viewport scroll intent must use the permit's exact fresh evidence and Source proof".into(),
+            );
+        }
+        if (matches!(
+            issue.purpose,
+            ObservationPurpose::RowPopupEditOpen | ObservationPurpose::RowPopupEditChoice
+        ) || matches!(
+            permit_evidence.purpose,
+            ObservationPurpose::RowPopupEditOpen | ObservationPurpose::RowPopupEditChoice
+        )) && (issue.purpose != permit_evidence.purpose
+            || intent.evidence_id != permit.evidence_id
+            || intent.binding_proof.as_ref() != issue.binding_proof.as_ref()
+            || intent.binding_proof.as_ref() != permit_evidence.binding_proof.as_ref()
+            || issue.source_sequence != permit_evidence.source_sequence
+            || issue.freshness != SourceFreshness::Verified
+            || permit_evidence.freshness != SourceFreshness::Verified
+            || issue.owned_document_proof.is_some()
+            || permit_evidence.owned_document_proof.is_some())
+        {
+            return Err(
+                "LIST-04 action must use the permit's exact fresh stage proof and Source read"
+                    .into(),
+            );
+        }
         let table_viewport_scope = intent.binding_proof.as_ref().is_some_and(|proof| {
             matches!(
                 &proof.continuity.scope,
@@ -1801,6 +3425,125 @@ impl<B: InputBackend> ExecutionCore<B> {
             || (issue.purpose == ObservationPurpose::RowSelection && !table_viewport_scope)
         {
             return Err("table viewport proof is restricted to row selection".into());
+        }
+        let table_viewport_scroll_scope =
+            intent.binding_proof.as_ref().is_some_and(|proof| {
+                matches!(
+                    &proof.continuity.scope,
+                    interaction_contracts::desktop::binding::BindingProofScope::TableViewportScroll {
+                        ..
+                    }
+                )
+            });
+        let row_viewport_scroll_purpose = matches!(
+            issue.purpose,
+            ObservationPurpose::RowViewportScroll | ObservationPurpose::RowViewportScrollPrepare
+        );
+        if (table_viewport_scroll_scope && !row_viewport_scroll_purpose)
+            || (row_viewport_scroll_purpose && !table_viewport_scroll_scope)
+        {
+            return Err(
+                "table viewport scroll proof is restricted to its dedicated purpose".into(),
+            );
+        }
+        let row_popup_edit_scope = intent.binding_proof.as_ref().is_some_and(|proof| {
+            matches!(
+                &proof.continuity.scope,
+                BindingProofScope::RowPopupEdit { .. }
+            )
+        });
+        let row_popup_edit_purpose = matches!(
+            issue.purpose,
+            ObservationPurpose::RowPopupEditOpen | ObservationPurpose::RowPopupEditChoice
+        );
+        if row_popup_edit_scope != row_popup_edit_purpose {
+            return Err("LIST-04 row popup proof is restricted to its dedicated purposes".into());
+        }
+        let modal_purpose = matches!(
+            issue.purpose,
+            ObservationPurpose::ModalButton
+                | ObservationPurpose::ModalCategoryOpen
+                | ObservationPurpose::ModalCategoryChoice
+        );
+        let modal_claim = intent.binding_proof.as_ref().is_some_and(|proof| {
+            proof.modal_scope.is_some()
+                || matches!(&proof.continuity.scope, BindingProofScope::ModalV1 { .. })
+                || matches!(&proof.device_context,
+                    interaction_contracts::desktop::binding::DeviceContextWitness::ModalSheetV1 { .. })
+        });
+        if modal_claim != modal_purpose {
+            return Err("MODAL input cannot consume a generic permit".into());
+        }
+        if modal_purpose {
+            let attempt = row_popup_edit_attempt_key(intent)
+                .ok_or("MODAL input needs a nonempty same-root attempt")?;
+            let proof = issue.binding_proof.as_ref().ok_or("MODAL proof missing")?;
+            if permit
+                .modal_intent_id
+                .as_deref()
+                .is_some_and(|id| id != intent.intent_id)
+            {
+                return Err("MODAL permit already admitted another intent".into());
+            }
+            if let Some(state) = self.modal_attempts.get(&attempt) {
+                if state.fenced
+                    || state.static_scope != proof.continuity.scope
+                    || state.target_ref != intent.target_ref
+                {
+                    return Err("MODAL attempt was fenced or its frozen scope changed".into());
+                }
+                let final_matches = state
+                    .final_intent
+                    .as_deref()
+                    .is_none_or(|id| id == intent.intent_id);
+                match issue.purpose {
+                    ObservationPurpose::ModalButton
+                        if state.opener_intent.is_none() && final_matches => {}
+                    ObservationPurpose::ModalCategoryOpen
+                        if state.final_intent.is_none()
+                            && state
+                                .opener_intent
+                                .as_deref()
+                                .is_none_or(|id| id == intent.intent_id) => {}
+                    ObservationPurpose::ModalCategoryChoice if final_matches => {
+                        let opening = state
+                            .opening
+                            .as_ref()
+                            .ok_or("MODAL choice has no known completed opener")?;
+                        let Some(interaction_contracts::desktop::modal::ModalBindingScope::CategoryChoice { context, opened_by })
+                            = proof.modal_scope.as_ref() else { return Err("MODAL choice stage missing".into()); };
+                        if opening.session_epoch != issue.session_epoch
+                            || opening.surface != issue.surface
+                            || issue.source_sequence <= opening.source_sequence
+                            || issue.observed_ms <= opening.input_end_ms
+                            || opened_by.intent_id != opening.intent_id
+                            || opened_by.attempt_id.as_str() != attempt.attempt_id
+                            || opened_by.attempt_deadline_ms != opening.deadline_ms
+                            || !context.opener.same_identity(&opening.anchor)
+                        {
+                            return Err(
+                                "MODAL choice differs from its completed same-attempt opener"
+                                    .into(),
+                            );
+                        }
+                    }
+                    _ => return Err("MODAL attempt already consumed this one-shot stage".into()),
+                }
+            } else if issue.purpose == ObservationPurpose::ModalCategoryChoice {
+                return Err("MODAL choice cannot precede a known opener".into());
+            }
+            if issue != permit_evidence
+                || issue.purpose != permit_evidence.purpose
+                || intent.evidence_id != permit.evidence_id
+                || intent.binding_proof != issue.binding_proof
+                || intent.attempt_id.as_deref().is_none_or(str::is_empty)
+                || intent.owned_document_proof.is_some()
+                || issue.owned_document_proof.is_some()
+            {
+                return Err("MODAL input requires the permit's exact same-read proof".into());
+            }
+            intent.validate_against_observation(issue)?;
+            intent.validate_against_observation(permit_evidence)?;
         }
         let single = match intent.steps.as_slice() {
             [step] if step.offset_ms == 0 => Some(&step.primitive),
@@ -1817,6 +3560,22 @@ impl<B: InputBackend> ExecutionCore<B> {
         use interaction_contracts::desktop::binding::MenuBindingScope;
         use interaction_contracts::desktop::primitive::AxActionKind;
         let purpose_authorizes = match issue.purpose {
+            ObservationPurpose::ModalButton | ObservationPurpose::ModalCategoryOpen
+            | ObservationPurpose::ModalCategoryChoice => {
+                scope.is_none() && focus_scope.is_none()
+                    && intent.binding_proof.as_ref().is_some_and(|proof| match issue.purpose {
+                        ObservationPurpose::ModalButton => proof.supports_modal_button(),
+                        ObservationPurpose::ModalCategoryOpen => proof.supports_modal_category_open(),
+                        ObservationPurpose::ModalCategoryChoice => proof.supports_modal_category_choice(),
+                        _ => false,
+                    })
+                    && match issue.purpose {
+                        ObservationPurpose::ModalCategoryOpen => matches!(single,
+                            Some(Primitive::AxAction { action: AxActionKind::ShowMenu })),
+                        _ => matches!(single,
+                            Some(Primitive::AxAction { action: AxActionKind::Press })),
+                    }
+            }
             ObservationPurpose::TargetInput => {
                 intent.owned_document_proof.is_none()
                     && focus_scope.is_none()
@@ -1861,6 +3620,12 @@ impl<B: InputBackend> ExecutionCore<B> {
                         if key == focus.key.canonical_name()
                         && *modifiers == interaction_contracts::desktop::primitive::Modifiers::default()))
             }
+            ObservationPurpose::RowRevisitNavigation => {
+                scope.is_none() && focus_scope.is_none()
+                    && intent.owned_document_proof.is_none()
+                    && issue.owned_document_proof.is_none()
+                    && matches!(single, Some(Primitive::AxAction { action: AxActionKind::Press }))
+            }
             ObservationPurpose::RowSelection => {
                 scope.is_none()
                     && focus_scope.is_none()
@@ -1878,6 +3643,231 @@ impl<B: InputBackend> ExecutionCore<B> {
                         single,
                         Some(Primitive::AxAction {
                             action: AxActionKind::SetSelectedTrue
+                        })
+                    )
+            }
+            ObservationPurpose::RowViewportScroll => {
+                scope.is_none()
+                    && focus_scope.is_none()
+                    && intent.owned_document_proof.is_none()
+                    && issue.owned_document_proof.is_none()
+                    && permit_evidence.owned_document_proof.is_none()
+                    && issue.source_sequence == permit_evidence.source_sequence
+                    && issue
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.supports_row_viewport_scroll())
+                    && permit_evidence
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.supports_row_viewport_scroll())
+                    && intent
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.supports_row_viewport_scroll())
+                    && intent.attempt_id.as_deref().is_some_and(|attempt| !attempt.is_empty())
+                    && matches!(
+                        intent.target_ref.as_str(),
+                        "scroll-archive" | "scroll-archive-zh"
+                    )
+                    && intent.task_revision > 0
+                    && intent.root_epoch == permit.root_epoch
+                    && intent.task_revision == permit.task_revision
+                    && intent.task_id == permit.task_id
+                    && intent.session_epoch == permit.session_epoch
+                    && issue.session_epoch == permit_evidence.session_epoch
+                    && issue.surface == permit_evidence.surface
+                    && issue.target_ref == permit.target_ref
+                    && permit_evidence.target_ref == permit.target_ref
+                    && issue.dependencies == permit.dependencies
+                    && permit_evidence.dependencies == permit.dependencies
+                    && issue.binding_proof == permit_evidence.binding_proof
+                    && intent.binding_proof == issue.binding_proof
+                    && issue.freshness == SourceFreshness::Verified
+                    && permit_evidence.freshness == SourceFreshness::Verified
+                    && intent.execution_domain == issue.execution_domain
+                    && issue.execution_domain == permit_evidence.execution_domain
+                    && matches!(
+                        intent.execution_domain,
+                        ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                    )
+                    && matches!(
+                        single,
+                        Some(Primitive::Scroll { dx: 0, dy }) if (-120..=-1).contains(dy)
+                    )
+            }
+            ObservationPurpose::RowViewportScrollPrepare => {
+                let exact_center = issue
+                    .binding_proof
+                    .as_ref()
+                    .and_then(BindingProof::row_viewport_scroll_prepare_point)
+                    .is_some_and(|(expected_x, expected_y)| {
+                        matches!(
+                            single,
+                            Some(Primitive::PointerPosition { x, y })
+                                if (*x, *y) == (expected_x, expected_y)
+                        )
+                    });
+                scope.is_none()
+                    && focus_scope.is_none()
+                    && intent.owned_document_proof.is_none()
+                    && issue.owned_document_proof.is_none()
+                    && permit_evidence.owned_document_proof.is_none()
+                    && issue.source_sequence == permit_evidence.source_sequence
+                    && issue
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.supports_row_viewport_scroll())
+                    && permit_evidence
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.supports_row_viewport_scroll())
+                    && intent
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.supports_row_viewport_scroll())
+                    && intent.attempt_id.as_deref().is_some_and(|attempt| !attempt.is_empty())
+                    && issue
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| {
+                            proof.row_viewport_scroll_target_semantic()
+                                == Some(intent.target_ref.as_str())
+                        })
+                    && exact_center
+                    && intent.task_revision > 0
+                    && intent.root_epoch == permit.root_epoch
+                    && intent.task_revision == permit.task_revision
+                    && intent.task_id == permit.task_id
+                    && intent.session_epoch == permit.session_epoch
+                    && issue.session_epoch == permit_evidence.session_epoch
+                    && issue.surface == permit_evidence.surface
+                    && issue.target_ref == permit.target_ref
+                    && permit_evidence.target_ref == permit.target_ref
+                    && issue.dependencies == permit.dependencies
+                    && permit_evidence.dependencies == permit.dependencies
+                    && issue.binding_proof == permit_evidence.binding_proof
+                    && intent.binding_proof == issue.binding_proof
+                    && issue.freshness == SourceFreshness::Verified
+                    && permit_evidence.freshness == SourceFreshness::Verified
+                    && intent.execution_domain == issue.execution_domain
+                    && issue.execution_domain == permit_evidence.execution_domain
+                    && matches!(
+                        intent.execution_domain,
+                        ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                    )
+            }
+            ObservationPurpose::RowPopupEditOpen => {
+                scope.is_none()
+                    && focus_scope.is_none()
+                    && intent.owned_document_proof.is_none()
+                    && issue.owned_document_proof.is_none()
+                    && permit_evidence.owned_document_proof.is_none()
+                    && issue
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.supports_row_popup_edit_open())
+                    && permit_evidence
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.supports_row_popup_edit_open())
+                    && intent
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.supports_row_popup_edit_open())
+                    && intent.attempt_id.as_deref().is_some_and(|attempt| !attempt.is_empty())
+                    && issue
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| {
+                            proof.row_popup_edit_target_semantic()
+                                == Some(intent.target_ref.as_str())
+                        })
+                    && intent.task_revision > 0
+                    && intent.root_epoch == permit.root_epoch
+                    && intent.task_revision == permit.task_revision
+                    && intent.task_id == permit.task_id
+                    && intent.session_epoch == permit.session_epoch
+                    && issue.session_epoch == permit_evidence.session_epoch
+                    && issue.surface == permit_evidence.surface
+                    && issue.target_ref == permit.target_ref
+                    && permit_evidence.target_ref == permit.target_ref
+                    && issue.dependencies == permit.dependencies
+                    && permit_evidence.dependencies == permit.dependencies
+                    && issue.binding_proof == permit_evidence.binding_proof
+                    && intent.binding_proof == issue.binding_proof
+                    && issue.source_sequence == permit_evidence.source_sequence
+                    && issue.freshness == SourceFreshness::Verified
+                    && permit_evidence.freshness == SourceFreshness::Verified
+                    && intent.execution_domain == issue.execution_domain
+                    && issue.execution_domain == permit_evidence.execution_domain
+                    && matches!(
+                        intent.execution_domain,
+                        ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                    )
+                    && matches!(
+                        single,
+                        Some(Primitive::AxAction {
+                            action: AxActionKind::ShowMenu
+                        })
+                    )
+            }
+            ObservationPurpose::RowPopupEditChoice => {
+                let matches_opening = row_popup_edit_attempt_key(intent)
+                    .and_then(|attempt| self.row_popup_edit_openings.get(&attempt))
+                    .is_some_and(|opening| row_popup_edit_choice_matches_opening(opening, intent, issue));
+                scope.is_none()
+                    && focus_scope.is_none()
+                    && intent.owned_document_proof.is_none()
+                    && issue.owned_document_proof.is_none()
+                    && permit_evidence.owned_document_proof.is_none()
+                    && issue
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.supports_row_popup_edit_choice())
+                    && permit_evidence
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.supports_row_popup_edit_choice())
+                    && intent
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.supports_row_popup_edit_choice())
+                    && intent.attempt_id.as_deref().is_some_and(|attempt| !attempt.is_empty())
+                    && issue
+                        .binding_proof
+                        .as_ref()
+                        .is_some_and(|proof| {
+                            proof.row_popup_edit_target_semantic()
+                                == Some(intent.target_ref.as_str())
+                        })
+                    && matches_opening
+                    && intent.task_revision > 0
+                    && intent.root_epoch == permit.root_epoch
+                    && intent.task_revision == permit.task_revision
+                    && intent.task_id == permit.task_id
+                    && intent.session_epoch == permit.session_epoch
+                    && issue.session_epoch == permit_evidence.session_epoch
+                    && issue.surface == permit_evidence.surface
+                    && issue.target_ref == permit.target_ref
+                    && permit_evidence.target_ref == permit.target_ref
+                    && issue.dependencies == permit.dependencies
+                    && permit_evidence.dependencies == permit.dependencies
+                    && issue.binding_proof == permit_evidence.binding_proof
+                    && intent.binding_proof == issue.binding_proof
+                    && issue.source_sequence == permit_evidence.source_sequence
+                    && issue.freshness == SourceFreshness::Verified
+                    && permit_evidence.freshness == SourceFreshness::Verified
+                    && intent.execution_domain == issue.execution_domain
+                    && issue.execution_domain == permit_evidence.execution_domain
+                    && matches!(
+                        intent.execution_domain,
+                        ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                    )
+                    && matches!(
+                        single,
+                        Some(Primitive::AxAction {
+                            action: AxActionKind::Press
                         })
                     )
             }
@@ -1904,7 +3894,10 @@ impl<B: InputBackend> ExecutionCore<B> {
                         .is_some_and(|proof| proof.supports_background_ax_press())
                     && matches!(single, Some(Primitive::AxAction { action: AxActionKind::Press }))
             }
-            ObservationPurpose::HeadlessBrowserAction | ObservationPurpose::AppIntegrationAction => false,
+            ObservationPurpose::HeadlessBrowserAction
+            | ObservationPurpose::AppIntegrationAction
+            | ObservationPurpose::OwnedFirstSave
+            | ObservationPurpose::OwnedDocumentOverwrite => false,
         };
         if !purpose_authorizes {
             return Err("observation purpose, menu scope and primitive differ".into());
@@ -2071,6 +4064,15 @@ impl<B: InputBackend> ExecutionCore<B> {
             && !self.lease_lost
         {
             self.lease_lost = true;
+            self.fenced_row_popup_edit_attempts.extend(
+                self.row_popup_edit_open_attempts
+                    .iter()
+                    .chain(self.row_popup_edit_choice_attempts.iter())
+                    .cloned(),
+            );
+            for state in self.modal_attempts.values_mut() {
+                state.fenced = true;
+            }
             self.push_event(CoreEvent::LeaseLost);
         }
         let invalid: Vec<(String, String)> = self
@@ -2096,7 +4098,12 @@ impl<B: InputBackend> ExecutionCore<B> {
                 )
             })
             .filter_map(|(key, record)| {
-                self.check_intent(&record.intent, record.started_ms)
+                self.check_record_intent(
+                    &record.intent,
+                    record.owned_first_save_grant.as_deref(),
+                    record.owned_document_overwrite_grant.as_deref(),
+                    record.started_ms,
+                )
                     .err()
                     .map(|reason| (key.clone(), reason))
             })
@@ -2156,6 +4163,53 @@ impl<B: InputBackend> ExecutionCore<B> {
             return;
         }
         let permit_id = record.intent.permit().id.clone();
+        let fenced_row_viewport_scroll_attempt =
+            if matches!(status, ReceiptStatus::Unknown | ReceiptStatus::Cancelled)
+                && self
+                    .observations
+                    .get(record.intent.evidence_id())
+                    .and_then(ExecutionObservation::native)
+                    .is_some_and(|evidence| {
+                        matches!(
+                            evidence.purpose,
+                            ObservationPurpose::RowViewportScroll
+                                | ObservationPurpose::RowViewportScrollPrepare
+                        )
+                    })
+            {
+                record
+                    .intent
+                    .native()
+                    .and_then(row_viewport_scroll_attempt_key)
+            } else {
+                None
+            };
+        if let Some(attempt) = fenced_row_viewport_scroll_attempt {
+            self.fenced_row_viewport_scroll_attempts.insert(attempt);
+        }
+        let fenced_row_popup_edit_attempt =
+            if matches!(status, ReceiptStatus::Unknown | ReceiptStatus::Cancelled) {
+                self.records.get(key).and_then(|record| {
+                    let native = record.intent.native()?;
+                    let purpose = self
+                        .observations
+                        .get(record.intent.evidence_id())
+                        .and_then(ExecutionObservation::native)?
+                        .purpose;
+                    matches!(
+                        purpose,
+                        ObservationPurpose::RowPopupEditOpen
+                            | ObservationPurpose::RowPopupEditChoice
+                    )
+                    .then(|| row_popup_edit_attempt_key(native))
+                    .flatten()
+                })
+            } else {
+                None
+            };
+        if let Some(attempt) = fenced_row_popup_edit_attempt {
+            self.fenced_row_popup_edit_attempts.insert(attempt);
+        }
         if let Some(pending) = self.in_flight.as_mut().filter(|p| &p.key == key) {
             // The backend may have entered its commit gate already. Stop and
             // cancellation cannot make that definitely unsubmitted.
@@ -2167,6 +4221,7 @@ impl<B: InputBackend> ExecutionCore<B> {
             record.receipt.at_ms = self.now_ms;
             let receipt = record.receipt.clone();
             self.push_event(CoreEvent::ReceiptChanged(receipt));
+            self.update_owned_document_overwrite_attempt(key);
             self.queue.retain(|queued| queued != key);
             self.active = None;
             self.invalidate_permit(&permit_id, "pending attempt cancelled", code);
@@ -2177,6 +4232,34 @@ impl<B: InputBackend> ExecutionCore<B> {
             return;
         }
         let release_ok = self.cleanup(key);
+        if !release_ok
+            && let Some(attempt) = self.records.get(key).and_then(|record| {
+                let native = record.intent.native()?;
+                let purpose = self
+                    .observations
+                    .get(record.intent.evidence_id())
+                    .and_then(ExecutionObservation::native)?
+                    .purpose;
+                matches!(
+                    purpose,
+                    ObservationPurpose::RowPopupEditOpen | ObservationPurpose::RowPopupEditChoice
+                )
+                .then(|| row_popup_edit_attempt_key(native))
+                .flatten()
+            })
+        {
+            self.fenced_row_popup_edit_attempts.insert(attempt);
+        }
+        if (!release_ok || status != ReceiptStatus::Completed)
+            && let Some(attempt) = self
+                .records
+                .get(key)
+                .and_then(|record| record.intent.native())
+                .and_then(row_popup_edit_attempt_key)
+            && let Some(state) = self.modal_attempts.get_mut(&attempt)
+        {
+            state.fenced = true;
+        }
         if let Some(record) = self.records.get_mut(key) {
             record.receipt.status = if release_ok {
                 status
@@ -2197,6 +4280,123 @@ impl<B: InputBackend> ExecutionCore<B> {
             let receipt = record.receipt.clone();
             self.push_event(CoreEvent::ReceiptChanged(receipt));
         }
+        self.update_owned_document_overwrite_attempt(key);
+        if release_ok && status == ReceiptStatus::Completed {
+            let modal_opening = self.records.get(key).and_then(|record| {
+                let native = record.intent.native()?;
+                let issue = self
+                    .observations
+                    .get(record.intent.evidence_id())?
+                    .native()?;
+                if issue.purpose != ObservationPurpose::ModalCategoryOpen {
+                    return None;
+                }
+                let proof = issue.binding_proof.as_ref()?;
+                let Some(
+                    interaction_contracts::desktop::modal::ModalBindingScope::CategoryOpener {
+                        anchor,
+                        attempt_deadline_ms,
+                    },
+                ) = proof.modal_scope.as_ref()
+                else {
+                    return None;
+                };
+                Some((
+                    row_popup_edit_attempt_key(native)?,
+                    ModalOpening {
+                        session_epoch: issue.session_epoch,
+                        surface: issue.surface.clone(),
+                        source_sequence: issue.source_sequence,
+                        input_end_ms: record.receipt.input_end_ms?,
+                        intent_id: native.intent_id.clone(),
+                        deadline_ms: *attempt_deadline_ms,
+                        anchor: anchor.as_ref().clone(),
+                    },
+                ))
+            });
+            if let Some((attempt, opening)) = modal_opening
+                && let Some(state) = self.modal_attempts.get_mut(&attempt)
+                && !state.fenced
+                && state.opener_intent.as_deref() == Some(opening.intent_id.as_str())
+            {
+                state.opening = Some(opening);
+            }
+            let preparation = self.records.get(key).and_then(|record| {
+                let native = record.intent.native()?;
+                let issue = self
+                    .observations
+                    .get(record.intent.evidence_id())?
+                    .native()?;
+                if issue.purpose != ObservationPurpose::RowViewportScrollPrepare {
+                    return None;
+                }
+                let attempt = row_viewport_scroll_attempt_key(native)?;
+                let proof = issue.binding_proof.as_ref()?;
+                let target = match &proof.continuity.scope {
+                    BindingProofScope::TableViewportScroll { target, .. } => target.clone(),
+                    _ => return None,
+                };
+                if proof.row_viewport_scroll_target_semantic() != Some(native.target_ref.as_str()) {
+                    return None;
+                }
+                Some((
+                    attempt,
+                    RowViewportScrollPreparation {
+                        session_epoch: issue.session_epoch,
+                        source_sequence: issue.source_sequence,
+                        input_end_ms: record.receipt.input_end_ms?,
+                        target_ref: native.target_ref.clone(),
+                        target,
+                        app: proof.fingerprint.app.clone(),
+                        app_pid: proof.fingerprint.app_pid,
+                        window_id: proof.fingerprint.window_id.clone(),
+                        execution_domain: issue.execution_domain,
+                    },
+                ))
+            });
+            if let Some((attempt, preparation)) = preparation {
+                self.row_viewport_scroll_preparations
+                    .entry(attempt)
+                    .or_insert(preparation);
+            }
+            let row_popup_opening = self.records.get(key).and_then(|record| {
+                let native = record.intent.native()?;
+                let issue = self
+                    .observations
+                    .get(record.intent.evidence_id())?
+                    .native()?;
+                if issue.purpose != ObservationPurpose::RowPopupEditOpen {
+                    return None;
+                }
+                let attempt = row_popup_edit_attempt_key(native)?;
+                let proof = issue.binding_proof.as_ref()?;
+                let Some(RowPopupBindingScope::Opener {
+                    anchor,
+                    attempt_deadline_ms,
+                }) = proof.row_popup_scope.as_ref()
+                else {
+                    return None;
+                };
+                Some((
+                    attempt,
+                    RowPopupEditOpening {
+                        session_epoch: issue.session_epoch,
+                        surface: issue.surface.clone(),
+                        source_sequence: issue.source_sequence,
+                        input_end_ms: record.receipt.input_end_ms?,
+                        intent_id: native.intent_id.clone(),
+                        deadline_ms: *attempt_deadline_ms,
+                        target_ref: native.target_ref.clone(),
+                        execution_domain: issue.execution_domain,
+                        static_scope: proof.continuity.scope.clone(),
+                        anchor: anchor.as_ref().clone(),
+                    },
+                ))
+            });
+            if let Some((attempt, opening)) = row_popup_opening {
+                self.row_popup_edit_openings.insert(attempt, opening);
+            }
+        }
         self.queue.retain(|queued| queued != key);
         if self.active.as_ref() == Some(key) {
             self.active = None;
@@ -2214,6 +4414,61 @@ impl<B: InputBackend> ExecutionCore<B> {
                 "attempt ended without confirmed normal completion",
                 None,
             );
+        }
+    }
+
+    fn update_owned_document_overwrite_attempt(&mut self, key: &Key) {
+        let Some(record) = self.records.get(key) else {
+            return;
+        };
+        let Some(grant) = record.owned_document_overwrite_grant.as_deref() else {
+            return;
+        };
+        let scope = grant.scope.as_ref().clone();
+        let stage = grant.stage;
+        let receipt = record.receipt.clone();
+        let attempt_key = OwnedDocumentOverwriteAttemptKey::from_scope(&scope);
+        let Some(attempt) = self
+            .owned_document_overwrite_attempts
+            .get_mut(&attempt_key)
+        else {
+            return;
+        };
+        if attempt.scope.as_ref() != &scope || attempt.fenced {
+            attempt.fenced = true;
+            return;
+        }
+        if receipt.status != ReceiptStatus::Completed
+            || !matches!(receipt.release_status, ReleaseStatus::NotNeeded | ReleaseStatus::Released)
+        {
+            // Includes Unknown, cancellation, refusal and release failure.
+            // A destructive stage can never be retried after uncertain input.
+            attempt.fenced = true;
+            return;
+        }
+        match stage {
+            OwnedDocumentOverwriteStage::EditReceiver => {
+                if attempt.edit_intent_id.as_deref() != Some(receipt.intent_id.as_str())
+                    || attempt.edit_receipt.is_some()
+                    || receipt.input_end_ms.is_none()
+                    || receipt.submitted.len() != 1
+                {
+                    attempt.fenced = true;
+                } else {
+                    attempt.edit_receipt = Some(receipt);
+                }
+            }
+            OwnedDocumentOverwriteStage::SaveDocument => {
+                if attempt.save_intent_id.as_deref() != Some(receipt.intent_id.as_str())
+                    || attempt.edit_receipt.is_none()
+                    || receipt.input_end_ms.is_none()
+                    || receipt.submitted.len() != 1
+                {
+                    attempt.fenced = true;
+                } else {
+                    attempt.fenced = true;
+                }
+            }
         }
     }
 
@@ -2301,11 +4556,19 @@ impl<B: InputBackend> ExecutionCore<B> {
             if start + offset_ms > self.now_ms {
                 return;
             }
-            if let Err(reason) = self.check_intent(&record.intent, Some(start)) {
+            if let Err(reason) = self.check_record_intent(
+                &record.intent,
+                record.owned_first_save_grant.as_deref(),
+                record.owned_document_overwrite_grant.as_deref(),
+                Some(start),
+            ) {
                 self.finish(&key, ReceiptStatus::Cancelled, reason, None);
                 return;
             }
             let intent = self.records[&key].intent.clone();
+            let owned_first_save_grant = self.records[&key].owned_first_save_grant.clone();
+            let owned_document_overwrite_grant =
+                self.records[&key].owned_document_overwrite_grant.clone();
             let permit = self.permits[&intent.permit().id].clone();
             let evidence = self.observations[&permit.evidence_id].clone();
             let command_end_ms = start + intent.duration_ms();
@@ -2332,6 +4595,35 @@ impl<B: InputBackend> ExecutionCore<B> {
                         );
                         return;
                     };
+                    if let Some(grant) = owned_document_overwrite_grant.as_deref() {
+                        let context = OwnedDocumentOverwriteSubmitContext {
+                            intent: native_intent,
+                            grant,
+                            permit: permit.reference.clone(),
+                            stop_seq,
+                            valid_until_ms,
+                            command_end_ms,
+                        };
+                        self.ledger.track_down(&key, primitive);
+                        native_tracked = true;
+                        self.backend.submit_owned_document_overwrite(
+                            self.now_ms,
+                            primitive,
+                            &context,
+                        )
+                    } else if let Some(grant) = owned_first_save_grant.as_deref() {
+                        let context = OwnedFirstSaveSubmitContext {
+                            intent: native_intent,
+                            grant,
+                            permit: permit.reference.clone(),
+                            stop_seq,
+                            valid_until_ms,
+                            command_end_ms,
+                        };
+                        self.ledger.track_down(&key, primitive);
+                        native_tracked = true;
+                        self.backend.submit_owned_first_save(self.now_ms, primitive, &context)
+                    } else {
                     let Some(native_evidence) = evidence.native() else {
                         self.reject_step(
                             &key,
@@ -2363,6 +4655,7 @@ impl<B: InputBackend> ExecutionCore<B> {
                     self.ledger.track_down(&key, primitive);
                     native_tracked = true;
                     self.backend.submit(self.now_ms, primitive, &context)
+                    }
                 }
                 PendingAction::Browser(browser_action) => {
                     let Some(browser_intent) = intent.browser() else {
@@ -2768,6 +5061,19 @@ impl<B: InputBackend> ExecutionCore<B> {
 /// Evidence refreshes may advance provenance, but may never swap a permit's
 /// instance (even if its digest is identical) or roll back environment state.
 fn binding_revision_rolled_back(old: &ExecutionObservation, new: &ExecutionObservation) -> bool {
+    if let (
+        Some(previous),
+        Some(next),
+    ) = (old.owned_first_save_grant(), new.owned_first_save_grant())
+    {
+        return previous.scope == next.scope
+            && previous.stage == next.stage
+            && previous.source_proof.read.source_session_id
+                == next.source_proof.read.source_session_id
+            && previous.source_proof.read.identity_boundary
+                == next.source_proof.read.identity_boundary
+            && next.source_proof.read.source_sequence < previous.source_proof.read.source_sequence;
+    }
     match (old.native(), new.native()) {
         (Some(old), Some(new)) => {
             old.binding_proof
@@ -2811,26 +5117,51 @@ fn observation_target_key(observation: &ExecutionObservation) -> String {
             format!("native:{}", observation.target_ref)
         }
         ExecutionObservation::Browser { observation } => format!(
-            "browser:{}:{}:{}",
+            "browser:{}:{}:{}:{}",
             observation.scope.scope_id,
             observation.scope.generation,
-            observation.binding.target_context_hash
+            observation.binding.target_context_hash(),
+            observation.binding.target_key(),
+        ),
+        ExecutionObservation::OwnedFirstSave { grant, .. } => format!(
+            "owned-first-save:{}:{}:{}:{}:{}",
+            grant.scope.root_task_id.as_str(),
+            grant.scope.task_revision,
+            grant.scope.root_epoch,
+            grant.scope.attempt_id.as_str(),
+            grant.stage.target_ref(),
+        ),
+        ExecutionObservation::OwnedDocumentOverwrite { grant, .. } => format!(
+            "owned-document-overwrite:{}:{}:{}:{}:{:?}",
+            grant.scope.root_task_id.as_str(),
+            grant.scope.task_revision,
+            grant.scope.root_epoch,
+            grant.scope.attempt_id.as_str(),
+            grant.stage,
         ),
     }
 }
 
 fn same_binding_identity(old: &ExecutionObservation, new: &ExecutionObservation) -> bool {
+    if let (Some(previous), Some(next)) =
+        (old.owned_first_save_grant(), new.owned_first_save_grant())
+    {
+        return previous == next;
+    }
+    if let (Some(previous), Some(next)) = (
+        old.owned_document_overwrite_grant(),
+        new.owned_document_overwrite_grant(),
+    ) {
+        return previous.scope == next.scope
+            && previous.stage == next.stage
+            && previous.source_proof.same_instance(&next.source_proof);
+    }
     match (old.native(), new.native()) {
         (Some(old), Some(new)) => same_native_binding_identity(old, new),
         (None, None) => old.browser().zip(new.browser()).is_some_and(|(old, new)| {
             old.scope == new.scope
                 && old.surface == new.surface
-                && old.binding.context == new.binding.context
-                && old.binding.target_context_hash == new.binding.target_context_hash
-                && old.binding.ax_node_id == new.binding.ax_node_id
-                && old.binding.backend_dom_node_id == new.binding.backend_dom_node_id
-                && old.binding.role == new.binding.role
-                && old.binding.name == new.binding.name
+                && old.binding.same_target(&new.binding)
                 && new.environment_revision >= old.environment_revision
         }),
         _ => false,
@@ -2857,6 +5188,15 @@ fn same_native_binding_identity(old: &Observation, new: &Observation) -> bool {
                 a.same_instance(b) && b.environment_revision >= a.environment_revision
             }),
         ObservationPurpose::RowSelection => same_row_binding_identity(old, new),
+        ObservationPurpose::RowViewportScroll => {
+            same_row_viewport_scroll_binding_identity(old, new)
+        }
+        ObservationPurpose::RowViewportScrollPrepare => {
+            same_row_viewport_scroll_binding_identity(old, new)
+        }
+        ObservationPurpose::RowPopupEditOpen | ObservationPurpose::RowPopupEditChoice => {
+            same_row_popup_edit_binding_identity(old, new)
+        }
         _ => match (&old.binding_proof, &new.binding_proof) {
             (None, None) => true,
             (Some(a), Some(b)) => {
@@ -2879,6 +5219,214 @@ fn row_read_key(observation: &Observation) -> Option<RowReadKey> {
         snapshot_id: proof.snapshot_id.as_str().to_owned(),
         source_sequence: proof.continuity.source_sequence,
     })
+}
+
+fn row_viewport_scroll_read_key(observation: &Observation) -> Option<RowReadKey> {
+    if observation.purpose != ObservationPurpose::RowViewportScroll {
+        return None;
+    }
+    let proof = observation.binding_proof.as_ref()?;
+    if !proof.supports_row_viewport_scroll()
+        || proof.continuity.source_sequence != observation.source_sequence
+        || !matches!(
+            observation.target_ref.as_str(),
+            "scroll-archive" | "scroll-archive-zh"
+        )
+    {
+        return None;
+    }
+    Some(RowReadKey {
+        session_epoch: observation.session_epoch,
+        surface_id: observation.surface.id.clone(),
+        surface_epoch: observation.surface.epoch,
+        snapshot_id: proof.snapshot_id.as_str().to_owned(),
+        source_sequence: proof.continuity.source_sequence,
+    })
+}
+
+fn row_viewport_scroll_prepare_read_key(observation: &Observation) -> Option<RowReadKey> {
+    if observation.purpose != ObservationPurpose::RowViewportScrollPrepare {
+        return None;
+    }
+    let proof = observation.binding_proof.as_ref()?;
+    if !proof.supports_row_viewport_scroll()
+        || proof.continuity.source_sequence != observation.source_sequence
+        || proof.row_viewport_scroll_target_semantic() != Some(observation.target_ref.as_str())
+    {
+        return None;
+    }
+    Some(RowReadKey {
+        session_epoch: observation.session_epoch,
+        surface_id: observation.surface.id.clone(),
+        surface_epoch: observation.surface.epoch,
+        snapshot_id: proof.snapshot_id.as_str().to_owned(),
+        source_sequence: proof.continuity.source_sequence,
+    })
+}
+
+fn row_popup_edit_read_key(observation: &Observation) -> Option<(bool, RowReadKey)> {
+    let opening = observation.purpose == ObservationPurpose::RowPopupEditOpen;
+    if !opening && observation.purpose != ObservationPurpose::RowPopupEditChoice {
+        return None;
+    }
+    let proof = observation.binding_proof.as_ref()?;
+    let supported = if opening {
+        proof.supports_row_popup_edit_open()
+    } else {
+        proof.supports_row_popup_edit_choice()
+    };
+    if !supported
+        || proof.continuity.source_sequence != observation.source_sequence
+        || proof.row_popup_edit_target_semantic() != Some(observation.target_ref.as_str())
+        || observation.freshness != SourceFreshness::Verified
+    {
+        return None;
+    }
+    Some((
+        opening,
+        RowReadKey {
+            session_epoch: observation.session_epoch,
+            surface_id: observation.surface.id.clone(),
+            surface_epoch: observation.surface.epoch,
+            snapshot_id: proof.snapshot_id.as_str().to_owned(),
+            source_sequence: proof.continuity.source_sequence,
+        },
+    ))
+}
+
+fn row_viewport_scroll_attempt_key(intent: &ActionIntent) -> Option<RowViewportScrollAttemptKey> {
+    let attempt_id = intent.attempt_id.as_deref()?;
+    (!attempt_id.is_empty()).then(|| RowViewportScrollAttemptKey {
+        task_id: intent.task_id.clone(),
+        task_revision: intent.task_revision,
+        root_epoch: intent.root_epoch,
+        attempt_id: attempt_id.to_owned(),
+    })
+}
+
+fn is_modal_purpose(purpose: ObservationPurpose) -> bool {
+    matches!(
+        purpose,
+        ObservationPurpose::ModalButton
+            | ObservationPurpose::ModalCategoryOpen
+            | ObservationPurpose::ModalCategoryChoice
+    )
+}
+
+fn row_popup_edit_attempt_key(intent: &ActionIntent) -> Option<RowPopupEditAttemptKey> {
+    let attempt_id = intent.attempt_id.as_deref()?;
+    (!attempt_id.is_empty()).then(|| RowPopupEditAttemptKey {
+        task_id: intent.task_id.clone(),
+        task_revision: intent.task_revision,
+        root_epoch: intent.root_epoch,
+        attempt_id: attempt_id.to_owned(),
+    })
+}
+
+fn same_row_popup_edit_binding_identity(old: &Observation, new: &Observation) -> bool {
+    let Some((a, b)) = old.binding_proof.as_ref().zip(new.binding_proof.as_ref()) else {
+        return false;
+    };
+    old.purpose == new.purpose
+        && old.source_sequence == new.source_sequence
+        && old.observed_ms == new.observed_ms
+        && old.clock_domain == new.clock_domain
+        && old.session_epoch == new.session_epoch
+        && old.surface == new.surface
+        && old.target_ref == new.target_ref
+        && old.dependencies == new.dependencies
+        && a == b
+        && row_popup_edit_read_key(old).is_some()
+        && row_popup_edit_read_key(new).is_some()
+}
+
+fn row_popup_edit_choice_matches_opening(
+    opening: &RowPopupEditOpening,
+    intent: &ActionIntent,
+    observation: &Observation,
+) -> bool {
+    let Some(attempt) = row_popup_edit_attempt_key(intent) else {
+        return false;
+    };
+    let Some(proof) = observation.binding_proof.as_ref() else {
+        return false;
+    };
+    let Some(RowPopupBindingScope::Item { context, opened_by }) = proof.row_popup_scope.as_ref()
+    else {
+        return false;
+    };
+    observation.purpose == ObservationPurpose::RowPopupEditChoice
+        && proof.supports_row_popup_edit_choice()
+        && proof.continuity.scope == opening.static_scope
+        && proof.continuity.source_sequence == observation.source_sequence
+        && observation.source_sequence > opening.source_sequence
+        && observation.observed_ms > opening.input_end_ms
+        && observation.session_epoch == opening.session_epoch
+        && observation.surface == opening.surface
+        && observation.execution_domain == opening.execution_domain
+        && observation.freshness == SourceFreshness::Verified
+        && observation.owned_document_proof.is_none()
+        && observation.target_ref == opening.target_ref
+        && intent.target_ref == opening.target_ref
+        && proof.row_popup_edit_target_semantic() == Some(opening.target_ref.as_str())
+        && intent.latest_start_ms >= observation.observed_ms
+        && intent
+            .latest_start_ms
+            .checked_add(intent.duration_ms)
+            .is_some_and(|end| end <= opening.deadline_ms)
+        && opened_by.attempt_id.as_str() == attempt.attempt_id
+        && opened_by.intent_id == opening.intent_id
+        && opened_by.attempt_deadline_ms == opening.deadline_ms
+        && context.opener.same_identity(&opening.anchor)
+}
+
+fn same_row_viewport_scroll_binding_identity(old: &Observation, new: &Observation) -> bool {
+    let Some((a, b)) = old.binding_proof.as_ref().zip(new.binding_proof.as_ref()) else {
+        return false;
+    };
+    old.source_sequence == new.source_sequence
+        && old.observed_ms == new.observed_ms
+        && old.clock_domain == new.clock_domain
+        && old.session_epoch == new.session_epoch
+        && old.surface == new.surface
+        && old.target_ref == new.target_ref
+        && old.dependencies == new.dependencies
+        && a.snapshot_id == b.snapshot_id
+        && a.continuity.source_sequence == old.source_sequence
+        && b.continuity.source_sequence == new.source_sequence
+        && a.continuity == b.continuity
+        && a.supports_row_viewport_scroll()
+        && b.supports_row_viewport_scroll()
+        && a.same_instance(b)
+        && b.environment_revision >= a.environment_revision
+}
+
+fn row_viewport_scroll_preparation_matches(
+    preparation: &RowViewportScrollPreparation,
+    intent: &ActionIntent,
+    observation: &Observation,
+) -> bool {
+    let Some(proof) = observation.binding_proof.as_ref() else {
+        return false;
+    };
+    let BindingProofScope::TableViewportScroll { target, .. } = &proof.continuity.scope else {
+        return false;
+    };
+    let fresh_after_preparation = observation.session_epoch > preparation.session_epoch
+        || (observation.session_epoch == preparation.session_epoch
+            && observation.source_sequence > preparation.source_sequence);
+    fresh_after_preparation
+        && observation.observed_ms > preparation.input_end_ms
+        && observation.execution_domain == preparation.execution_domain
+        && observation.target_ref == preparation.target_ref
+        && intent.target_ref == preparation.target_ref
+        && target == &preparation.target
+        && proof.supports_row_viewport_scroll()
+        && proof.row_viewport_scroll_target_semantic() == Some(preparation.target_ref.as_str())
+        && proof.fingerprint.app == preparation.app
+        && proof.fingerprint.app_pid == preparation.app_pid
+        && proof.fingerprint.window_id == preparation.window_id
+        && proof.continuity.source_sequence == observation.source_sequence
 }
 
 fn same_row_binding_identity(old: &Observation, new: &Observation) -> bool {

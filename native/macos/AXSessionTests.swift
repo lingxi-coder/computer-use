@@ -52,6 +52,11 @@ func runAXSessionTests() throws -> [String] {
                     && noScopeRead.read.structure.observer_coverage.covered_objects == 0
                     && noScopeRead.read.structure.owned_document_evidence == nil,
                     "omitted trusted registration and read scope leave the sidecar unavailable")
+    let stackProbe = Thread {}
+    configureAXSessionWorkerStack(stackProbe)
+    try requireTest(axSessionWorkerStackSize == 2 * 1024 * 1024
+                    && stackProbe.stackSize == axSessionWorkerStackSize,
+                    "the AX worker configures a fixed bounded stack before thread start")
     let notificationRecord = AXInvalidatingNotificationDiagnostic(
         notification_kind: axInvalidatingNotificationKind(privateNotificationName),
         registry_generation: UInt64.max,
@@ -667,6 +672,127 @@ func runAXSessionTests() throws -> [String] {
     try requireTest(!axPostReadContextMatches(expectedProcess: process, actualProcess: process,
                                              before: [window], after: [changedWindow]),
                     "same geometry cannot hide a replaced window")
+    let auxiliaryWindow = AXWindowContext(id: 3, frame: context.frame, zIndex: 1)
+    try requireTest(!axPostReadContextMatches(expectedProcess: process, actualProcess: process,
+                                             before: [window], after: [window, auxiliaryWindow]),
+                    "the original post-read gate still rejects unreviewed inventory additions")
+    let retainedRoot = MenuRetainedToken("retained-main-window" as CFString)
+    let replacedRoot = MenuRetainedToken("replacement-main-window" as CFString)
+    let retryWindowContext = WindowContext(source_session_id: "same-session", session_epoch: 7,
+        process: KernelProcessIdentity(pid: 42, start_seconds: 10, start_micros: 20),
+        origin_window_id: "window-1", origin_window_frame: context.frame,
+        verified_source_sequence: 4, verified_observed_ms: 40)
+    guard let retryRootProof = AXRootWindowProof(retryWindowContext) else {
+        throw NativeFailure("scoped WindowCreated root proof unavailable")
+    }
+    var workerSelectedRootCache: MenuRetainedToken? = retainedRoot
+    var workerRootProofCache: AXRootWindowProof? = retryRootProof
+    guard let retainedRetryBaseline = scopedWindowCreatedRetryBaseline(
+        hasScopedTableRequest: true, selectedRoot: workerSelectedRootCache,
+        rootProof: workerRootProofCache) else {
+        throw NativeFailure("scoped WindowCreated retry baseline unavailable")
+    }
+    // unavailable() calls invalidate(); model its cache clearing after the
+    // caller has already retained the one-read local snapshot.
+    workerSelectedRootCache = nil
+    workerRootProofCache = nil
+    try requireTest(shouldRetryScopedWindowCreatedRead(hasScopedTableRequest: true,
+                        hasRetainedSelectedRoot: true, windowCreatedPending: true,
+                        alreadyRetried: false, rejection: .scopeBoundaryChanged)
+                    && shouldRetryScopedWindowCreatedRead(hasScopedTableRequest: true,
+                        hasRetainedSelectedRoot: true, windowCreatedPending: true,
+                        alreadyRetried: false, rejection: .rootContinuityChanged)
+                    && shouldRetryScopedWindowCreatedRead(hasScopedTableRequest: true,
+                        hasRetainedSelectedRoot: true, windowCreatedPending: true,
+                        alreadyRetried: false, rejection: .notificationDuringRead)
+                    && !shouldRetryScopedWindowCreatedRead(hasScopedTableRequest: false,
+                        hasRetainedSelectedRoot: true, windowCreatedPending: true,
+                        alreadyRetried: false, rejection: .scopeBoundaryChanged)
+                    && !shouldRetryScopedWindowCreatedRead(hasScopedTableRequest: true,
+                        hasRetainedSelectedRoot: false, windowCreatedPending: true,
+                        alreadyRetried: false, rejection: .scopeBoundaryChanged)
+                    && !shouldRetryScopedWindowCreatedRead(hasScopedTableRequest: true,
+                        hasRetainedSelectedRoot: true, windowCreatedPending: false,
+                        alreadyRetried: false, rejection: .scopeBoundaryChanged)
+                    && !shouldRetryScopedWindowCreatedRead(hasScopedTableRequest: true,
+                        hasRetainedSelectedRoot: true, windowCreatedPending: true,
+                        alreadyRetried: true, rejection: .scopeBoundaryChanged)
+                    && !shouldRetryScopedWindowCreatedRead(hasScopedTableRequest: true,
+                        hasRetainedSelectedRoot: true, windowCreatedPending: true,
+                        alreadyRetried: false, rejection: .processUnavailable),
+                    "a known scoped window-created race permits only one bounded reread after a retained root")
+    // Model unavailable() invalidating the worker's live registry and cached
+    // root after the first failure. The local retry snapshot remains usable
+    // only to compare the next read's fresh root proof and privacy certificate.
+    try requireTest(workerSelectedRootCache == nil && workerRootProofCache == nil
+                    && shouldRetryScopedWindowCreatedRead(hasScopedTableRequest: true,
+                        hasRetainedSelectedRoot: true,
+                        windowCreatedPending: true, alreadyRetried: false,
+                        rejection: .rootContinuityChanged)
+                    && scopedWindowCreatedRootRevalidationAccepts(previous: retainedRetryBaseline,
+                        currentRoot: MenuRetainedToken("retained-main-window" as CFString),
+                        currentContext: retryWindowContext, sameReadScopedPrivacyEligible: true)
+                    && !scopedWindowCreatedRootRevalidationAccepts(previous: retainedRetryBaseline,
+                        currentRoot: replacedRoot, currentContext: retryWindowContext,
+                        sameReadScopedPrivacyEligible: true)
+                    && !scopedWindowCreatedRootRevalidationAccepts(previous: retainedRetryBaseline,
+                        currentRoot: retainedRoot, currentContext: WindowContext(
+                            source_session_id: "other-session", session_epoch: 7,
+                            process: retryWindowContext.process, origin_window_id: "window-1",
+                            origin_window_frame: context.frame, verified_source_sequence: 5,
+                            verified_observed_ms: 50), sameReadScopedPrivacyEligible: true)
+                    && !scopedWindowCreatedRootRevalidationAccepts(previous: retainedRetryBaseline,
+                        currentRoot: retainedRoot, currentContext: retryWindowContext,
+                        sameReadScopedPrivacyEligible: false)
+                    && !scopedWindowCreatedRootRevalidationAccepts(previous: nil,
+                        currentRoot: retainedRoot, currentContext: retryWindowContext,
+                        sameReadScopedPrivacyEligible: true),
+                    "a failed read may retain only its private root snapshot for one fresh audited revalidation")
+    try requireTest(!isScopedWindowCreatedAuxiliaryCandidate(hasScopedTableRequest: true,
+                        isRowPopupRequest: false, selectedRoot: retainedRoot,
+                        callbackElement: "retained-main-window" as CFString)
+                    && isScopedWindowCreatedAuxiliaryCandidate(hasScopedTableRequest: true,
+                        isRowPopupRequest: false, selectedRoot: retainedRoot,
+                        callbackElement: "distinct-auxiliary-window" as CFString)
+                    && !isScopedWindowCreatedAuxiliaryCandidate(hasScopedTableRequest: true,
+                        isRowPopupRequest: true, selectedRoot: retainedRoot,
+                        callbackElement: "distinct-auxiliary-window" as CFString)
+                    && !isScopedWindowCreatedAuxiliaryCandidate(hasScopedTableRequest: false,
+                        isRowPopupRequest: false, selectedRoot: retainedRoot,
+                        callbackElement: "distinct-auxiliary-window" as CFString),
+                    "only a CF-distinct callback in a scoped table read can trigger the bounded retry")
+    let auditedAuxiliary = VisiblePrivacyAuxiliaryFingerprint(windowID: "window-3",
+        processID: 42, cgWindowID: 3, frame: context.frame, role: kAXWindowRole,
+        subrole: "AXDialog", modal: false, focused: false,
+        treeFingerprint: [], contentSignatures: [])
+    let selectedNativeWindow = AXWindowContext(id: 1, frame: context.frame, zIndex: 0)
+    let auditedNativeWindow = AXWindowContext(id: 3, frame: context.frame, zIndex: 1)
+    let unknownNativeWindow = AXWindowContext(id: 4, frame: context.frame, zIndex: 2)
+    try requireTest(scopedNativeWindowInventoryMatchesAuditedAuxiliaries(
+                        selectedWindowID: "window-1", selectedWindowFrame: context.frame,
+                        processID: 42, nativeWindows: [selectedNativeWindow, auditedNativeWindow],
+                        auditedAuxiliaries: [auditedAuxiliary])
+                    && !scopedNativeWindowInventoryMatchesAuditedAuxiliaries(
+                        selectedWindowID: "window-1", selectedWindowFrame: context.frame,
+                        processID: 42, nativeWindows: [selectedNativeWindow],
+                        auditedAuxiliaries: [auditedAuxiliary])
+                    && !scopedNativeWindowInventoryMatchesAuditedAuxiliaries(
+                        selectedWindowID: "window-1", selectedWindowFrame: context.frame,
+                        processID: 42, nativeWindows: [selectedNativeWindow, auditedNativeWindow, unknownNativeWindow],
+                        auditedAuxiliaries: [auditedAuxiliary])
+                    && !scopedNativeWindowInventoryMatchesAuditedAuxiliaries(
+                        selectedWindowID: "window-1", selectedWindowFrame: context.frame,
+                        processID: 42, nativeWindows: [selectedNativeWindow,
+                            AXWindowContext(id: 3, frame: moved.frame, zIndex: 1)],
+                        auditedAuxiliaries: [auditedAuxiliary])
+                    && !scopedNativeWindowInventoryMatchesAuditedAuxiliaries(
+                        selectedWindowID: "window-1", selectedWindowFrame: context.frame,
+                        processID: 42, nativeWindows: [selectedNativeWindow, auditedNativeWindow],
+                        auditedAuxiliaries: [VisiblePrivacyAuxiliaryFingerprint(windowID: "window-3",
+                            processID: 43, cgWindowID: 3, frame: context.frame, role: kAXWindowRole,
+                            subrole: "AXDialog", modal: false, focused: false,
+                            treeFingerprint: [], contentSignatures: [])]),
+                    "a fresh scoped read only accounts for the exact audited auxiliary window inventory")
     let request = try JSONDecoder().decode(NativeRequest.self,
         from: Data(#"{"protocol_version":1,"command":"observe"}"#.utf8))
     let app = AppIdentity(bundle_id: "test.offline", name: "Offline", pid: 1)
@@ -866,6 +992,39 @@ func runAXSessionTests() throws -> [String] {
                         supportedAuxiliaryDialog: true, unsupportedModalFound: false,
                         transientMenuFound: false, menuDrawingFound: true),
                     "the scoped metadata exception preserves every boundary, unsupported modal, transient menu, and drawing-window exclusion")
+    try requireTest(!unresolvedModalOrMenuForPrivacyRead(tableScoped: true,
+                        modalFound: true, supportedFixtureSheet: false,
+                        supportedAuxiliaryDialog: true, unsupportedModalFound: false,
+                        transientMenuFound: false, menuDrawingFound: false, menuProven: false)
+                    && unresolvedModalOrMenuForPrivacyRead(tableScoped: true,
+                        modalFound: true, supportedFixtureSheet: false,
+                        supportedAuxiliaryDialog: false, unsupportedModalFound: false,
+                        transientMenuFound: false, menuDrawingFound: false, menuProven: false)
+                    && unresolvedModalOrMenuForPrivacyRead(tableScoped: true,
+                        modalFound: true, supportedFixtureSheet: false,
+                        supportedAuxiliaryDialog: true, unsupportedModalFound: true,
+                        transientMenuFound: false, menuDrawingFound: false, menuProven: false)
+                    && unresolvedModalOrMenuForPrivacyRead(tableScoped: true,
+                        modalFound: true, supportedFixtureSheet: false,
+                        supportedAuxiliaryDialog: true, unsupportedModalFound: false,
+                        transientMenuFound: true, menuDrawingFound: false, menuProven: true)
+                    && unresolvedModalOrMenuForPrivacyRead(tableScoped: true,
+                        modalFound: true, supportedFixtureSheet: false,
+                        supportedAuxiliaryDialog: true, unsupportedModalFound: false,
+                        transientMenuFound: false, menuDrawingFound: true, menuProven: true)
+                    && unresolvedModalOrMenuForPrivacyRead(tableScoped: true,
+                        modalFound: true, supportedFixtureSheet: true,
+                        supportedAuxiliaryDialog: false, unsupportedModalFound: false,
+                        transientMenuFound: false, menuDrawingFound: false, menuProven: false)
+                    && !unresolvedModalOrMenuForPrivacyRead(tableScoped: false,
+                        modalFound: true, supportedFixtureSheet: true,
+                        supportedAuxiliaryDialog: false, unsupportedModalFound: false,
+                        transientMenuFound: false, menuDrawingFound: false, menuProven: false)
+                    && unresolvedModalOrMenuForPrivacyRead(tableScoped: false,
+                        modalFound: true, supportedFixtureSheet: false,
+                        supportedAuxiliaryDialog: false, unsupportedModalFound: false,
+                        transientMenuFound: false, menuDrawingFound: false, menuProven: false),
+                    "only the fully proven auxiliary AXDialog is exempt; scoped fixture sheets, unsupported modals and menus remain rejected")
 
     let auditStandardToken = MenuRetainedToken("audit-standard-root" as CFString)
     let auditDialogToken = MenuRetainedToken("audit-auxiliary-root" as CFString)

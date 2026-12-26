@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { typedLedgerFromEvidence, modelAttributionFromEvidence, traceStructureAuditPassed, traceAuditPassed } from './host-ledger-trace.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
@@ -16,11 +17,25 @@ import { validateDriverReceipt } from './business-run-receipt.mjs';
 import {
   fixtureGoalConfirmationMatchesRequest,
   fixtureScopeFamilyForTaskId,
+  frozenFixtureRowPlanExpectation,
   validateFixtureAllowedScope,
+  validateFixtureAllowedRowScope,
+  validateFixtureAllowedModalScope,
 } from './frozen-fixture-scope.mjs';
+import {
+  isOwnedFirstSaveTextEditIdentity,
+  orchestrateTextEditProductDriver,
+  validateTextEditTaskInputs,
+  type TextEditDriverIdentity,
+  type TextEditMainRunArtifacts,
+  type TextEditOpaqueSelection,
+  type TextEditProductDriverPorts,
+} from './textedit-product-driver.mjs';
+import { auditOwnedFirstSaveEvidence } from './owned-first-save-audit.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const MAIN_HARNESS = resolve(ROOT, 'scripts/test/frozenFixtureMainSmoke.cjs');
+const TEXTEDIT_MAIN_HARNESS = resolve(ROOT, 'scripts/test/frozenTextEditMainSmoke.cjs');
 const FIXTURE_BUNDLE_ID = 'com.lingxi.computer-user.mvp-fixture';
 const FIXTURE_BINARY = resolve(ROOT, 'target/native-macos/Interaction Fixture.app/Contents/MacOS/MvpFixture');
 const ELECTRON_RUNTIME = resolve(ROOT, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron');
@@ -179,6 +194,13 @@ function selectorFor(sourceFreezeSha256: string, identity: Identity, goal: unkno
 
 export function validateGoalCatalog({ goalsBytes, manifestBytes, goalsSha256, manifestSha256, identity, request }:
   { goalsBytes: Buffer; manifestBytes: Buffer; goalsSha256: string; manifestSha256: string; identity: Identity; request: unknown }) {
+  const isListRow = identity.suite === 'fixture'
+    && (identity.task_id === 'LIST-01' || identity.task_id === 'LIST-02' || identity.task_id === 'LIST-03');
+  const isModal = identity.suite === 'fixture' && /^MODAL-0[1-3]$/.test(identity.task_id);
+  exactKeys(request, isListRow ? ['objective', 'allowed_row_scope']
+    : isModal ? ['objective', 'allowed_modal_scope'] : ['objective', 'allowed_scope'], 'per-run request');
+  if (isListRow) validateFixtureAllowedRowScope(request.allowed_row_scope, identity.task_id, identity.seed);
+  else if (isModal) validateFixtureAllowedModalScope(request.allowed_modal_scope, identity.task_id, identity.seed);
   assert.match(goalsSha256, SHA256, 'task-goals SHA-256 is invalid');
   assert.match(manifestSha256, SHA256, 'goal manifest SHA-256 is invalid');
   assert.equal(sha256(goalsBytes), goalsSha256, 'task-goals bytes differ from the pinned SHA-256');
@@ -214,7 +236,11 @@ export function validateGoalCatalog({ goalsBytes, manifestBytes, goalsSha256, ma
     assert.deepEqual({ suite: item.suite, task_id: item.task_id, seed: item.seed }, expectedIdentity,
       `task-goals identity order differs at ${index}`);
     assert.match(item.selector, SHA256, `task-goals selector ${index} is invalid`);
-    exactKeys(item.goal, ['objective', 'allowed_scope'], `task-goals goal ${index}`);
+    const isListRow = expectedIdentity.suite === 'fixture'
+      && (expectedIdentity.task_id === 'LIST-01' || expectedIdentity.task_id === 'LIST-02' || expectedIdentity.task_id === 'LIST-03');
+    const isModal = expectedIdentity.suite === 'fixture' && /^MODAL-0[1-3]$/.test(expectedIdentity.task_id);
+    exactKeys(item.goal, isListRow ? ['objective', 'allowed_row_scope']
+      : isModal ? ['objective', 'allowed_modal_scope'] : ['objective', 'allowed_scope'], `task-goals goal ${index}`);
     assert.equal(typeof item.goal.objective, 'string');
     assert.ok(item.goal.objective.trim() && Buffer.byteLength(item.goal.objective, 'utf8') <= 32_768);
     assertNoForbiddenKeys(item.goal, `task-goals goal ${index}`);
@@ -228,17 +254,24 @@ export function validateGoalCatalog({ goalsBytes, manifestBytes, goalsSha256, ma
   }
   assert.equal(canonicalSha256(identities), manifest.identities_sha256, 'goal identity digest does not match');
   assert.ok(selected, 'selected frozen identity is missing from the goal catalog');
-  assert.deepEqual(selected.goal, request, 'per-run request differs from the Main-owned frozen goal');
+  const expectedGoal = request;
+  assert.deepEqual(selected.goal, expectedGoal, 'per-run request differs from the Main-owned frozen goal');
   return { goals, manifest, selected, catalogId: manifestSha256 };
 }
 
 export function validateProductDriverInputs({ identity, request, reset }: { identity: Identity; request: unknown; reset: unknown }) {
-  exactKeys(request, ['objective', 'allowed_scope'], 'per-run request');
+  const isListRow = identity.suite === 'fixture'
+    && (identity.task_id === 'LIST-01' || identity.task_id === 'LIST-02' || identity.task_id === 'LIST-03');
+  const isModal = identity.suite === 'fixture' && /^MODAL-0[1-3]$/.test(identity.task_id);
+  exactKeys(request, isListRow ? ['objective', 'allowed_row_scope']
+    : isModal ? ['objective', 'allowed_modal_scope'] : ['objective', 'allowed_scope'], 'per-run request');
   assert.equal(typeof request.objective, 'string');
   assert.ok(request.objective.trim() && Buffer.byteLength(request.objective, 'utf8') <= 32_768);
   assertNoForbiddenKeys(request, 'per-run request');
   if (identity.suite === 'fixture' && fixtureScopeFamilyForTaskId(identity.task_id)) {
-    validateFixtureAllowedScope(request.allowed_scope, identity.task_id);
+    if (isListRow) validateFixtureAllowedRowScope(request.allowed_row_scope, identity.task_id, identity.seed);
+    else if (isModal) validateFixtureAllowedModalScope(request.allowed_modal_scope, identity.task_id, identity.seed);
+    else validateFixtureAllowedScope(request.allowed_scope, identity.task_id, identity.seed);
   }
   if (identity.suite === 'fixture') {
     exactKeys(reset, ['version', 'task_id', 'seed', 'initial_state'], 'fixture reset');
@@ -276,15 +309,89 @@ export function validateProductDriverInputs({ identity, request, reset }: { iden
       if (identity.task_id === 'SET-04') assert.equal(reset.initial_state.seed, identity.seed);
     } else if (identity.task_id.startsWith('FORM-')) {
       validateFormFixtureReset(reset.initial_state, request.allowed_scope, identity);
+    } else if (identity.task_id === 'LIST-01') {
+      validateListFixtureReset(reset.initial_state, request.allowed_row_scope, identity);
+    } else if (identity.task_id === 'LIST-02') {
+      validateList02FixtureReset(reset.initial_state, request.allowed_row_scope, identity);
+    } else if (identity.task_id === 'LIST-03') {
+      validateList03FixtureReset(reset.initial_state, identity);
     }
   } else {
-    exactKeys(reset, ['version', 'suite', 'task_id', 'seed', 'initial_state'], 'TextEdit reset');
-    assert.equal(reset.version, 1);
-    assert.equal(reset.suite, 'textedit');
-    assert.equal(reset.task_id, identity.task_id);
-    assert.equal(reset.seed, identity.seed);
-    assertNoForbiddenKeys(reset, 'TextEdit reset');
+    const checked = validateTextEditTaskInputs(identity as TextEditDriverIdentity, request, reset);
+    checked.contents.fill(0);
+    checked.initialContents?.fill(0);
   }
+}
+
+function validateListFixtureReset(initialState: any, allowedScope: any, identity: Identity): void {
+  const rowScope = validateFixtureAllowedRowScope(allowedScope, identity.task_id, identity.seed);
+  const rowLabel = rowScope.target.conditions[0]!.value.value;
+  exactKeys(initialState, ['application', 'variant', 'list'], 'LIST-01 fixture initial state');
+  exactKeys(initialState.application, ['bundle_id', 'name', 'version'], 'fixture application');
+  assert.equal(initialState.application.bundle_id, FIXTURE_BUNDLE_ID);
+  assert.equal(initialState.application.name, 'Interaction Fixture');
+  assert.equal(initialState.application.version, '1.0.0');
+  exactKeys(initialState.variant, ['language', 'theme', 'layout'], 'fixture variant');
+  assert.deepEqual(initialState.variant, expectedFixtureVariant(identity.task_id, identity.seed));
+  exactKeys(initialState.list, ['label_lookup', 'rows'], 'LIST-01 reset list');
+  assert.equal(initialState.list.label_lookup, true);
+  assert.ok(Array.isArray(initialState.list.rows) && initialState.list.rows.length === 1,
+    'LIST-01 reset must contain exactly one row');
+  exactKeys(initialState.list.rows[0], ['label', 'selected'], 'LIST-01 reset row');
+  assert.equal(initialState.list.rows[0].label, rowLabel, 'LIST-01 reset row differs from public profile scope');
+  assert.equal(initialState.list.rows[0].selected, false, 'LIST-01 reset row must begin unselected');
+}
+
+function validateList02FixtureReset(initialState: any, allowedScope: any, identity: Identity): void {
+  const rowScope = validateFixtureAllowedRowScope(allowedScope, identity.task_id, identity.seed);
+  const [name, owner, status] = rowScope.target.conditions.map((condition: any) => condition.value.value);
+  exactKeys(initialState, ['application', 'variant', 'list'], 'LIST-02 fixture initial state');
+  exactKeys(initialState.application, ['bundle_id', 'name', 'version'], 'fixture application');
+  assert.equal(initialState.application.bundle_id, FIXTURE_BUNDLE_ID);
+  assert.equal(initialState.application.name, 'Interaction Fixture');
+  assert.equal(initialState.application.version, '1.0.0');
+  exactKeys(initialState.variant, ['language', 'theme', 'layout'], 'fixture variant');
+  assert.deepEqual(initialState.variant, expectedFixtureVariant(identity.task_id, identity.seed));
+  exactKeys(initialState.list, ['same_named_rows'], 'LIST-02 reset list');
+  assert.ok(Array.isArray(initialState.list.same_named_rows) && initialState.list.same_named_rows.length === 2,
+    'LIST-02 reset must contain exactly two same-named rows');
+  const primary = {
+    label: name,
+    owner,
+    status,
+    selected: false,
+  };
+  const alternateOwner = owner === 'Mina' ? 'Omar' : 'Mina';
+  const alternateStatus = status === 'Review' ? 'Draft'
+    : status === 'Draft' ? 'Review'
+      : status === '审核' ? '草稿' : '审核';
+  const other = {
+    label: name,
+    owner: alternateOwner,
+    status: alternateStatus,
+    selected: false,
+  };
+  const [first, second] = initialState.list.same_named_rows;
+  for (const row of [first, second]) {
+    exactKeys(row, ['label', 'owner', 'selected', 'status'], 'LIST-02 reset row');
+    assert.equal(row.selected, false, 'LIST-02 reset rows must begin unselected');
+  }
+  assert.deepEqual(first, primary, 'LIST-02 first reset row differs from public scope');
+  assert.deepEqual(second, other, 'LIST-02 second reset row differs from its public disambiguator');
+}
+
+function validateList03FixtureReset(initialState: any, identity: Identity): void {
+  exactKeys(initialState, ['application', 'variant', 'list'], 'LIST-03 fixture initial state');
+  exactKeys(initialState.application, ['bundle_id', 'name', 'version'], 'fixture application');
+  assert.equal(initialState.application.bundle_id, FIXTURE_BUNDLE_ID);
+  assert.equal(initialState.application.name, 'Interaction Fixture');
+  assert.equal(initialState.application.version, '1.0.0');
+  exactKeys(initialState.variant, ['language', 'theme', 'layout'], 'fixture variant');
+  assert.deepEqual(initialState.variant, expectedFixtureVariant(identity.task_id, identity.seed));
+  exactKeys(initialState.list, ['initially_rendered_rows', 'target_accessible', 'virtualized'], 'LIST-03 reset list');
+  assert.equal(initialState.list.virtualized, true, 'LIST-03 reset must retain the virtualized list profile');
+  assert.equal(initialState.list.initially_rendered_rows, 20, 'LIST-03 initial viewport size differs from the frozen profile');
+  assert.equal(initialState.list.target_accessible, true, 'LIST-03 target availability differs from the frozen profile');
 }
 
 function validateFormFixtureReset(initialState: any, allowedScope: any, identity: Identity): void {
@@ -483,179 +590,43 @@ export function stageNormalMainHostLedger(mainOutputDirectory: string, workDirec
   return { bytes, path: stagedPath };
 }
 
-function nullableSafeInteger(value: unknown): number | null {
-  return Number.isSafeInteger(value) && (value as number) >= 0 ? value as number : null;
+export function stageNormalMainOwnedFirstSaveEvidence(
+  mainOutputDirectory: string,
+  workDirectory: string,
+): { bytes: Buffer; path: string } | null {
+  const sourcePath = resolve(mainOutputDirectory, 'owned-first-save-evidence.json');
+  if (!existsSync(sourcePath)) return null;
+  const bytes = readPrivateRegularFile(sourcePath, 'owned first-save evidence bundle', MAX_OUTPUT_BYTES);
+  const stagedPath = resolve(workDirectory, 'owned-first-save-evidence.json');
+  writePrivateCopy(stagedPath, bytes, MAX_OUTPUT_BYTES);
+  return { bytes, path: stagedPath };
 }
 
-function matchingTeacherCall(host: any, decision: any): any | null {
-  return (Array.isArray(host.call_rows) ? host.call_rows : []).find((call: any) =>
-    call.scope === 's1_decision' && call.root_id === host.scope?.root_id
-      && call.decision_id === decision.decision_id && call.generation === decision.generation
-      && call.decision_reference_status === 'matched' && call.decision_source === decision.source
-      && call.outcome === 'proposal' && call.finished_ms !== null) ?? null;
-}
+export { typedLedgerFromEvidence, modelAttributionFromEvidence, traceStructureAuditPassed, traceAuditPassed };
 
-function s2ReferenceForDecision(host: any, decision: any): { root_id: string; request_id: string; generation: number } | null {
-  const crossReference = (host.cross_references?.decisions ?? [])
-    .find((item: any) => item.decision_id === decision.decision_id);
-  const request = crossReference?.s2_request;
-  if (!crossReference || !request || crossReference.plan_installation_reference_status !== 'matched'
-      || crossReference.s2_request_reference_status !== 'matched'
-      || host.cross_references?.s2_plan_request?.time_based_matching_used !== false
-      || !Number.isSafeInteger(decision.plan_revision)) return null;
-  const plan = (host.plan_installations ?? []).find((item: any) => item.plan_revision === decision.plan_revision);
-  const planReference = (host.cross_references?.plan_installations ?? [])
-    .find((item: any) => item.plan_revision === decision.plan_revision);
-  if (!plan || plan.root_id !== host.scope?.root_id || plan.state !== 'installed'
-      || plan.attribution_status !== 'model_request'
-      || plan.request_id !== request.request_id || plan.generation !== request.generation
-      || plan.reason !== request.reason || !planReference
-      || planReference.state !== 'installed' || planReference.attribution_status !== 'model_request'
-      || planReference.request_reference_status !== 'matched') return null;
-  const call = (host.call_rows ?? []).find((item: any) => item.scope === 's2_request'
-    && item.root_id === host.scope?.root_id && item.request_id === request.request_id
-    && item.generation === request.generation && item.reason === request.reason
-    && item.outcome === 'proposal' && item.finished_ms !== null
-    && item.plan_installation_reference_status === 'matched'
-    && Array.isArray(item.plan_installation_revisions) && item.plan_installation_revisions.includes(decision.plan_revision));
-  if (!call) return null;
-  return { root_id: host.scope.root_id, request_id: request.request_id, generation: request.generation };
-}
-
-function typedDecisionSource(host: any, decision: any): { source: string; s2RequestRef: any } {
-  if (decision.source === 'plan' || decision.source === 's2') {
-    const s2RequestRef = s2ReferenceForDecision(host, decision);
-    return s2RequestRef ? { source: 's2', s2RequestRef } : { source: 'unknown', s2RequestRef: null };
-  }
-  if (decision.source === 'teacher' || decision.source === 's1') {
-    return matchingTeacherCall(host, decision)
-      ? { source: decision.source, s2RequestRef: null }
-      : { source: 'unknown', s2RequestRef: null };
-  }
-  if (decision.source === 'rule' || decision.source === 'human' || decision.source === 'none' || decision.source === 'reference') {
-    return { source: decision.source, s2RequestRef: null };
-  }
-  return { source: 'unknown', s2RequestRef: null };
-}
-
-function effectReferenceStatus(host: any, effect: any): string | null {
-  const row = (host.cross_references?.effect_results ?? []).find((item: any) =>
-    item.result_id === effect.result_id && item.revision === effect.revision);
-  return row?.attempt_reference_status ?? effect.attempt_reference_status ?? null;
-}
-
-export function typedLedgerFromEvidence(host: any) {
-  const decisions = Array.isArray(host.decisions) ? host.decisions : [];
-  const attempts = Array.isArray(host.attempts) ? host.attempts : [];
-  const decisionRows = decisions.map((item: any) => {
-    const source = typedDecisionSource(host, item);
-    return {
-      decision_id: item.decision_id,
-      source: source.source,
-      selected_action_id: null,
-      provider_response_id: null,
-      s2_request_ref: source.s2RequestRef,
-      at_ms: nullableSafeInteger(item.created_ms) ?? 0,
-    };
-  });
-  const attemptIds = new Set(attempts.map((item: any) => item.attempt_id));
-  const effects = (Array.isArray(host.effect_results) ? host.effect_results : []).flatMap((item: any) => {
-    if (item.projection_status !== 'typed_effect_result' || !['satisfied', 'unsatisfied', 'unknown'].includes(item.effect_status)
-        || typeof item.attempt_id !== 'string' || !attemptIds.has(item.attempt_id)
-        || effectReferenceStatus(host, item) !== 'matched') return [];
-    const verdict = item.effect_status === 'unsatisfied' ? 'not_satisfied' : item.effect_status;
-    return [{ attempt_id: item.attempt_id, verdict, source_sequence: null }];
-  });
-  return {
-    decisions: decisionRows,
-    attempts: attempts.map((item: any) => ({
-      attempt_id: item.attempt_id,
-      decision_id: typeof item.decision_id === 'string' ? item.decision_id : null,
-      state: item.state,
-      receipt_status: item.state === 'settled' || item.state === 'completed'
-        ? 'completed' as const
-        : ['failed', 'cancelled', 'rejected', 'preempted'].includes(item.state) ? 'rejected' as const : 'unknown' as const,
-    })),
-    effects,
-  };
-}
-
-function modelCallOutcome(call: any): string | null {
-  const known = call.scope === 's2_request'
-    ? ['proposal', 'unavailable', 'missing', 'conflict', 'invalid', 'quarantined', 'cancelled', 'expired']
-    : ['proposal', 'failed', 'unavailable', 'quarantined', 'cancelled', 'expired'];
-  if (call.outcome === null) return null;
-  assert.ok(known.includes(call.outcome), `unrecognized Host model-call outcome: ${String(call.outcome)}`);
-  return call.outcome;
-}
-
-export function modelAttributionFromEvidence(host: any) {
-  const raw = (Array.isArray(host.call_rows) ? host.call_rows : [])
-    .filter((call: any) => call.scope === 's2_request' || call.scope === 's1_decision');
-  const calls = raw.map((call: any) => ({
-    scope: call.scope,
-    root_id: call.root_id,
-    request_id: call.scope === 's2_request' ? call.request_id : null,
-    decision_id: call.scope === 's1_decision' ? call.decision_id : null,
-    generation: call.generation,
-    provider: call.provider,
-    model: call.model,
-    provider_response_id: null,
-    started_ms: call.started_ms,
-    finished_ms: call.finished_ms,
-    outcome: modelCallOutcome(call),
-    usage: {
-      input_tokens: nullableSafeInteger(call.usage?.input_tokens),
-      output_tokens: nullableSafeInteger(call.usage?.output_tokens),
-      cost_micros: nullableSafeInteger(call.usage?.cost_micros),
-    },
-    cost_usd: null,
-  }));
-  return { admitted_remote_call_rows: calls.length, actual_network_requests: null, calls };
-}
-
-export function traceAuditPassed(host: any, typedLedger: any): boolean {
-  const cross = host.cross_references;
-  if (!record(cross) || cross.s2_plan_request?.time_based_matching_used !== false) return false;
-  if (typedLedger.decisions.some((decision: any) => decision.source === 'unknown')) return false;
-  const decisionReferences = new Map((cross.decisions ?? []).map((item: any) => [item.decision_id, item]));
-  for (const decision of host.decisions ?? []) {
-    const reference: any = decisionReferences.get(decision.decision_id);
-    if (!reference || !['matched', 'absent'].includes(reference.consumed_attempt_status)
-        || !['matched', 'absent'].includes(reference.attempt_map_status)) return false;
-    if (decision.source === 'plan' || decision.source === 's2') {
-      if (reference.plan_installation_reference_status !== 'matched'
-          || reference.s2_request_reference_status !== 'matched' || !reference.s2_request) return false;
-      const correlated = s2ReferenceForDecision(host, decision);
-      if (!correlated || correlated.request_id !== reference.s2_request.request_id
-          || correlated.generation !== reference.s2_request.generation) return false;
+export function frozenRowPlanMatchesEvidence(host: any, identity: Identity, allowedRowScope: unknown): boolean {
+  if (identity.suite !== 'fixture' || identity.task_id !== 'LIST-03') return true;
+  try {
+    const expected = frozenFixtureRowPlanExpectation(identity.task_id, allowedRowScope, identity.seed);
+    const actual = host?.root?.execution_contract;
+    if (!expected || !record(actual) || !record(actual.plan) || !record(actual.budget)
+      || !Number.isSafeInteger(actual.plan_revision) || actual.plan_revision < 1
+      || actual.plan_revision !== host.root.plan_revision
+      || JSON.stringify(actual.plan) !== JSON.stringify(expected.plan)) return false;
+    for (const [field, value] of Object.entries(expected.budget)) {
+      if (actual.budget[field] !== value) return false;
     }
+    const installed = (host.plan_installations ?? []).filter((item: any) => item?.state === 'installed');
+    return installed.length === 1 && installed[0].plan_revision === actual.plan_revision;
+  } catch {
+    return false;
   }
-  const attemptReferences = cross.attempts ?? [];
-  if (attemptReferences.length !== (host.attempts ?? []).length
-      || attemptReferences.some((item: any) => !['matched'].includes(item.decision_reference_status)
-        || !['matched', 'absent'].includes(item.admission_outbox_status))) return false;
-  const modelRows = host.call_rows ?? [];
-  if (modelRows.some((call: any) => call.scope === 's1_decision'
-      && call.decision_reference_status !== 'matched')) return false;
-  const planChecks = cross.plan_installations ?? [];
-  const installedPlans = (host.plan_installations ?? []).filter((item: any) => item.state === 'installed');
-  if (planChecks.filter((item: any) => item.state === 'installed').length !== installedPlans.length
-      || planChecks.some((item: any) => item.state === 'installed'
-        && (item.attribution_status !== 'model_request' || item.request_reference_status !== 'matched'))) return false;
-  const effectRows = host.effect_results ?? [];
-  const effectReferences = cross.effect_results ?? [];
-  const effectSummary = cross.effect_results_to_attempts;
-  if (effectRows.length !== effectReferences.length
-      || effectReferences.some((item: any) => item.attempt_reference_status !== 'matched')
-      || typedLedger.effects.length !== effectRows.length) return false;
-  if (effectRows.length > 0 && effectSummary?.source_sequence_status !== 'recorded') return false;
-  if (effectRows.length === 0 && effectSummary?.status !== 'no_effect_results') return false;
-  if (cross.local_inference_revisions?.status === 'present_not_exported') return false;
-  return true;
 }
 
-export function createRejectedReceipt(identity: Identity, reason: string, cleanup = { stop_status: 'not_requested', cleanup_status: 'clean', owned_processes_remaining: [], owned_directories_remaining: [] }) {
+export function createRejectedReceipt(identity: Identity, reason: string, cleanup: {
+  stop_status: string; cleanup_status: string;
+  owned_processes_remaining: number[]; owned_directories_remaining: string[];
+} = { stop_status: 'not_requested', cleanup_status: 'clean', owned_processes_remaining: [], owned_directories_remaining: [] }) {
   return {
     version: 1,
     suite: identity.suite,
@@ -750,6 +721,7 @@ function waitForFixtureReady(child: ChildProcess, timeoutMs = 15_000): Promise<{
         const ready = parseJson(Buffer.from(buffer.slice(0, newline)), 'fixture ready record');
         exactKeys(ready, ['pid', 'window_number'], 'fixture ready record');
         assert.equal(ready.pid, child.pid, 'fixture ready PID differs from the owned child');
+        assert.ok(typeof ready.pid === 'number' && Number.isSafeInteger(ready.pid) && ready.pid > 0);
         assert.ok(Number.isSafeInteger(ready.window_number) && ready.window_number > 0 && ready.window_number <= 0xffff_ffff);
         settled = true;
         clearTimeout(timer);
@@ -795,6 +767,179 @@ function assertNewOutputPath(path: string): void {
   assert.equal(realpathSync(dirname(path)), dirname(path), 'receipt directory must be canonical');
 }
 
+async function runTextEditProductDriver(input: {
+  args: DriverArgs;
+  identity: TextEditDriverIdentity;
+  request: unknown;
+  reset: unknown;
+  selection: TextEditOpaqueSelection;
+  scope: Record<string, unknown>;
+}) {
+  const { args, identity, selection } = input;
+  const workDirectory = resolve(args.outputDirectory, 'product-run');
+  mkdirSync(workDirectory, { mode: 0o700 });
+  assertPrivateOutputDirectory(workDirectory);
+  const pinnedPaths = [
+    [args.requestFile, MAX_INPUT_BYTES], [args.resetFile, MAX_INPUT_BYTES],
+    [args.taskGoalsFile, MAX_GOALS_BYTES], [args.goalManifestFile, MAX_MANIFEST_BYTES],
+    [TEXTEDIT_MAIN_HARNESS, MAX_OUTPUT_BYTES],
+    [resolve(ROOT, 'scripts/mvp/textedit-main-flow.mjs'), MAX_OUTPUT_BYTES],
+    [resolve(ROOT, 'scripts/mvp/model-authorization-policy.mjs'), MAX_OUTPUT_BYTES],
+    [resolve(ROOT, 'scripts/mvp/normal-main-window-gate.mjs'), MAX_OUTPUT_BYTES],
+    [resolve(ROOT, 'scripts/mvp/textedit-product-driver.mts'), MAX_OUTPUT_BYTES],
+    [resolve(ROOT, 'scripts/mvp/owned-first-save-audit.mjs'), MAX_OUTPUT_BYTES],
+    [resolve(ROOT, 'scripts/mvp/host-ledger-evidence.mjs'), MAX_OUTPUT_BYTES],
+    [resolve(ROOT, 'scripts/mvp/host-ledger-trace.mjs'), MAX_OUTPUT_BYTES],
+    [resolve(ROOT, 'apps/desktop/out/main/index.js'), MAX_OUTPUT_BYTES],
+    [ELECTRON_RUNTIME, 512 * 1024 * 1024], [CONSENT_DRIVER, 128 * 1024 * 1024],
+    [NATIVE_GUARD, 512 * 1024 * 1024],
+    ...['cu-host', 'cu-device', 'cu-source'].map(name => [resolve(ROOT, 'target/debug', name), 512 * 1024 * 1024] as const),
+  ] as const;
+  let inputsUnchanged = false;
+  const ports: TextEditProductDriverPorts = {
+    auditOwnedFirstSaveEvidence,
+    typedLedgerFromEvidence,
+    modelAttributionFromEvidence,
+    traceStructureAuditPassed,
+    async runMain(opaqueSelection): Promise<TextEditMainRunArtifacts> {
+      assert.equal(process.platform, 'darwin', 'the TextEdit product driver requires macOS');
+      assert.deepEqual(opaqueSelection, selection);
+      const beforeHashes = pinnedPaths.map(([path, maximum]) =>
+        hashStableRegularFile(path, 'pinned TextEdit product input', maximum));
+      for (const path of [ELECTRON_RUNTIME, CONSENT_DRIVER, NATIVE_GUARD,
+        ...['cu-host', 'cu-device', 'cu-source'].map(name => resolve(ROOT, 'target/debug', name))]) {
+        assert.ok((lstatSync(path).mode & 0o111) !== 0, 'TextEdit runtime input is not executable');
+      }
+      const coordinatorTmp = process.env.TMPDIR;
+      assert.ok(coordinatorTmp && isAbsolute(coordinatorTmp), 'coordinator private TMPDIR is missing');
+      assertPrivateOutputDirectory(coordinatorTmp);
+      assert.equal(realpathSync(SYSTEM_PRIVATE_TEMP_ROOT), SYSTEM_PRIVATE_TEMP_ROOT);
+      const mainTmp = mkdtempSync(resolve(SYSTEM_PRIVATE_TEMP_ROOT, 'cu-textedit-main-tmp-'));
+      const mainOutput = mkdtempSync(resolve(SYSTEM_PRIVATE_TEMP_ROOT, 'cu-textedit-main-output-'));
+      assertPrivateOutputDirectory(mainTmp);
+      assertPrivateOutputDirectory(mainOutput);
+      const tmpIdentity = lstatSync(mainTmp);
+      const outputIdentity = lstatSync(mainOutput);
+      const outputNames = ['normal-main-result.json', 'final-current-ui.json',
+        'host-ledger-evidence.json', 'owned-first-save-evidence.json'];
+      const env: NodeJS.ProcessEnv = {
+        ...minimalProductEnvironment(), TMPDIR: mainTmp, TMP: mainTmp, TEMP: mainTmp,
+        CU_PRODUCT_ROOT: ROOT,
+        CU_PRODUCT_MAIN_RESULT_PATH: resolve(mainOutput, outputNames[0]!),
+        CU_PRODUCT_FINAL_READ_PATH: resolve(mainOutput, outputNames[1]!),
+        CU_PRODUCT_HOST_LEDGER_PATH: resolve(mainOutput, outputNames[2]!),
+        CU_PRODUCT_OWNED_FIRST_SAVE_EVIDENCE_PATH: resolve(mainOutput, outputNames[3]!),
+        CU_PRODUCT_NODE_RUNTIME: realpathSync(process.execPath),
+        CU_PRODUCT_TEXTEDIT_TASK_ID: identity.task_id, CU_PRODUCT_TEXTEDIT_SEED: '1',
+        CU_PRODUCT_CATALOG_ID: selection.catalog_id, CU_PRODUCT_SELECTOR: selection.selector,
+        CU_PRODUCT_CONSENT_DRIVER: CONSENT_DRIVER,
+        CU_BIN_DIR: resolve(ROOT, 'target/debug'), CU_NATIVE_DEVICE_GUARD: NATIVE_GUARD,
+        CU_FROZEN_TASK_GOALS_PATH: args.taskGoalsFile,
+        CU_FROZEN_GOAL_CATALOG_MANIFEST_PATH: args.goalManifestFile,
+        CU_FROZEN_TASK_GOALS_SHA256: args.taskGoalsSha256,
+        CU_FROZEN_GOAL_CATALOG_MANIFEST_SHA256: args.goalManifestSha256,
+      };
+      let electron: ChildProcess | null = null;
+      let succeeded = false;
+      try {
+        electron = spawn(ELECTRON_RUNTIME, [TEXTEDIT_MAIN_HARNESS], {
+          cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        electron.stdout?.on('data', () => {});
+        electron.stderr?.on('data', () => {});
+        const exited = await waitForChildClose(electron, DRIVER_TIMEOUT_MS);
+        if (exited.timedOut) {
+          await stopExactChild(electron);
+          throw new ProductDriverError('TEXTEDIT_NORMAL_MAIN_TIMEOUT');
+        }
+        assert.ok(Number.isSafeInteger(electron.pid) && electron.pid! > 0, 'normal Main process identity is missing');
+        const readOutput = (name: string, required = true): any => {
+          const path = resolve(mainOutput, name);
+          if (!required && !existsSync(path)) return null;
+          return parseJson(readPrivateRegularFile(path, 'normal Main TextEdit evidence', MAX_OUTPUT_BYTES), 'TextEdit evidence');
+        };
+        const mainResult = readOutput(outputNames[0]!);
+        const finalRead = readOutput(outputNames[1]!, false);
+        const hostEvidence = readOutput(outputNames[2]!, false);
+        const ownedFirstSaveEvidence = readOutput(outputNames[3]!, false);
+        assert.deepEqual(pinnedPaths.map(([path, maximum]) =>
+          hashStableRegularFile(path, 'pinned TextEdit product input after Main', maximum)), beforeHashes,
+        'pinned TextEdit request, catalog, or product input changed');
+        inputsUnchanged = true;
+        assert.ok(Array.isArray(mainResult.cleanup?.owned_processes)
+          && mainResult.cleanup.owned_processes.length <= 128, 'Main owned process inventory is missing');
+        assert.ok(Array.isArray(mainResult.native_child_pids)
+          && mainResult.native_child_pids.length <= 128, 'Main native process inventory is missing');
+        const childRoles = new Map<number, string>();
+        for (const item of mainResult.native_child_pids) {
+          assert.ok(item && ['cu-host', 'cu-device', 'cu-source'].includes(item.role)
+            && Number.isSafeInteger(item.pid) && item.pid > 0, 'Main native child identity is invalid');
+          childRoles.set(item.pid, item.role);
+        }
+        const pids = new Set<number>(mainResult.cleanup.owned_processes);
+        for (const pid of childRoles.keys()) pids.add(pid);
+        pids.delete(electron.pid!);
+        assert.ok([...pids].every(pid => Number.isSafeInteger(pid) && pid > 0 && pid <= 0xffff_ffff),
+          'Main owned process identity is invalid');
+        const ownedProcesses = [...pids].map(pid => ({
+          pid, role: childRoles.get(pid) ?? 'owned_textedit', alive_after_main_exit: processAlive(pid),
+        }));
+        const reportedDirectories = [mainResult.cleanup.owned_directories, mainResult.cleanup.supervisor_temp_directories];
+        assert.ok(reportedDirectories.every(value => Array.isArray(value) && value.length <= 128),
+          'Main transient directory inventory is invalid');
+        const transientPaths = new Set<string>(reportedDirectories.flat());
+        for (const path of transientPaths) {
+          assert.equal(typeof path, 'string');
+          assert.equal(resolve(path), path);
+          const rel = relative(mainTmp, path);
+          assert.ok(rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel),
+            'Main reported a transient directory outside its private TMPDIR');
+        }
+        assert.ok(lstatSync(mainOutput).dev === outputIdentity.dev && lstatSync(mainOutput).ino === outputIdentity.ino);
+        assert.ok(lstatSync(mainTmp).dev === tmpIdentity.dev && lstatSync(mainTmp).ino === tmpIdentity.ino);
+        const outputClean = removePrivateOutputDirectory(mainOutput, outputNames);
+        const tmpClean = removeEmptyPrivateDirectory(mainTmp);
+        const ownedDirectories = [
+          ...[...transientPaths].map(path => {
+            const present = existsSync(path);
+            const stat = present ? lstatSync(path) : null;
+            return { path, dev: stat?.dev ?? null, ino: stat?.ino ?? null, present_after_main_exit: present };
+          }),
+          { path: mainOutput, dev: outputIdentity.dev, ino: outputIdentity.ino, present_after_main_exit: !outputClean || existsSync(mainOutput) },
+          { path: mainTmp, dev: tmpIdentity.dev, ino: tmpIdentity.ino, present_after_main_exit: !tmpClean || existsSync(mainTmp) },
+        ];
+        succeeded = true;
+        return {
+          mainResult, finalRead, hostEvidence, ownedFirstSaveEvidence,
+          mainProcess: { pid: electron.pid!, exit_confirmed: !processAlive(electron.pid!),
+            timed_out: exited.timedOut, code: exited.code, signal: exited.signal },
+          ownedProcesses, ownedDirectories,
+        };
+      } finally {
+        if (!succeeded) {
+          if (electron) await stopExactChild(electron);
+          // Remove only this driver's proven private, known output files.
+          // A nonempty IPC directory remains visible to the coordinator's failure path.
+          removePrivateOutputDirectory(mainOutput, outputNames);
+          removeEmptyPrivateDirectory(mainTmp);
+        }
+      }
+    },
+  };
+  const result = await orchestrateTextEditProductDriver({
+    identity, request: input.request, reset: input.reset, selection,
+  }, ports);
+  for (const file of result.evidenceFiles) {
+    const path = ensureWithin(args.outputDirectory, resolve(args.outputDirectory, file.path), 'TextEdit evidence');
+    assert.equal(dirname(path), workDirectory, 'TextEdit evidence must be directly inside product-run');
+    writePrivateCopy(path, file.bytes, MAX_OUTPUT_BYTES);
+  }
+  return { ...result, diagnostic: {
+    version: 1, identity, selection, pinned_inputs_unchanged: inputsUnchanged,
+    acceptance_kind: 'product_owned_first_save', desktop_acceptance_claimed_by_this_driver: false,
+  } };
+}
+
 async function run(args: DriverArgs): Promise<number> {
   const identity: Identity = { suite: args.suite, task_id: args.taskId, seed: args.seed };
   const requestFile = ensureWithin(args.outputDirectory, args.requestFile, 'request file');
@@ -821,8 +966,32 @@ async function run(args: DriverArgs): Promise<number> {
     identity,
     request,
   });
+  if (args.suite === 'textedit') {
+    assert.ok('allowed_scope' in selected.selected.goal, 'TextEdit frozen goal lacks its exact document scope');
+    const scope = selected.selected.goal.allowed_scope as Record<string, unknown>;
+    if (!isOwnedFirstSaveTextEditIdentity(identity)) {
+      const receipt = createRejectedReceipt(identity, 'textedit_owned_first_save_driver_supports_01_10_only');
+      validateDriverReceipt(receipt, identity);
+      writeJsonExclusive(receiptPath, receipt, 4 * 1024 * 1024);
+      return 0;
+    }
+    assert.equal(selected.selected.suite, 'textedit');
+    assert.equal(selected.selected.task_id, identity.task_id);
+    const result = await runTextEditProductDriver({
+      args,
+      identity: identity as TextEditDriverIdentity,
+      request,
+      reset,
+      selection: { catalog_id: selected.catalogId, selector: selected.selected.selector },
+      scope,
+    });
+    validateDriverReceipt(result.receipt, identity);
+    writeJsonExclusive(receiptPath, result.receipt, 4 * 1024 * 1024);
+    writeJsonExclusive(resolve(args.outputDirectory, 'product-run', 'driver-diagnostic.json'), result.diagnostic, MAX_OUTPUT_BYTES);
+    return 0;
+  }
   if (args.suite !== 'fixture') {
-    const receipt = createRejectedReceipt(identity, 'textedit_requires_the_product_owned_document_driver');
+    const receipt = createRejectedReceipt(identity, 'unsupported_product_driver_suite');
     validateDriverReceipt(receipt, identity);
     writeJsonExclusive(receiptPath, receipt, 4 * 1024 * 1024);
     return 0;
@@ -834,7 +1003,21 @@ async function run(args: DriverArgs): Promise<number> {
     writeJsonExclusive(receiptPath, receipt, 4 * 1024 * 1024);
     return 0;
   }
-  validateFixtureAllowedScope(selected.selected.goal.allowed_scope, args.taskId);
+  const expectedScope = 'allowed_row_scope' in selected.selected.goal
+    ? selected.selected.goal.allowed_row_scope
+    : 'allowed_modal_scope' in selected.selected.goal ? selected.selected.goal.allowed_modal_scope
+      : selected.selected.goal.allowed_scope;
+  const isListRow = args.taskId === 'LIST-01' || args.taskId === 'LIST-02' || args.taskId === 'LIST-03';
+  const isModal = /^MODAL-0[1-3]$/.test(args.taskId);
+  if (isListRow) {
+    assert.ok('allowed_row_scope' in selected.selected.goal, `${args.taskId} frozen goal lacks its exact row scope`);
+  } else if (isModal) {
+    assert.ok('allowed_modal_scope' in selected.selected.goal, `${args.taskId} frozen goal lacks its typed modal scope`);
+    validateFixtureAllowedModalScope(selected.selected.goal.allowed_modal_scope, args.taskId, args.seed);
+  } else {
+    assert.ok('allowed_scope' in selected.selected.goal, 'non-row fixture goal lacks its control scope');
+    validateFixtureAllowedScope(selected.selected.goal.allowed_scope, args.taskId, args.seed);
+  }
 
   for (const [path, label] of [[FIXTURE_BINARY, 'MVP fixture binary'], [ELECTRON_RUNTIME, 'Electron runtime'],
     [NATIVE_GUARD, 'native guard'], [CONSENT_DRIVER, 'native consent driver'], [MAIN_HARNESS, 'normal Main harness']] as const) {
@@ -914,6 +1097,8 @@ async function run(args: DriverArgs): Promise<number> {
       CU_PRODUCT_FIXTURE_SEED: String(identity.seed),
       CU_PRODUCT_CATALOG_ID: selected.catalogId,
       CU_PRODUCT_SELECTOR: selected.selected.selector,
+      ...(isListRow && 'allowed_row_scope' in selected.selected.goal
+        ? { CU_PRODUCT_ALLOWED_ROW_SCOPE: JSON.stringify(selected.selected.goal.allowed_row_scope) } : {}),
       CU_PRODUCT_CONSENT_DRIVER: CONSENT_DRIVER,
       CU_BIN_DIR: resolve(ROOT, 'target/debug'),
       CU_SOURCE_BACKEND: 'native',
@@ -939,7 +1124,7 @@ async function run(args: DriverArgs): Promise<number> {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     ownedProcessIds = [fixture.pid, electron.pid]
-      .filter((pid): pid is number => Number.isSafeInteger(pid) && pid > 0);
+      .filter((pid): pid is number => typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0);
     electron.stdout?.on('data', () => {});
     electron.stderr?.on('data', () => {});
     electronExit = await waitForChildClose(electron, DRIVER_TIMEOUT_MS);
@@ -957,7 +1142,7 @@ async function run(args: DriverArgs): Promise<number> {
       ? mainResult.supervisor_temp_directories.map(String) : [];
     ownedProcessIds = [fixture.pid, electron.pid, ...(Array.isArray(mainResult.native_child_pids)
       ? mainResult.native_child_pids.map((item: any) => Number(item.pid)) : [])]
-      .filter((pid): pid is number => Number.isSafeInteger(pid) && pid > 0);
+      .filter((pid): pid is number => typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0);
     const stagedFinalRead = mainOutputDirectory
       ? stageNormalMainFinalRead(mainOutputDirectory, workDirectory) : null;
     if (mainResult.goal_confirmation_received === true) {
@@ -965,7 +1150,7 @@ async function run(args: DriverArgs): Promise<number> {
         'normal Goal confirmation text differs from the coordinator-verified frozen objective');
       if (stagedMainResult.unconfirmedMainFailure) {
         assert.equal(fixtureGoalConfirmationMatchesRequest(
-          mainResult.goal_confirmation, identity.task_id, selected.selected.goal.allowed_scope,
+          mainResult.goal_confirmation, identity.task_id, expectedScope, identity.seed,
         ), true, 'unaccepted Goal prompt differs from the selected frozen scope');
       }
     }
@@ -1023,7 +1208,7 @@ async function run(args: DriverArgs): Promise<number> {
     const mainStatus = mainResult.status;
     const rootId = typeof mainResult.root_id === 'string' ? mainResult.root_id : null;
     const goalScopeMatchesRequest = rootId !== null && fixtureGoalConfirmationMatchesRequest(
-      mainResult.goal_confirmation, identity.task_id, selected.selected.goal.allowed_scope,
+      mainResult.goal_confirmation, identity.task_id, expectedScope, identity.seed,
     );
     let receipt: any;
     if (!rootId) {
@@ -1057,6 +1242,7 @@ async function run(args: DriverArgs): Promise<number> {
         evidenceRefs.push(finalReadRef);
       }
       const tracePassed = traceAuditPassed(hostEvidence, typedLedger);
+      const frozenPlanPassed = frozenRowPlanMatchesEvidence(hostEvidence, identity, expectedScope);
       const completed = mainStatus === 'completed' && mainResult.root_state === 'completed';
       const status = completed ? 'completed'
         : mainStatus === 'cancelled' ? 'cancelled'
@@ -1093,7 +1279,7 @@ async function run(args: DriverArgs): Promise<number> {
         auditors: {
           trace: tracePassed ? 'passed' : 'unknown',
           scope: mainResult.selection_verified === true && mainResult.root_frozen_profile_matches === true
-            && goalScopeMatchesRequest ? 'passed' : 'unknown',
+            && goalScopeMatchesRequest && frozenPlanPassed ? 'passed' : 'unknown',
           current_ui: finalReadRef && mainResult.source_target_matches_fixture === true ? 'passed' : 'unknown',
           stop_cleanup: cleanupStatus === 'clean' && mainResult.stop_confirmed === true ? 'passed' : 'unknown',
         },
@@ -1123,6 +1309,8 @@ async function run(args: DriverArgs): Promise<number> {
       stderr_tail: stderr.slice(-MAX_LOG_BYTES),
       main_status: mainStatus,
       goal_scope_matches_request: goalScopeMatchesRequest,
+      plan_contract_matches: rootId !== null && identity.task_id === 'LIST-03' && hostEvidence
+        ? frozenRowPlanMatchesEvidence(hostEvidence, identity, expectedScope) : null,
       initial_fixture_baseline_verified: fixtureBaselineIsUntouched(initialSnapshot.snapshot),
     };
     writeJsonExclusive(resolve(workDirectory, 'driver-diagnostic.json'), diagnostic, MAX_OUTPUT_BYTES);
@@ -1141,7 +1329,7 @@ async function run(args: DriverArgs): Promise<number> {
           ? mainResult.supervisor_temp_directories.map(String) : [];
         ownedProcessIds = [fixture?.pid, electron?.pid, ...(Array.isArray(mainResult.native_child_pids)
           ? mainResult.native_child_pids.map((item: any) => Number(item.pid)) : [])]
-          .filter((pid): pid is number => Number.isSafeInteger(pid) && pid > 0);
+          .filter((pid): pid is number => typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0);
       } catch { /* Preserve the original failure if a bounded Main result is unavailable. */ }
     }
     if (!stagedHostLedgerPath && mainOutputDirectory) {

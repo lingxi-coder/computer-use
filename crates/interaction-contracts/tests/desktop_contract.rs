@@ -96,8 +96,8 @@ fn fixtures_get_the_declared_verdicts_from_schema_and_decoder() {
         }
     }
     assert_eq!(
-        valid, 44,
-        "36 canonical message samples, one typed scoped task, one frozen task, one activation variant, one scoped refresh, one browser refresh request, and three synthetic browser execution samples"
+        valid, 49,
+        "36 canonical message samples, one typed scoped task, one frozen control task, one frozen row task, one activation variant, one scoped refresh, one browser refresh request, two synthetic row viewport scroll samples, two synthetic row viewport preparation samples, and three synthetic browser execution samples"
     );
     assert!(structural >= 10, "structural rejections are exercised");
     assert!(semantic >= 10, "decode-only invariants are exercised");

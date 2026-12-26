@@ -456,6 +456,10 @@ func runDeviceTests(goldenPath: String) throws -> DeviceTestResult {
     passed += try runTableColumnContextTests(startingAt: passed)
     passed += try runRowBindingContextTests(startingAt: passed)
     passed += try runRowContextWitnessTests(startingAt: passed)
+    passed += try runRowRevisitNavigationTests(startingAt: passed)
+    passed += try runViewportScrollTests(startingAt: passed)
+    passed += try runRowPopupTests(startingAt: passed)
+    passed += try runModalContextWitnessTests(startingAt: passed)
     passed += try runMenuPathBoundaryTests(startingAt: passed)
     try check(optionalAXTextReadStatusTestsPass())
     let contextWitness = try deviceContextWitnessJSON(fingerprint: fp, displayFrame: testFrame)
@@ -972,6 +976,7 @@ func runDeviceTests(goldenPath: String) throws -> DeviceTestResult {
     passed += try runOwnedDocumentValueSetterTests()
     passed += try runOwnedValueStopSequenceTests()
     passed += try runOwnedTransientInventoryTests()
+    passed += try runAtomicUntitledFirstSaveTests().count
     return DeviceTestResult(passed: passed)
 }
 

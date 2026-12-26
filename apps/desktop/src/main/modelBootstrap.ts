@@ -202,5 +202,7 @@ export function hostEnvironment(parent: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   for (const name of ['PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ']) {
     if (typeof parent[name] === 'string') result[name] = parent[name];
   }
+  // Exact opt-in for bounded, content-free native row gate diagnostics.
+  if (parent['CU_ROW_EVIDENCE_DIAGNOSTICS'] === '1') result['CU_ROW_EVIDENCE_DIAGNOSTICS'] = '1';
   return result;
 }

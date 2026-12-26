@@ -74,6 +74,12 @@ export type HeadlessDiagnosticStage =
   | 'checkbox_action_geometry'
   | 'checkbox_action_hit_test'
   | 'checkbox_action_input'
+  | 'text_input_action_snapshot'
+  | 'text_input_identity'
+  | 'text_input_dom_state'
+  | 'text_input_ax'
+  | 'text_input_focus'
+  | 'text_input_input'
   | 'observation'
   | 'screenshot'
   | 'cleanup'
@@ -105,7 +111,10 @@ export type HeadlessCdpCommandMethod =
   | 'Accessibility.getPartialAXTree'
   | 'DOM.getContentQuads'
   | 'DOM.getNodeForLocation'
+  | 'DOM.focus'
   | 'Input.synthesizeTapGesture'
+  | 'Input.dispatchKeyEvent'
+  | 'Input.insertText'
   | 'Page.enable'
   | 'Accessibility.enable'
   | 'Emulation.setScriptExecutionDisabled'
@@ -187,6 +196,19 @@ export interface HeadlessCheckboxState {
   readonly blockedByAriaOrInert: boolean;
 }
 
+export interface HeadlessTextInputState {
+  readonly backendDOMNodeId: number;
+  readonly kind: 'input_text' | 'textarea' | null;
+  readonly value: string | null;
+  readonly disabled: boolean;
+  readonly readOnly: boolean;
+  readonly documentUrl: string;
+  readonly connected: boolean;
+  readonly topDocument: boolean;
+  readonly nativeTextInput: boolean;
+  readonly blockedByAriaOrInert: boolean;
+}
+
 export interface HeadlessBrowserProvenance {
   readonly browserSessionId: string;
   readonly browserContextId: string;
@@ -261,6 +283,8 @@ export interface HeadlessObservation {
   readonly rawAX: CdpAXTree;
   /** Native checkbox properties resolved from AX backend DOM node IDs when available. */
   readonly checkboxStates?: readonly HeadlessCheckboxState[];
+  /** DOM-qualified native text controls and their bounded accessibility values. */
+  readonly textInputStates?: readonly HeadlessTextInputState[];
   /** The unmodified, runtime-checked Page.getLayoutMetrics result. */
   readonly layoutMetrics: Readonly<JsonRecord>;
 }
@@ -296,6 +320,18 @@ function requiredString(value: unknown, maximumBytes = 256): value is string {
     && Buffer.byteLength(value, 'utf8') <= maximumBytes;
 }
 
+function hasUnpairedSurrogate(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) return true;
+  }
+  return false;
+}
+
 function requireIdentifier(value: unknown): string {
   if (!requiredString(value)) throw new HeadlessBrowserError('protocol_error');
   return value;
@@ -316,6 +352,17 @@ const CHECKBOX_SELECTORS = {
   checked: 'input[type="checkbox" i]:checked',
   indeterminate: 'input[type="checkbox" i]:indeterminate',
   blocked: 'input[type="checkbox" i][aria-disabled="true" i], [aria-disabled="true" i] input[type="checkbox" i], input[type="checkbox" i][inert], [inert] input[type="checkbox" i]',
+} as const;
+
+const TEXT_INPUT_SELECTORS = {
+  inputText: 'input[type="text" i]',
+  textArea: 'textarea',
+  disabledInputText: 'input[type="text" i]:disabled',
+  disabledTextArea: 'textarea:disabled',
+  readOnlyInputText: 'input[type="text" i][readonly]',
+  readOnlyTextArea: 'textarea[readonly]',
+  blockedInputText: 'input[type="text" i][aria-disabled="true" i], [aria-disabled="true" i] input[type="text" i], input[type="text" i][inert], [inert] input[type="text" i]',
+  blockedTextArea: 'textarea[aria-disabled="true" i], [aria-disabled="true" i] textarea, textarea[inert], [inert] textarea',
 } as const;
 
 interface CheckboxDOMDocument {
@@ -601,7 +648,10 @@ export class CdpPipe {
   }
 
   /** Fixed no-script DOM state read for one already-bound backend node. */
-  captureActionSnapshot(sessionId: string): Promise<JsonRecord> {
+  captureActionSnapshot(
+    sessionId: string,
+    diagnosticStage: HeadlessDiagnosticStage = 'checkbox_action_snapshot',
+  ): Promise<JsonRecord> {
     return this.checkedResult(this.command('DOMSnapshot.captureSnapshot', {
       computedStyles: ['display', 'visibility', 'opacity', 'pointer-events'],
       includeDOMRects: true,
@@ -615,7 +665,7 @@ export class CdpPipe {
         throw new HeadlessBrowserError('protocol_error');
       }
       return value;
-    }, 'checkbox_action_snapshot');
+    }, diagnosticStage);
   }
 
   partialAXTreeForBackendNode(sessionId: string, backendDOMNodeId: number): Promise<JsonRecord> {
@@ -671,6 +721,56 @@ export class CdpPipe {
       }
       return value;
     }, 'checkbox_action_hit_test');
+  }
+
+  /** Focuses only the already-bound native input; callers revalidate focus before typing. */
+  focusTextInput(sessionId: string, backendDOMNodeId: number): Promise<void> {
+    if (!requiredString(sessionId) || !positiveDOMId(backendDOMNodeId)) {
+      return Promise.reject(new HeadlessBrowserError('invalid_input'));
+    }
+    return this.emptyAcknowledgement(this.command('DOM.focus', { backendNodeId: backendDOMNodeId }, sessionId),
+      'DOM.focus', 'text_input_focus');
+  }
+
+  /** Replace the focused field's contents using one bounded, guarded CDP action. */
+  async replaceFocusedText(
+    sessionId: string,
+    value: string,
+    inputGuard: HeadlessInputWriteGuard,
+  ): Promise<{ readonly submittedMonotonicMs: number; readonly inputEndMonotonicMs: number }> {
+    if (!requiredString(sessionId) || typeof value !== 'string' || Buffer.byteLength(value, 'utf8') > 2_048
+      || value.includes('\0') || hasUnpairedSurrogate(value)
+      || !Number.isFinite(inputGuard.deadlineMonotonicMs) || inputGuard.deadlineMonotonicMs < 0
+      || typeof inputGuard.isActive !== 'function' || typeof inputGuard.onWriteStart !== 'function') {
+      throw new HeadlessBrowserError('invalid_input');
+    }
+
+    let submittedMonotonicMs: number | null = null;
+    const guardedWrite: HeadlessInputWriteGuard = {
+      deadlineMonotonicMs: inputGuard.deadlineMonotonicMs,
+      isActive: inputGuard.isActive,
+      onWriteStart: (time) => {
+        inputGuard.onWriteStart(time);
+        if (submittedMonotonicMs === null) submittedMonotonicMs = time;
+      },
+    };
+    const keyEvent = (type: 'keyDown' | 'keyUp', key: 'a' | 'Backspace', code: 'KeyA' | 'Backspace',
+                      modifiers: number, windowsVirtualKeyCode: number): Promise<void> =>
+      this.emptyAcknowledgement(this.command('Input.dispatchKeyEvent', {
+        type, key, code, modifiers, windowsVirtualKeyCode, nativeVirtualKeyCode: 0,
+      }, sessionId, guardedWrite), 'Input.dispatchKeyEvent', 'text_input_input');
+
+    await keyEvent('keyDown', 'a', 'KeyA', 4, 65);
+    await keyEvent('keyUp', 'a', 'KeyA', 4, 65);
+    if (value.length > 0) {
+      await this.emptyAcknowledgement(this.command('Input.insertText', { text: value }, sessionId, guardedWrite),
+        'Input.insertText', 'text_input_input');
+    } else {
+      await keyEvent('keyDown', 'Backspace', 'Backspace', 0, 8);
+      await keyEvent('keyUp', 'Backspace', 'Backspace', 0, 8);
+    }
+    if (submittedMonotonicMs === null) throw new HeadlessBrowserInputNotSubmitted('unavailable');
+    return { submittedMonotonicMs, inputEndMonotonicMs: performance.now() };
   }
 
   /** One closed native mouse tap; no caller-controlled command or gesture flags. */
@@ -736,6 +836,74 @@ export class CdpPipe {
           connected: true, topDocument: true, nativeCheckbox, blockedByAriaOrInert: blocked.includes(id) });
       });
     }, 'checkbox_identity');
+  }
+
+  async readTextInputStates(
+    sessionId: string,
+    backendDOMNodeIds: readonly number[],
+  ): Promise<readonly HeadlessTextInputState[]> {
+    if (!requiredString(sessionId) || !Array.isArray(backendDOMNodeIds) || backendDOMNodeIds.length > 32
+      || !backendDOMNodeIds.every(positiveDOMId) || new Set(backendDOMNodeIds).size !== backendDOMNodeIds.length) {
+      throw new HeadlessBrowserError('invalid_input');
+    }
+    if (backendDOMNodeIds.length === 0) return [];
+
+    const readDocument = () => this.checkedResult(
+      this.command('DOM.getDocument', { depth: -1, pierce: false }, sessionId),
+      'DOM.getDocument', value => checkboxDOMDocument(value, this.fixtureUrl), 'text_input_identity',
+    );
+    const before = await readDocument();
+    const query = (selector: typeof TEXT_INPUT_SELECTORS[keyof typeof TEXT_INPUT_SELECTORS]) => this.checkedResult(
+      this.command('DOM.querySelectorAll', { nodeId: before.rootId, selector }, sessionId),
+      'DOM.querySelectorAll', value => {
+        if (!exactKeys(value, ['nodeIds']) || !Array.isArray(value.nodeIds) || value.nodeIds.length > 32
+          || !value.nodeIds.every(positiveDOMId) || new Set(value.nodeIds).size !== value.nodeIds.length
+          || value.nodeIds.some(id => !before.nodes.has(id))) throw new HeadlessBrowserError('protocol_error');
+        return value.nodeIds as number[];
+      }, 'text_input_dom_state',
+    );
+    const inputText = await query(TEXT_INPUT_SELECTORS.inputText);
+    const textArea = await query(TEXT_INPUT_SELECTORS.textArea);
+    const nativeNodes = [...inputText, ...textArea];
+    const nativeSet = new Set(nativeNodes);
+    if (nativeSet.size !== nativeNodes.length || nativeNodes.length > 32) {
+      throw new HeadlessBrowserError('protocol_error', { stage: 'text_input_dom_state', commandMethod: 'DOM.querySelectorAll' });
+    }
+    const disabled = [...await query(TEXT_INPUT_SELECTORS.disabledInputText), ...await query(TEXT_INPUT_SELECTORS.disabledTextArea)];
+    const readOnly = [...await query(TEXT_INPUT_SELECTORS.readOnlyInputText), ...await query(TEXT_INPUT_SELECTORS.readOnlyTextArea)];
+    const blocked = [...await query(TEXT_INPUT_SELECTORS.blockedInputText), ...await query(TEXT_INPUT_SELECTORS.blockedTextArea)];
+    const inputTextAgain = await query(TEXT_INPUT_SELECTORS.inputText);
+    const textAreaAgain = await query(TEXT_INPUT_SELECTORS.textArea);
+    const after = await readDocument();
+
+    return this.checkedResult(Promise.resolve({}), 'DOM.getDocument', () => {
+      if (before.identity !== after.identity
+        || inputText.length !== inputTextAgain.length || inputText.some((id, index) => inputTextAgain[index] !== id)
+        || textArea.length !== textAreaAgain.length || textArea.some((id, index) => textAreaAgain[index] !== id)
+        || [disabled, readOnly, blocked].some(ids => ids.some(id => !nativeSet.has(id)))) {
+        throw new HeadlessBrowserError('protocol_error');
+      }
+      return backendDOMNodeIds.map((backendDOMNodeId) => {
+        const nodeId = before.backendIds.get(backendDOMNodeId);
+        const node = nodeId === undefined ? undefined : before.nodes.get(nodeId);
+        const kind = nodeId !== undefined && inputText.includes(nodeId) && node?.nodeName === 'INPUT'
+          ? 'input_text' : nodeId !== undefined && textArea.includes(nodeId) && node?.nodeName === 'TEXTAREA'
+            ? 'textarea' : null;
+        const nativeTextInput = kind !== null && node?.nodeType === 1 && !node.isSVG;
+        return Object.freeze({
+          backendDOMNodeId,
+          kind,
+          value: null,
+          disabled: !nativeTextInput || disabled.includes(nodeId!),
+          readOnly: !nativeTextInput || readOnly.includes(nodeId!),
+          documentUrl: before.documentUrl,
+          connected: node !== undefined,
+          topDocument: node !== undefined,
+          nativeTextInput,
+          blockedByAriaOrInert: !nativeTextInput || blocked.includes(nodeId!),
+        });
+      });
+    }, 'text_input_identity');
   }
 
   /** Close the parent ends of the two debugging-pipe descriptors. */

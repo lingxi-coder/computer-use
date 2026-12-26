@@ -26,6 +26,8 @@ fn request(generation: u64, reason: PlanningReason) -> PlanningRequest {
         context: PlanningContext {
             user_text: TEXT.into(),
             allowed_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
             unknown_items: vec![],
             allowed_skills: vec!["ui.ensure_value".into()],
             recent_failures: vec![],

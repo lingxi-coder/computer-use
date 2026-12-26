@@ -4,6 +4,7 @@
 
 pub mod accounting;
 pub mod computer_accounting;
+pub mod visual_context_pack;
 
 use interaction_contracts::desktop::ids::{RequestId, RootTaskId};
 use interaction_contracts::desktop::planning::{
@@ -216,6 +217,8 @@ mod tests {
         PlanningContext {
             user_text: "turn it off".into(),
             allowed_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
             unknown_items: vec![],
             allowed_skills: vec![],
             recent_failures: vec![],

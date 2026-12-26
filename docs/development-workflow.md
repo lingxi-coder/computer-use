@@ -2,7 +2,21 @@
 
 本流程缩短实现反馈周期。完整设计 §26/§28 和 100 fixture + 20 TextEdit 的验收范围保持不变。
 
-## 当前交接（2026-10-10）
+## 当前交接（2026-10-24）
+
+- 2026-10-24 TextEdit 首次保存专用业务链已完成本地接线：Engine 持久保存脱敏的最终重开 Source 证明，专用审计关联五阶段回执、注册转换和最终 EffectResult；普通 Main 驱动与独立 evaluator 接入业务协调器。真实 Engine/Core 数据库和实际测试文件可通过组合回归，Main、Stop 和桌面输入部分仍是本地模拟。范围为 01–10，11–20 覆盖确认继续拒绝，通用单 intent 审计不放宽。详见[专用审计与业务驱动本地批次](validation/textedit-first-save-audit-local.md)。桌面测试继续暂缓，原 100 fixture +20 TextEdit 和完整 MVP 未验收。下列尚待接线的描述按其历史范围阅读。
+
+- 2026-10-24 继续本地推进：修复业务证据导出器和工作流结果读取器仍锁定 schema 9、拒绝当前 Host schema 13 的共同断点。生产迁移 SQLite 回归及直接消费者共 92 项、Main 类型检查和 Electron 构建通过；新权限边界与私有内容继续拒绝/脱敏。详见[当前 Host 结果读取](validation/host-current-schema-local.md)。桌面测试仍暂缓；TextEdit 专用业务驱动和多回执链独立审计仍待实现，不将 Root 本地完成或可导出计为业务验收。
+
+- 最新用户范围为本地实现 TextEdit 保存后的关闭重开、完整 Root 验证与结算，桌面测试继续稍后进行。普通冻结任务已接通五阶段首次保存、Main 注册转换、关闭重开、新只读会话独立读回与持久 Root 完成；本地证据与整合门见[关闭重开产品批次](validation/textedit-close-reopen-product-local.md)。父[首次保存批次](validation/textedit-first-save-product-local.md)及其 sealed checkpoint 保持原样。真实 TextEdit、原 100 fixture +20 TextEdit、§26/§28 和完整 MVP 仍未验收，不将本地夹具通过计为正式业务成功。下列“仍待实现”按历史阅读。
+
+- 当前用户要求继续本地实现和测试，原生桌面测试稍后进行。LIST-01 的专用当前读往返已通过两项生命周期回归，Engine 全量 590 项、Host 95 项及受影响四包 all-target 严格 Clippy 通过；MODAL Main admission、TextEdit 未保存文档只读观察与视觉历史纯模块已完成本地整合。TextEdit 首次 Save As 与保存后注册转换仍待实现；[2026-10-20 本地批次](validation/native-row-revisit-20261020.md)记录已通过检查和失败。诊断 08 仍未创建业务 Root；完整 MVP 和原 100 fixture + 20 TextEdit 保持未完成。只保留一个 Cargo/Swift/GUI 通道；先检查 Node 测试是否会隐式运行 Cargo，禁止并行默认配置构建。以下旧交接按历史阅读。
+
+- 最新用户决策：按 OpenAI 远程路线验收，固定 profile `openai-chatgpt` 与模型标识 `gpt-6-luna`，服务端权重版本未报告时记录 `provider_revision:null` 和派生的 `model_revision_unpinned:true`。保留原 100 fixture + 20 TextEdit、质量/安全/发行门；本地模型晋级另作后续。以下旧暂停与本地模型要求不覆盖此决策。
+
+- 用户已恢复 MVP 实现，并追加 Tasks 界面优化。当前 Tasks 已按 Apple design 与 Notion 文档布局调整，模型在任务时选择，历史全量搜索/游标分页及紧凑摘要已接齐。12 项 UI 回归、类型检查、构建和实际窗口渲染检查通过；手动点击因 UI 工具 `noWindowsAvailable` 未验收。工作流历史持久化、严格 scoped Host adapter、关联 Stop ACK 与固定浏览器文本档案已实现；原100 fixture+20 TextEdit 和完整 MVP 仍未完成。当前批次细节以 [2026-10-17 checkpoint](implementation/task-platform.md#2026-10-17-tasks-interface-and-current-integration-checkpoint) 为准，下列暂停和旧验证记录保留为历史。
+
+- 任务平台正在实现：[实现状态](implementation/task-platform.md)。Tasks 历史/详情与 Main 持久化已接入，Host 账本持久保留；任务提交关联回执、工作流草稿/步骤编辑、持久串行队列与新指令续接已接通。控制类工作流（只读 Host 状态、真实等待/确认）可试跑、发布和执行，定时编辑器/触发账本已接入；通用浏览器、原生/浏览器工作流动作、并行和语义恢复仍未完成。本轮按用户要求暂停；完整 MVP 与原业务验收门未完成，最终 GUI 试跑因界面工具绑定失效未验收。
 
 - 最新真实验证与直接连接批次：[live OAuth](validation/live-oauth-direct-connect-20261010.md)。用户已登录并授权测试；GPT-6 Luna 真实 S2 目标解释成功，模拟执行因重规划预算耗尽失败，未计业务成功。Keychain 重启重连成功；按用户要求移除模型/提供商连接确认弹窗，点击 Connect 按已选用途直接连接，保留输入/窗口/任务确认。41项相关测试、类型检查、构建通过；实时模型目录刷新仍失败，真实 refresh token 轮换尚未验收。
 

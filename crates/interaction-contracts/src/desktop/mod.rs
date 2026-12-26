@@ -27,20 +27,30 @@ pub mod frame;
 pub mod handshake;
 pub mod ids;
 pub mod message;
+pub mod modal;
+pub mod modal_activation;
+pub mod modal_activation_binding;
 pub mod operator;
 pub mod owned_document;
+pub mod owned_file_scope;
+pub mod owned_first_save;
+pub mod owned_overwrite;
 pub mod owned_input;
 pub mod owned_registration;
+pub mod owned_untitled_document;
 pub mod planning;
 pub mod primitive;
 pub mod row;
+pub mod row_revisit;
 pub mod samples;
 pub mod source;
 pub mod table_scope;
 pub mod task;
 pub mod verification;
+pub mod visual_memory;
 
 pub use owned_document::OwnedDocumentReceiverEvidence;
+pub use owned_untitled_document::OwnedUntitledDocumentReceiverEvidence;
 
 /// Reject empty, whitespace-only and control-character text, like I0 does.
 pub(crate) fn require_nonempty(field: &str, value: &str) -> Result<(), String> {

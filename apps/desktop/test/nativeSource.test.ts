@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import type { RowTableScope } from '@computer-use/desktop-api';
+import type { AllowedModalScope, AllowedRowEditScope, FrozenTaskProfile, RowTableScope } from '@computer-use/desktop-api';
 
-import { nativeSourceFromEnvironment, nativeSourceReadSettings, validateNativeSource } from '../src/main/nativeSource.js';
+import { modalScopeForFrozenTask, nativeSourceFromEnvironment, nativeSourceReadSettings, rowPopupScopeForFrozenTask, validateNativeSource } from '../src/main/nativeSource.js';
 import { Supervisor } from '../src/main/supervisor.js';
 
 function fixture() {
@@ -187,6 +187,162 @@ test('initial row scope uses an independent read-only Source window and forwards
       native_text_policy: 'registered_editor',
       native_text_window_id: 'window-9',
     }, 'existing explicit editing authorization retains its Source read policy');
+  } finally { f.dispose(); }
+});
+
+test('LIST-04 Source popup ceiling is projected from a frozen seed-bound goal and stays read-only', () => {
+  const f = fixture();
+  try {
+    const profile: FrozenTaskProfile = {
+      catalog_id: 'a'.repeat(64), goals_sha256: 'b'.repeat(64), seed: 1, selector: 'c'.repeat(64),
+      source_freeze_sha256: 'd'.repeat(64), source_request_sha256: 'e'.repeat(64), suite: 'fixture', task_id: 'LIST-04',
+    };
+    const tableScope: RowTableScope = {
+      scroll_path: [
+        { role: 'ax_scroll_area', label: 'Preferences content' },
+        { role: 'ax_scroll_area', label: 'Records' },
+      ],
+      column_headers: ['Record', 'Status', 'Updated'],
+    };
+    const allowedScope: AllowedRowEditScope = {
+      application: 'Interaction Fixture',
+      target: { table_scope: tableScope, conditions: [
+        { column_name: 'Record', value: { type: 'text', value: 'North team record 01' } },
+      ] },
+      editor: 'Status', desired: 'Reviewed', no_unrelated_rows: true, no_unrelated_controls: true,
+    };
+    const rowPopupScope = rowPopupScopeForFrozenTask(profile, allowedScope);
+    const readOnly = validateNativeSource({
+      helperPath: f.helperPath, bundleId: 'com.lingxi.computer-user.mvp-fixture', pid: 42,
+      sourceReadWindowId: 'window-9', tableScope, rowPopupScope,
+    });
+    assert.equal(readOnly.authorizedWindowId, undefined, 'Source popup scope cannot grant a Device window permission');
+    assert.equal(readOnly.rowPopupScope?.profile_id, 'list04-record-status-en-v1');
+    const settings = nativeSourceReadSettings(readOnly);
+    assert.equal(settings['native_row_popup_scope'], JSON.stringify(rowPopupScope));
+    assert.equal(settings['native_table_scope'], JSON.stringify(tableScope));
+    assert.equal(settings['native_text_policy'], 'registered_editor');
+    const chineseProfile = { ...profile, seed: 2 };
+    const chineseScope: AllowedRowEditScope = {
+      application: 'Interaction Fixture',
+      target: { table_scope: {
+        scroll_path: [
+          { role: 'ax_scroll_area', label: '偏好设置内容' },
+          { role: 'ax_scroll_area', label: '记录' },
+        ],
+        column_headers: ['记录', '状态', '更新时间'],
+      }, conditions: [{ column_name: '记录', value: { type: 'text', value: '北区团队记录 02' } }] },
+      editor: '状态', desired: '已审核', no_unrelated_rows: true, no_unrelated_controls: true,
+    };
+    assert.equal(rowPopupScopeForFrozenTask(chineseProfile, chineseScope).profile_id, 'list04-record-status-zh-v1');
+    assert.throws(() => rowPopupScopeForFrozenTask(profile, chineseScope), /seed-bound frozen LIST-04 goal/,
+      'a full locale substitution cannot override the frozen seed language');
+    assert.equal(nativeSourceFromEnvironment({
+      CU_SOURCE_BACKEND: 'native', CU_TARGET_BUNDLE_ID: 'com.lingxi.computer-user.mvp-fixture',
+      CU_TARGET_PID: '42', CU_SOURCE_ROW_POPUP_SCOPE: JSON.stringify(rowPopupScope),
+    }, f.binaries)?.rowPopupScope, undefined,
+    'environment variables cannot install a row-popup ceiling');
+  } finally { f.dispose(); }
+});
+
+test('MODAL Source configuration is a fixed-parent, mutually exclusive observation-only request', () => {
+  const f = fixture();
+  try {
+    const profile: FrozenTaskProfile = {
+      catalog_id: 'a'.repeat(64), goals_sha256: 'b'.repeat(64), seed: 1, selector: 'c'.repeat(64),
+      source_freeze_sha256: 'd'.repeat(64), source_request_sha256: 'e'.repeat(64), suite: 'fixture', task_id: 'MODAL-01',
+    };
+    const chinese: AllowedModalScope = {
+      kind: 'dismiss_notice', application: 'Interaction Fixture', modal: '会话提示', control: '继续',
+      background: 'unchanged', no_unrelated_controls: true,
+    };
+    const fixed = {
+      helperPath: f.helperPath, bundleId: 'com.lingxi.computer-user.mvp-fixture', pid: 42,
+      sourceReadWindowId: 'window-9', modalParentWindowId: 'window-9',
+      modalScope: modalScopeForFrozenTask(profile, chinese),
+    };
+    const readOnly = validateNativeSource(fixed);
+    assert.equal(readOnly.authorizedWindowId, undefined);
+    assert.deepEqual(nativeSourceReadSettings(readOnly), {
+      native_modal_scope: JSON.stringify(chinese),
+      native_modal_parent_window_id: 'window-9',
+    }, 'MODAL emits exactly its two Source settings, with no text/table/row policy');
+    const authorizedParent = validateNativeSource({
+      helperPath: f.helperPath, bundleId: 'com.lingxi.computer-user.mvp-fixture', pid: 42,
+      authorizedWindowId: 'window-9', modalParentWindowId: 'window-9', modalScope: chinese,
+    });
+    assert.equal(authorizedParent.sourceReadWindowId, 'window-9', 'an explicit prior authorization is retained only as a fixed read window');
+    assert.deepEqual(nativeSourceReadSettings(authorizedParent), nativeSourceReadSettings(readOnly));
+
+    const englishProfile = { ...profile, seed: 2 };
+    const english: AllowedModalScope = {
+      kind: 'dismiss_notice', application: 'Interaction Fixture', modal: 'Session notice', control: 'Continue',
+      background: 'unchanged', no_unrelated_controls: true,
+    };
+    assert.deepEqual(modalScopeForFrozenTask(englishProfile, english), english);
+    assert.throws(() => modalScopeForFrozenTask(profile, english), /seed-bound frozen MODAL goal/,
+      'a full locale substitution cannot override the frozen seed language');
+    assert.throws(() => modalScopeForFrozenTask({ ...profile, task_id: 'LIST-01' }, english), /resolved frozen MODAL profile/);
+
+    for (const overrides of [
+      { modalParentWindowId: undefined },
+      { modalParentWindowId: 'window-10' },
+      { sourceReadWindowId: undefined },
+      { authorizedWindowId: 'window-10' },
+      { tableScope: { scroll_path: [{ role: 'ax_scroll_area' as const, label: 'Records' }], column_headers: ['Record'] as [string, ...string[]] } },
+      { rowPopupScope: {} as never },
+      { backgroundWindowId: 'window-9' },
+      { authorizedBackgroundWindowId: 'window-9' },
+      { referencePlanner: true },
+      { bundleId: 'com.apple.TextEdit' },
+    ]) {
+      assert.throws(() => validateNativeSource({ ...fixed, ...overrides } as never),
+        /modal scope and fixed parent|fixed foreground Interaction Fixture|Source read and authorized windows|row-popup|Background AX read policy|Background AX authorization/);
+    }
+    assert.throws(() => validateNativeSource({ ...fixed, modalScope: undefined }), /scope and fixed parent/);
+    assert.throws(() => nativeSourceReadSettings({ ...fixed, tableScope: { scroll_path: [], column_headers: [] } as never }), /exact fixed foreground modal observation scope/);
+    assert.throws(() => validateNativeSource({ ...fixed, modalScope: { ...english, no_unrelated_controls: false } as never }), /exact frozen MODAL profile/);
+    assert.throws(() => validateNativeSource({ ...fixed, modalScope: { ...english, extra: 'value' } as never }), /exact frozen MODAL profile/);
+    assert.equal(nativeSourceFromEnvironment({
+      CU_SOURCE_BACKEND: 'native', CU_TARGET_BUNDLE_ID: fixed.bundleId, CU_TARGET_PID: '42',
+      CU_SOURCE_MODAL_SCOPE: JSON.stringify(chinese), CU_SOURCE_MODAL_PARENT_WINDOW_ID: 'window-9',
+    }, f.binaries)?.modalScope, undefined, 'environment variables cannot install a MODAL scope');
+  } finally { f.dispose(); }
+});
+
+test('Native Source rejects a popup ceiling without its matching fixed row table and registered fixture process', () => {
+  const f = fixture();
+  try {
+    const profile: FrozenTaskProfile = {
+      catalog_id: 'a'.repeat(64), goals_sha256: 'b'.repeat(64), seed: 1, selector: 'c'.repeat(64),
+      source_freeze_sha256: 'd'.repeat(64), source_request_sha256: 'e'.repeat(64), suite: 'fixture', task_id: 'LIST-04',
+    };
+    const tableScope: RowTableScope = {
+      scroll_path: [
+        { role: 'ax_scroll_area', label: 'Preferences content' },
+        { role: 'ax_scroll_area', label: 'Records' },
+      ],
+      column_headers: ['Record', 'Status', 'Updated'],
+    };
+    const allowedScope: AllowedRowEditScope = {
+      application: 'Interaction Fixture',
+      target: { table_scope: tableScope, conditions: [
+        { column_name: 'Record', value: { type: 'text', value: 'North team record 01' } },
+      ] },
+      editor: 'Status', desired: 'Reviewed', no_unrelated_rows: true, no_unrelated_controls: true,
+    };
+    const rowPopupScope = rowPopupScopeForFrozenTask(profile, allowedScope);
+    assert.throws(() => validateNativeSource({ helperPath: f.helperPath,
+      bundleId: 'com.lingxi.computer-user.mvp-fixture', pid: 42, tableScope, rowPopupScope }), /Source-only fixed window/);
+    assert.throws(() => validateNativeSource({ helperPath: f.helperPath,
+      bundleId: 'com.apple.TextEdit', pid: 42, sourceReadWindowId: 'window-9', tableScope, rowPopupScope }), /fixed foreground Interaction Fixture/);
+    assert.throws(() => validateNativeSource({ helperPath: f.helperPath,
+      bundleId: 'com.lingxi.computer-user.mvp-fixture', pid: 42, sourceReadWindowId: 'window-9',
+      tableScope: { scroll_path: [{ role: 'ax_scroll_area', label: 'Preferences content' },
+        { role: 'ax_scroll_area', label: 'Projects' }], column_headers: ['Name', 'Owner', 'Status'] }, rowPopupScope }), /must exactly match/);
+    assert.throws(() => validateNativeSource({ helperPath: f.helperPath,
+      bundleId: 'com.lingxi.computer-user.mvp-fixture', pid: 42, sourceReadWindowId: 'window-9', tableScope,
+      rowPopupScope: { ...rowPopupScope, allowed_choices: ['Open', 'Delete'] } }), /registered LIST-04 profile/);
   } finally { f.dispose(); }
 });
 

@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 use super::browser::{
-    BrowserObservedBool, BrowserPageProfile, BrowserReadScope, MAX_BROWSER_SAFE_INTEGER,
-    browser_contract_golden_snapshots, derive_browser_checkbox_binding, valid_scope_uuid,
+    BrowserObservedBool, BrowserPageProfile, BrowserReadScope, BrowserTargetBinding,
+    MAX_BROWSER_SAFE_INTEGER, browser_contract_golden_snapshots, derive_browser_checkbox_binding,
+    valid_scope_uuid,
 };
 use super::browser_execution::{BrowserAction, BrowserActionIntent, BrowserExecutionObservation};
 use super::device::{PermitRef, SourceFreshness, SurfaceRef};
@@ -27,6 +28,17 @@ const MAX_REPLY_GRACE_MS: u64 = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct BrowserControlGoldenFrames {
+    pub bootstrap: BrowserControlBootstrap,
+    pub hello: BrowserControlHello,
+    pub ready: BrowserControlReady,
+    pub submit: BrowserControlSubmit,
+    pub reply: BrowserControlReply,
+    pub text_input: BrowserControlTextInputGoldenFrames,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserControlTextInputGoldenFrames {
     pub bootstrap: BrowserControlBootstrap,
     pub hello: BrowserControlHello,
     pub ready: BrowserControlReady,
@@ -149,7 +161,151 @@ pub fn browser_control_contract_golden_frames() -> Result<BrowserControlGoldenFr
         failure_code: None,
     };
     reply.validate_against(&submit)?;
+    let text_input_snapshot = snapshots
+        .into_iter()
+        .find(|snapshot| snapshot.snapshot_id == "text-input-golden")
+        .ok_or("synthetic browser control fixture lacks its text input golden")?;
+    let text_input = browser_control_text_input_golden_frames(text_input_snapshot)?;
     Ok(BrowserControlGoldenFrames {
+        bootstrap,
+        hello,
+        ready,
+        submit,
+        reply,
+        text_input,
+    })
+}
+
+fn browser_control_text_input_golden_frames(
+    mut authority_snapshot: super::browser::BrowserPageSnapshot,
+) -> Result<BrowserControlTextInputGoldenFrames, String> {
+    authority_snapshot.snapshot_id = "text-control-authority-read".into();
+    authority_snapshot.source_sequence = 20;
+    authority_snapshot.observed_ms = 200;
+    authority_snapshot.read_finished_ms = 205;
+    authority_snapshot.nodes[2]
+        .text_input
+        .as_mut()
+        .ok_or("synthetic text input fixture has no native text evidence")?
+        .value
+        .clear();
+    authority_snapshot.validate()?;
+
+    let mut execution_snapshot = authority_snapshot.clone();
+    execution_snapshot.snapshot_id = "text-control-execution-read".into();
+    execution_snapshot.source_sequence = 21;
+    execution_snapshot.observed_ms = 210;
+    execution_snapshot.read_finished_ms = 215;
+    execution_snapshot.validate()?;
+
+    let scope = BrowserReadScope {
+        scope_id: "550e8400-e29b-41d4-a716-446655440003".into(),
+        generation: 1,
+        context: authority_snapshot.context.clone(),
+        clock_domain: authority_snapshot.clock_domain.clone(),
+        issued_ms: 190,
+    };
+    scope.validate()?;
+    let authority_evidence = control_text_observation(
+        &authority_snapshot,
+        &scope,
+        "text-control-authority-binding",
+        1,
+    )?;
+    let execution_evidence = control_text_observation(
+        &execution_snapshot,
+        &scope,
+        "text-control-execution-binding",
+        2,
+    )?;
+    let intent = BrowserActionIntent {
+        intent_id: "text-control-intent-1".into(),
+        attempt_id: "text-control-attempt-1".into(),
+        task_id: "text-control-task-1".into(),
+        task_revision: 1,
+        root_epoch: 1,
+        session_epoch: scope.context.session_epoch,
+        permit: PermitRef {
+            id: "text-control-permit-1".into(),
+            generation: 1,
+        },
+        evidence: Box::new(execution_evidence),
+        latest_start_ms: 310,
+        duration_ms: 10,
+        action: BrowserAction::SetText {
+            value: "Hello".into(),
+        },
+    };
+    intent.validate()?;
+    let authority = BrowserControlAuthority {
+        task_id: intent.task_id.clone(),
+        task_revision: intent.task_revision,
+        root_epoch: intent.root_epoch,
+        attempt_id: intent.attempt_id.clone(),
+        permit: intent.permit.clone(),
+        stop_seq: 0,
+        command_start_ms: 310,
+        command_end_ms: 320,
+        valid_until_ms: authority_evidence.valid_until_ms,
+        reply_deadline_ms: 340,
+    };
+    let submit = BrowserControlSubmit {
+        version: BROWSER_CONTROL_VERSION,
+        request_id: "550e8400-e29b-41d4-a716-446655440004".into(),
+        channel_generation: 1,
+        session_epoch: scope.context.session_epoch,
+        scope_id: scope.scope_id.clone(),
+        scope_generation: scope.generation,
+        sequence: 1,
+        intent: Box::new(intent),
+        authority: Box::new(authority),
+        authority_evidence: Box::new(authority_evidence),
+    };
+    submit.validate()?;
+
+    let bootstrap = BrowserControlBootstrap {
+        version: BROWSER_CONTROL_VERSION,
+        token: BrowserControlToken::new("22".repeat(32))?,
+        channel_generation: 1,
+        browser_page_profile: BrowserPageProfile::FixtureTextInput,
+        scope: Box::new(scope),
+    };
+    bootstrap.validate()?;
+    let hello = BrowserControlHello {
+        version: BROWSER_CONTROL_VERSION,
+        token: bootstrap.token.clone(),
+        channel_generation: bootstrap.channel_generation,
+        session_epoch: bootstrap.scope.context.session_epoch,
+        browser_page_profile: bootstrap.browser_page_profile,
+        scope_id: bootstrap.scope.scope_id.clone(),
+        scope_generation: bootstrap.scope.generation,
+    };
+    hello.validate_against(&bootstrap)?;
+    let ready = BrowserControlReady {
+        version: BROWSER_CONTROL_VERSION,
+        channel_generation: bootstrap.channel_generation,
+        session_epoch: bootstrap.scope.context.session_epoch,
+        scope_id: bootstrap.scope.scope_id.clone(),
+        scope_generation: bootstrap.scope.generation,
+        next_sequence: 1,
+    };
+    ready.validate_against(&hello)?;
+    let reply = BrowserControlReply {
+        version: BROWSER_CONTROL_VERSION,
+        request_id: submit.request_id.clone(),
+        channel_generation: submit.channel_generation,
+        session_epoch: submit.session_epoch,
+        scope_id: submit.scope_id.clone(),
+        scope_generation: submit.scope_generation,
+        sequence: submit.sequence,
+        intent_id: submit.intent.intent_id.clone(),
+        outcome: BrowserControlOutcome::Completed,
+        submitted_at_ms: Some(310),
+        input_end_ms: Some(320),
+        failure_code: None,
+    };
+    reply.validate_against(&submit)?;
+    Ok(BrowserControlTextInputGoldenFrames {
         bootstrap,
         hello,
         ready,
@@ -190,7 +346,32 @@ fn control_observation(
         scope: Box::new(scope.clone()),
         environment_revision,
         binding_ref: BindingRef::new(binding_id).map_err(|error| error.to_string())?,
-        binding: Box::new(binding),
+        binding: Box::new(BrowserTargetBinding::Checkbox(binding)),
+        valid_until_ms: snapshot.observed_ms + 1_500,
+        freshness: SourceFreshness::Verified,
+        dependencies: std::collections::BTreeMap::from([("browser_scope".into(), 1)]),
+    };
+    observation.validate()?;
+    Ok(observation)
+}
+
+fn control_text_observation(
+    snapshot: &super::browser::BrowserPageSnapshot,
+    scope: &BrowserReadScope,
+    binding_id: &str,
+    environment_revision: u64,
+) -> Result<BrowserExecutionObservation, String> {
+    let binding = super::browser::derive_browser_text_input_binding(snapshot, "Text entry")?;
+    let observation = BrowserExecutionObservation {
+        observation_id: snapshot.snapshot_id.clone(),
+        surface: SurfaceRef {
+            id: scope.context.page_target_id.clone(),
+            epoch: scope.context.session_epoch,
+        },
+        scope: Box::new(scope.clone()),
+        environment_revision,
+        binding_ref: BindingRef::new(binding_id).map_err(|error| error.to_string())?,
+        binding: Box::new(BrowserTargetBinding::TextInput(binding)),
         valid_until_ms: snapshot.observed_ms + 1_500,
         freshness: SourceFreshness::Verified,
         dependencies: std::collections::BTreeMap::from([("browser_scope".into(), 1)]),
@@ -586,29 +767,22 @@ fn validate_authority(
     }
     authority_evidence.validate()?;
     let permit_observation = intent.evidence.as_ref();
-    let permit_binding = &authority_evidence.binding;
-    let current_binding = &permit_observation.binding;
+    let permit_binding = authority_evidence.binding.as_ref();
+    let current_binding = permit_observation.binding.as_ref();
     let permit_sequence = authority_evidence.source_sequence();
     let current_sequence = permit_observation.source_sequence();
     let same_read = permit_sequence == current_sequence
         && authority_evidence.observation_id == permit_observation.observation_id
         && authority_evidence.observed_ms() == permit_observation.observed_ms()
-        && permit_binding.read_finished_ms == current_binding.read_finished_ms;
+        && permit_binding.read_finished_ms() == current_binding.read_finished_ms();
     let read_order_invalid = permit_sequence > current_sequence
         || (permit_sequence == current_sequence && !same_read)
         || (permit_sequence < current_sequence
-            && (permit_observation.observed_ms() < permit_binding.read_finished_ms
+            && (permit_observation.observed_ms() < permit_binding.read_finished_ms()
                 || authority_evidence.observation_id == permit_observation.observation_id));
     if authority_evidence.scope.as_ref() != permit_observation.scope.as_ref()
         || authority_evidence.clock_domain() != permit_observation.clock_domain()
-        || permit_binding.context != current_binding.context
-        || permit_binding.target_context_hash != current_binding.target_context_hash
-        || permit_binding.ax_node_id != current_binding.ax_node_id
-        || permit_binding.backend_dom_node_id != current_binding.backend_dom_node_id
-        || permit_binding.role != current_binding.role
-        || permit_binding.name != current_binding.name
-        || permit_binding.disabled != current_binding.disabled
-        || permit_binding.checked != current_binding.checked
+        || !permit_binding.same_observed_value(current_binding)
         || read_order_invalid
     {
         return Err(
@@ -627,7 +801,7 @@ fn validate_authority(
         .checked_add(MAX_REPLY_GRACE_MS)
         .filter(|time| *time <= MAX_BROWSER_SAFE_INTEGER)
         .unwrap_or(MAX_BROWSER_SAFE_INTEGER);
-    if authority.command_start_ms < permit_observation.binding.read_finished_ms
+    if authority.command_start_ms < permit_observation.binding.read_finished_ms()
         || authority.command_start_ms > intent.latest_start_ms
         || authority.command_end_ms != action_end
         || authority.valid_until_ms < authority.command_end_ms
@@ -638,9 +812,22 @@ fn validate_authority(
     {
         return Err("browser control authority has an invalid bounded command window".into());
     }
-    if matches!(intent.action, BrowserAction::SetCheckbox { checked } if checked == permit_binding.checked)
-    {
-        return Err("browser action does not change the Core-authorized checkbox value".into());
+    match (&intent.action, permit_binding) {
+        (BrowserAction::SetCheckbox { checked }, BrowserTargetBinding::Checkbox(binding))
+            if *checked == binding.checked =>
+        {
+            return Err("browser action does not change the Core-authorized checkbox value".into());
+        }
+        (BrowserAction::SetText { value }, BrowserTargetBinding::TextInput(binding))
+            if *value == binding.text_input.value =>
+        {
+            return Err("browser action does not change the Core-authorized text value".into());
+        }
+        (BrowserAction::SetCheckbox { .. }, BrowserTargetBinding::TextInput(_))
+        | (BrowserAction::SetText { .. }, BrowserTargetBinding::Checkbox(_)) => {
+            return Err("browser action type does not match Core-authorized target".into());
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -654,7 +841,10 @@ fn ensure_profile_context(
         .context
         .fixture_file_url
         .ends_with("/fixtures/headless/readonly-page.html")
-        || profile != BrowserPageProfile::FixtureBackgroundOption
+        || !matches!(
+            profile,
+            BrowserPageProfile::FixtureBackgroundOption | BrowserPageProfile::FixtureTextInput
+        )
     {
         return Err("browser control profile is not the owned static fixture".into());
     }
@@ -718,13 +908,56 @@ mod tests {
             frames.submit.authority_evidence.observation_id,
             frames.submit.intent.evidence.observation_id
         );
-        assert_eq!(
-            frames.submit.authority_evidence.binding.ax_node_id,
-            frames.submit.intent.evidence.binding.ax_node_id
+        assert!(
+            frames
+                .submit
+                .authority_evidence
+                .binding
+                .same_observed_value(&frames.submit.intent.evidence.binding)
+        );
+        assert_ne!(
+            frames.submit.authority_evidence.binding.snapshot_id(),
+            frames.submit.intent.evidence.binding.snapshot_id()
+        );
+        assert!(
+            frames.submit.authority_evidence.source_sequence()
+                < frames.submit.intent.evidence.source_sequence()
+        );
+
+        let text = &frames.text_input;
+        text.bootstrap.validate().unwrap();
+        text.hello.validate_against(&text.bootstrap).unwrap();
+        text.ready.validate_against(&text.hello).unwrap();
+        text.submit.validate().unwrap();
+        text.reply.validate_against(&text.submit).unwrap();
+        assert_ne!(
+            text.submit.authority_evidence.observation_id,
+            text.submit.intent.evidence.observation_id
+        );
+        assert!(
+            text.submit
+                .authority_evidence
+                .binding
+                .same_observed_value(&text.submit.intent.evidence.binding)
+        );
+        assert!(
+            text.submit.authority_evidence.source_sequence()
+                < text.submit.intent.evidence.source_sequence()
         );
         assert_eq!(
-            frames.submit.authority_evidence.binding.checked,
-            frames.submit.intent.evidence.binding.checked
+            text.bootstrap.browser_page_profile,
+            BrowserPageProfile::FixtureTextInput
+        );
+        assert!(matches!(
+            text.submit.intent.evidence.binding.as_ref(),
+            BrowserTargetBinding::TextInput(binding)
+                if binding.text_input.value.is_empty() && !binding.text_input.read_only
+        ));
+        assert_eq!(
+            text.submit.intent.action,
+            BrowserAction::SetText {
+                value: "Hello".into()
+            }
         );
     }
 
@@ -753,19 +986,36 @@ mod tests {
         assert!(changed_document.validate().is_err());
 
         let mut changed_node = frames.submit.clone();
-        changed_node.authority_evidence.binding.backend_dom_node_id += 1;
+        let BrowserTargetBinding::Checkbox(binding) =
+            changed_node.authority_evidence.binding.as_mut()
+        else {
+            panic!("golden browser evidence must be a checkbox binding")
+        };
+        binding.backend_dom_node_id += 1;
         assert!(changed_node.validate().is_err());
 
         let mut unchanged_action_value = frames.submit.clone();
-        unchanged_action_value.authority_evidence.binding.checked = true;
-        unchanged_action_value.intent.evidence.binding.checked = true;
+        let BrowserTargetBinding::Checkbox(binding) =
+            unchanged_action_value.authority_evidence.binding.as_mut()
+        else {
+            panic!("golden browser authority must be a checkbox binding")
+        };
+        binding.checked = true;
+        let BrowserTargetBinding::Checkbox(binding) =
+            unchanged_action_value.intent.evidence.binding.as_mut()
+        else {
+            panic!("golden browser intent must be a checkbox binding")
+        };
+        binding.checked = true;
         assert!(unchanged_action_value.validate().is_err());
 
         let mut newer_authority_evidence = frames.submit.clone();
-        newer_authority_evidence
-            .authority_evidence
-            .binding
-            .source_sequence += 2;
+        let BrowserTargetBinding::Checkbox(binding) =
+            newer_authority_evidence.authority_evidence.binding.as_mut()
+        else {
+            panic!("golden browser evidence must be a checkbox binding")
+        };
+        binding.source_sequence += 2;
         assert!(newer_authority_evidence.validate().is_err());
 
         let mut crossed_reply = frames.reply;
@@ -781,6 +1031,42 @@ mod tests {
         too_long_reply.authority.reply_deadline_ms =
             too_long_reply.authority.valid_until_ms + MAX_REPLY_GRACE_MS + 1;
         assert!(too_long_reply.validate().is_err());
+
+        let mut swapped_action = frames.text_input.submit.clone();
+        swapped_action.intent.action = BrowserAction::SetCheckbox { checked: true };
+        assert!(swapped_action.validate().is_err());
+
+        let mut swapped_proof = frames.text_input.submit.clone();
+        let mut text_snapshot = browser_contract_golden_snapshots()
+            .unwrap()
+            .into_iter()
+            .find(|snapshot| snapshot.snapshot_id == "text-input-golden")
+            .unwrap();
+        text_snapshot.snapshot_id = "text-control-authority-read".into();
+        text_snapshot.source_sequence = 20;
+        text_snapshot.observed_ms = 200;
+        text_snapshot.read_finished_ms = 205;
+        make_fixture_checkbox_known(&mut text_snapshot).unwrap();
+        let authority_checkbox = super::super::browser::derive_browser_checkbox_binding(
+            &text_snapshot,
+            "Background option",
+        )
+        .unwrap();
+        let mut execution_snapshot = text_snapshot.clone();
+        execution_snapshot.snapshot_id = "text-control-execution-read".into();
+        execution_snapshot.source_sequence = 21;
+        execution_snapshot.observed_ms = 210;
+        execution_snapshot.read_finished_ms = 215;
+        let execution_checkbox = super::super::browser::derive_browser_checkbox_binding(
+            &execution_snapshot,
+            "Background option",
+        )
+        .unwrap();
+        *swapped_proof.authority_evidence.binding =
+            BrowserTargetBinding::Checkbox(authority_checkbox);
+        *swapped_proof.intent.evidence.binding =
+            BrowserTargetBinding::Checkbox(execution_checkbox);
+        assert!(swapped_proof.validate().is_err());
     }
 
     #[test]

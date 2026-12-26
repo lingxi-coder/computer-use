@@ -160,6 +160,7 @@ fn add_existing_permits(engine: &mut Engine) {
         window_activated: true,
         keyboard_result_context: None,
         verification: Verification::new(0),
+        original_browser_scope: None,
         goal: task_goal,
         pack: AppPack::settings_fixture(),
         grant: RootGrant {

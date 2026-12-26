@@ -1665,7 +1665,6 @@ func captureReadPrivacyStatus(_ read: StructureRead, window: WindowInfo) -> Capt
           sourceWindow.window_id == window.window_id,
           sourceWindow.title == window.title,
           sourceWindow.frame == window.frame,
-          sourceWindow.z_index == window.z_index,
           sourceWindow.kind == window.kind,
           sourceWindow.modal == window.modal,
           sourceWindow.owner_bundle_id == window.owner_bundle_id else {
@@ -1712,6 +1711,71 @@ func captureReadPrivacyStatus(_ read: StructureRead, window: WindowInfo) -> Capt
         }
     }
     return .eligible
+}
+
+enum CaptureReadPrivacyMetadataDetail: String, Sendable, Equatable {
+    case selectedWindowKind = "selected_window_kind"
+    case selectedWindowModal = "selected_window_modal"
+    case selectedWindowOwner = "selected_window_owner"
+    case selectedWindowRecord = "selected_window_record"
+    case selectedWindowIdentity = "selected_window_identity"
+    case selectedWindowTitle = "selected_window_title"
+    case selectedWindowFrame = "selected_window_frame"
+    case selectedWindowRecordKind = "selected_window_record_kind"
+    case selectedWindowRecordModal = "selected_window_record_modal"
+    case selectedWindowRecordOwner = "selected_window_record_owner"
+    case auxiliaryWindowCount = "auxiliary_window_count"
+    case auxiliaryWindowRecord = "auxiliary_window_record"
+    case unclassified = "unclassified_window_metadata"
+}
+
+/// Narrow diagnostic for the existing window-metadata branch. It rechecks only
+/// the same predicates that return `.windowMetadataMismatch`; it never changes
+/// the privacy status or grants capture authority.
+func captureReadPrivacyMetadataDetail(_ read: StructureRead,
+                                     window: WindowInfo) -> CaptureReadPrivacyMetadataDetail? {
+    guard captureReadPrivacyStatus(read, window: window) == .windowMetadataMismatch,
+          let coverage = read.visiblePrivacy else { return nil }
+
+    if window.kind != "window" { return .selectedWindowKind }
+    if window.modal { return .selectedWindowModal }
+    if window.owner_bundle_id != coverage.bundleID { return .selectedWindowOwner }
+
+    let sourceWindows = read.structure.windows.filter { $0.window_id == coverage.windowID }
+    guard sourceWindows.count == 1, let sourceWindow = sourceWindows.first else {
+        return .selectedWindowRecord
+    }
+    if sourceWindow.window_id != window.window_id { return .selectedWindowIdentity }
+    if sourceWindow.title != window.title { return .selectedWindowTitle }
+    if sourceWindow.frame != window.frame { return .selectedWindowFrame }
+    if sourceWindow.kind != window.kind { return .selectedWindowRecordKind }
+    if sourceWindow.modal != window.modal { return .selectedWindowRecordModal }
+    if sourceWindow.owner_bundle_id != window.owner_bundle_id { return .selectedWindowRecordOwner }
+
+    let auxiliaryStructureWindows = read.structure.windows.filter { $0.window_id != coverage.windowID }
+    guard auxiliaryStructureWindows.count == coverage.auxiliaryWindows.count,
+          read.structure.windows.count == coverage.auxiliaryWindows.count + 1 else {
+        return .auxiliaryWindowCount
+    }
+    let rootObjects = read.structure.objects.filter { $0.role == "AXWindow" }
+    for auxiliary in coverage.auxiliaryWindows {
+        let auxiliaryObjects = read.structure.objects.filter { $0.window_id == auxiliary.windowID }
+        guard let auxiliaryWindow = auxiliaryStructureWindows.filter({
+                  $0.window_id == auxiliary.windowID
+              }).only,
+              auxiliaryWindow.kind == "window", !auxiliaryWindow.modal,
+              auxiliaryWindow.owner_bundle_id == coverage.bundleID,
+              auxiliaryWindow.frame == auxiliary.frame,
+              let auxiliaryRoot = rootObjects.filter({ $0.window_id == auxiliary.windowID }).only,
+              auxiliaryRoot.subrole == "AXDialog", auxiliaryRoot.frame == auxiliary.frame,
+              auxiliaryRoot.title == auxiliaryWindow.title, auxiliaryRoot.parent == nil,
+              !auxiliaryObjects.isEmpty, auxiliaryObjects.count <= 512,
+              Set(auxiliaryObjects.map(\.instance_ref)).count == auxiliaryObjects.count,
+              auxiliary.contentSignatures == auxiliaryObjects.map(VisiblePrivacyAuxiliaryContentSignature.init) else {
+            return .auxiliaryWindowRecord
+        }
+    }
+    return .unclassified
 }
 
 func captureReadPrivacyEligible(_ read: StructureRead, window: WindowInfo) -> Bool {

@@ -10,9 +10,13 @@ use std::collections::BTreeMap;
 
 use interaction_contracts::desktop::binding::{
     BindingProof, BindingProofScope, DeviceContextWitness, FocusedControlScope, FocusedKeyProfile,
-    LayoutIndependentSpecialKey, MenuBindingScope, derive_background_ax_binding_evidence,
-    derive_binding_evidence, derive_focused_binding_evidence,
-    derive_row_selection_binding_evidence, derive_window_root_binding_evidence,
+    LayoutIndependentSpecialKey, MenuBindingScope, RowPopupBindingScope,
+    RowRevisitNavigationBindingScope,
+    derive_background_ax_binding_evidence, derive_binding_evidence,
+    derive_row_revisit_navigation_binding_evidence,
+    derive_focused_binding_evidence, derive_modal_binding_evidence,
+    derive_row_popup_edit_binding_evidence, derive_row_selection_binding_evidence,
+    derive_row_viewport_scroll_binding_evidence, derive_window_root_binding_evidence,
     instance_fingerprint,
 };
 use interaction_contracts::desktop::browser_execution::{
@@ -27,19 +31,31 @@ use interaction_contracts::desktop::device::{
 };
 use interaction_contracts::desktop::domain::{DomainAction, ExecutionDomain};
 use interaction_contracts::desktop::ids::{AttemptId, RootTaskId};
+use interaction_contracts::desktop::modal::{ModalBindingScope, ModalSourceMenuStage};
+use interaction_contracts::desktop::modal_activation_binding::
+    derive_modal_parent_activation_binding_evidence;
 use interaction_contracts::desktop::owned_registration::OwnedDocumentRegistration;
+use interaction_contracts::desktop::owned_first_save::OwnedFirstSaveExecutionRequest;
 use interaction_contracts::desktop::primitive::{AxActionKind, Primitive};
+use interaction_contracts::desktop::row_revisit::RowRevisitScope;
 use interaction_contracts::desktop::source::StructureSnapshot;
 
+use crate::engine::modal::{ModalActionKind, ModalActionPlan};
 use crate::environment::{
-    binding::{Binding, RowBinding},
+    binding::{
+        Binding, ModalActionBinding, RowBinding, RowPopupEditBinding, RowViewportScrollBinding,
+    },
     read::focused_window_id,
     row::row_scope_coverage,
-    state_core::EnvSnapshot,
+    state_core::{EnvSnapshot, EvidenceFreshness},
 };
 use crate::reaction::owned_text::OwnedDocumentActionPlan;
 use crate::reaction::skills::row::RowSelectionActionPlan;
-use crate::reaction::skills::{ActionPlan, BrowserActionPlan, ExecutionPath};
+use crate::reaction::skills::{
+    ActionPlan, BrowserActionPlan, ExecutionPath, RowPopupEditActionKind, RowPopupEditActionPlan,
+    RowViewportScrollActionKind, RowViewportScrollActionPlan,
+};
+use crate::reaction::row_revisit::RowRevisitNavigationActionPlan;
 
 const LATE_GRANT_CAPACITY: usize = 1024;
 
@@ -50,6 +66,9 @@ pub enum DeviceCommand {
     Observe(ExecutionObservation),
     GrantPermit(GrantPermit),
     Submit(SubmitIntent),
+    /// Main-authorized, typed Save As stage. It travels through the shared
+    /// Device permit lifecycle but never through generic `SubmitIntent`.
+    OwnedFirstSave(Box<OwnedFirstSaveExecutionRequest>),
     Revoke(RevokeExecution),
     QueryReceipt(QueryReceipt),
     UpdateDependency(DependencyUpdate),
@@ -120,6 +139,10 @@ pub enum Stage {
 pub enum DispatchPlan {
     Generic(Box<ActionPlan>),
     RowSelection(Box<RowSelectionActionPlan>),
+    RowViewportScroll(Box<RowViewportScrollActionPlan>),
+    RowPopupEdit(Box<RowPopupEditActionPlan>),
+    RowRevisitNavigation(Box<RowRevisitNavigationActionPlan>),
+    Modal(Box<ModalActionPlan>),
     OwnedDocument(OwnedDocumentActionPlan),
     Browser(Box<BrowserActionPlan>),
 }
@@ -159,6 +182,66 @@ pub struct RowSelectionIntentSpec<'a> {
     pub permit: &'a PermitRef,
     pub observation: &'a Observation,
     pub plan: &'a RowSelectionActionPlan,
+    pub sequence: u32,
+    pub now_ms: u64,
+    pub start_slack_ms: u64,
+    pub duration_ms: u64,
+}
+
+/// Inputs to the narrowly scoped LIST-03 viewport scroll intent builder.
+pub struct RowViewportScrollIntentSpec<'a> {
+    pub attempt: &'a AttemptId,
+    pub root: &'a RootTaskId,
+    pub task_revision: u64,
+    pub root_epoch: u64,
+    pub permit: &'a PermitRef,
+    pub observation: &'a Observation,
+    pub plan: &'a RowViewportScrollActionPlan,
+    pub sequence: u32,
+    pub now_ms: u64,
+    pub start_slack_ms: u64,
+    pub duration_ms: u64,
+}
+
+/// Inputs to the dedicated LIST-04 popup transaction intent builder.
+pub struct RowPopupEditIntentSpec<'a> {
+    pub attempt: &'a AttemptId,
+    pub root: &'a RootTaskId,
+    pub task_revision: u64,
+    pub root_epoch: u64,
+    pub permit: &'a PermitRef,
+    pub observation: &'a Observation,
+    pub plan: &'a RowPopupEditActionPlan,
+    pub sequence: u32,
+    pub now_ms: u64,
+    pub start_slack_ms: u64,
+    pub duration_ms: u64,
+}
+
+/// Inputs to the single-AXPress LIST-01 page-navigation intent builder.
+pub struct RowRevisitNavigationIntentSpec<'a> {
+    pub attempt: &'a AttemptId,
+    pub root: &'a RootTaskId,
+    pub task_revision: u64,
+    pub root_epoch: u64,
+    pub permit: &'a PermitRef,
+    pub observation: &'a Observation,
+    pub plan: &'a RowRevisitNavigationActionPlan,
+    pub sequence: u32,
+    pub now_ms: u64,
+    pub start_slack_ms: u64,
+    pub duration_ms: u64,
+}
+
+/// Inputs to the separate one-primitive MODAL intent builder.
+pub struct ModalIntentSpec<'a> {
+    pub attempt: &'a AttemptId,
+    pub root: &'a RootTaskId,
+    pub task_revision: u64,
+    pub root_epoch: u64,
+    pub permit: &'a PermitRef,
+    pub observation: &'a Observation,
+    pub plan: &'a ModalActionPlan,
     pub sequence: u32,
     pub now_ms: u64,
     pub start_slack_ms: u64,
@@ -617,6 +700,716 @@ impl DeviceView {
         Ok(observation)
     }
 
+    /// Build the only Observation accepted by the bounded LIST-03 row
+    /// viewport scroll. Re-derive its proof from the exact same Source read;
+    /// the host never carries a viewport proof across reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn row_viewport_scroll_observation(
+        &self,
+        env: &EnvSnapshot,
+        binding: &RowViewportScrollBinding,
+        freshness: SourceFreshness,
+        ttl_ms: u64,
+        limit_ms: u64,
+        source_deadline: Option<u64>,
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> Result<Observation, &'static str> {
+        let snapshot = &env.snapshot;
+        snapshot
+            .validate()
+            .map_err(|_| "invalid current Source structure for row viewport scrolling")?;
+        if snapshot.menu_context.is_some()
+            || snapshot.observer_coverage.state
+                == interaction_contracts::desktop::source::SourceState::Unavailable
+            || binding.target.validate().is_err()
+            || binding.row_semantic_target.as_str() != "archive-row"
+            || binding.proof.row_viewport_scroll_target_semantic()
+                != Some(binding.scroll_semantic_target.as_str())
+            || binding.proof.snapshot_id != snapshot.snapshot_id
+            || binding.proof.environment_revision != env.revision
+            || binding.proof.layer_revision != env.layer_revision
+            || binding.proof.continuity.source_sequence != snapshot.source_sequence
+            || binding.proof.fingerprint.digest()
+                != instance_fingerprint(
+                    snapshot,
+                    snapshot
+                        .objects
+                        .iter()
+                        .find(|object| object.instance_ref == binding.proof.instance)
+                        .ok_or(
+                            "the row viewport container is absent from the current Source read",
+                        )?,
+                )
+                .digest()
+        {
+            return Err("row viewport scroll binding is stale or outside the fixed LIST-03 scope");
+        }
+        crate::environment::row::row_scope_coverage(snapshot, &binding.target.table_scope)
+            .map_err(
+                |_| "the current Source read has no complete census for the frozen row scope",
+            )?;
+        let derived = derive_row_viewport_scroll_binding_evidence(
+            snapshot,
+            &binding.target,
+            &binding.proof.instance,
+            now_ms,
+            max_age_ms,
+        )
+        .map_err(|_| "the current Source read cannot re-derive the local row-scroll proof")?;
+        if !binding.proof.supports_row_viewport_scroll()
+            || binding.proof.continuity != derived.continuity
+            || binding.proof.device_context != derived.device_context
+        {
+            return Err("the current row-scroll proof differs from its admitted Source read");
+        }
+        if self
+            .manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.backend == BackendKind::Macos)
+            && source_deadline.is_none()
+        {
+            return Err("native row viewport scrolling requires a current frame deadline");
+        }
+        let mut observation = self.observation_with_deadline(
+            snapshot,
+            binding.scroll_semantic_target.as_str(),
+            freshness,
+            ttl_ms,
+            limit_ms,
+            source_deadline,
+        )?;
+        observation.binding_proof = Some(binding.proof.clone());
+        observation.purpose = ObservationPurpose::RowViewportScroll;
+        observation
+            .validate()
+            .map_err(|_| "invalid current row viewport scroll evidence")?;
+        Ok(observation)
+    }
+
+    /// Build the same exact current LIST-03 census for one pointer-position
+    /// preparation. This purpose cannot authorize a wheel or another target.
+    #[allow(clippy::too_many_arguments)]
+    pub fn row_viewport_scroll_prepare_observation(
+        &self,
+        env: &EnvSnapshot,
+        binding: &RowViewportScrollBinding,
+        freshness: SourceFreshness,
+        ttl_ms: u64,
+        limit_ms: u64,
+        source_deadline: Option<u64>,
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> Result<Observation, &'static str> {
+        let mut observation = self.row_viewport_scroll_observation(
+            env,
+            binding,
+            freshness,
+            ttl_ms,
+            limit_ms,
+            source_deadline,
+            now_ms,
+            max_age_ms,
+        )?;
+        observation.purpose = ObservationPurpose::RowViewportScrollPrepare;
+        observation
+            .validate()
+            .map_err(|_| "invalid current row viewport preparation evidence")?;
+        Ok(observation)
+    }
+
+    /// Build the only native Observation accepted for one LIST-04 popup
+    /// stage. This re-derives the exact local row census and stage-specific
+    /// witness from the current Source read; it deliberately has no pixel
+    /// deadline or generic menu scope.
+    pub fn row_popup_edit_observation(
+        &self,
+        env: &EnvSnapshot,
+        binding: &RowPopupEditBinding,
+        ttl_ms: u64,
+        limit_ms: u64,
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> Result<Observation, &'static str> {
+        let snapshot = &env.snapshot;
+        snapshot
+            .validate()
+            .map_err(|_| "invalid current Source structure for LIST-04 popup action")?;
+        let proof = &binding.proof;
+        let static_scope = proof.continuity.scope.clone();
+        let BindingProofScope::RowPopupEdit {
+            target,
+            editor_semantic,
+            ..
+        } = &static_scope
+        else {
+            return Err("LIST-04 popup binding has no frozen row edit scope");
+        };
+        let dynamic_scope = binding.dynamic_scope.clone();
+        if binding.target != *target
+            || &binding.semantic_target != editor_semantic
+            || proof.row_popup_scope.as_ref() != Some(&dynamic_scope)
+            || proof.snapshot_id != snapshot.snapshot_id
+            || proof.environment_revision != env.revision
+            || proof.layer_revision != env.layer_revision
+            || proof.continuity.source_sequence != snapshot.source_sequence
+            || proof.binding.as_str() != binding.semantic_target.as_str()
+            || snapshot.observer_coverage.state
+                == interaction_contracts::desktop::source::SourceState::Unavailable
+            || snapshot.app.bundle_id != "com.lingxi.computer-user.mvp-fixture"
+        {
+            return Err("LIST-04 popup binding is stale or outside its frozen scope");
+        }
+        let evidence = derive_row_popup_edit_binding_evidence(
+            snapshot,
+            &static_scope,
+            &dynamic_scope,
+            now_ms,
+            max_age_ms,
+        )
+        .map_err(|_| "the current Source read cannot re-derive its LIST-04 popup proof")?;
+        if evidence.instance != proof.instance
+            || evidence.fingerprint != proof.fingerprint
+            || evidence.display_frame != proof.display_frame
+            || evidence.continuity != proof.continuity
+            || evidence.device_context != proof.device_context
+            || !match &dynamic_scope {
+                RowPopupBindingScope::Opener { .. } => proof.supports_row_popup_edit_open(),
+                RowPopupBindingScope::Item { .. } => proof.supports_row_popup_edit_choice(),
+            }
+        {
+            return Err("LIST-04 popup proof differs from the current Source read");
+        }
+        let identity = self
+            .identity()
+            .ok_or("the device has not introduced itself")?;
+        if identity.session_epoch != snapshot.session_epoch {
+            return Err("LIST-04 popup proof belongs to another Source session");
+        }
+        let mut observation = self.observation_with_deadline(
+            snapshot,
+            binding.semantic_target.as_str(),
+            SourceFreshness::Verified,
+            ttl_ms,
+            limit_ms,
+            None,
+        )?;
+        observation.binding_proof = Some(proof.clone());
+        observation.purpose = match &dynamic_scope {
+            RowPopupBindingScope::Opener { .. } => ObservationPurpose::RowPopupEditOpen,
+            RowPopupBindingScope::Item { .. } => ObservationPurpose::RowPopupEditChoice,
+        };
+        let required: &[&str] = if observation.purpose == ObservationPurpose::RowPopupEditOpen {
+            &["focus", "layer", "binding", "authorization", "geometry"]
+        } else {
+            &[
+                "focus",
+                "layer",
+                "binding",
+                "authorization",
+                "geometry",
+                "menu",
+            ]
+        };
+        observation.dependencies = required
+            .iter()
+            .map(|name| {
+                self.dependencies
+                    .get(*name)
+                    .copied()
+                    .filter(|revision| *revision > 0)
+                    .map(|revision| ((*name).to_owned(), revision))
+                    .ok_or("LIST-04 execution dependency is unavailable")
+            })
+            .collect::<Result<_, _>>()?;
+        observation
+            .validate()
+            .map_err(|_| "invalid current LIST-04 popup action evidence")?;
+        Ok(observation)
+    }
+
+    /// Build the only LIST-01 action Observation from the same typed page-pair
+    /// read that names its destination. This bypasses generic binding reducers
+    /// only for the registered transition and never admits a partial tree as
+    /// complete evidence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn row_revisit_navigation_observation(
+        &self,
+        env: &EnvSnapshot,
+        plan: &RowRevisitNavigationActionPlan,
+        ttl_ms: u64,
+        limit_ms: u64,
+        source_deadline: Option<u64>,
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> Result<Observation, &'static str> {
+        let snapshot = &env.snapshot;
+        snapshot
+            .validate()
+            .map_err(|_| "invalid current Source structure for LIST-01 navigation")?;
+        let projection = snapshot
+            .row_revisit
+            .as_ref()
+            .ok_or("current Source has no typed LIST-01 page-pair projection")?;
+        let scope = RowRevisitNavigationBindingScope::from_navigation_proof(&plan.proof)
+            .map_err(|_| "LIST-01 proof does not match a registered navigation transition")?;
+        let source_scope = match scope.profile_id.as_str() {
+            "list01-saved-views-en-v1" => {
+                RowRevisitScope::list01_saved_views_en(scope.target.clone())
+            }
+            "list01-saved-views-zh-v1" => {
+                RowRevisitScope::list01_saved_views_zh(scope.target.clone())
+            }
+            _ => return Err("LIST-01 profile is not registered"),
+        }
+        .map_err(|_| "LIST-01 Source scope is not registered")?;
+        if plan.binding_scope != scope
+            || snapshot.menu_context.is_some()
+            || snapshot.app.bundle_id != "com.lingxi.computer-user.mvp-fixture"
+            || snapshot.source_sequence != plan.proof.read.source_sequence
+            || snapshot.observed_ms != plan.proof.read.observed_ms
+            || snapshot.snapshot_id != plan.proof.read.snapshot_id
+            || snapshot.session_epoch != plan.proof.read.session_epoch
+            || snapshot.surface != plan.proof.read.surface
+            || snapshot.clock_domain != plan.proof.read.clock_domain
+            || snapshot.identity_boundary.as_ref() != Some(&plan.proof.read.identity_boundary)
+        {
+            return Err("LIST-01 navigation plan does not match its current typed Source read");
+        }
+        let current = projection
+            .transition_for_current_page(&source_scope, snapshot)
+            .map_err(|_| "the current Source read cannot re-derive the LIST-01 transition")?;
+        if current != plan.proof {
+            return Err("the current Source transition differs from the frozen dispatch plan");
+        }
+        let evidence = derive_row_revisit_navigation_binding_evidence(
+            snapshot,
+            projection,
+            &plan.proof,
+            &scope,
+            now_ms,
+            max_age_ms,
+        )
+        .map_err(|_| "current Source cannot compile the exact LIST-01 Device witness")?;
+        let destination = scope
+            .destination_semantic()
+            .map_err(|_| "LIST-01 scope has no registered destination semantic")?;
+        if evidence.binding.as_str() != destination
+            || evidence.instance != plan.proof.target_instance_ref
+            || evidence.snapshot_id != plan.proof.read.snapshot_id
+            || evidence.continuity.source_sequence != plan.proof.read.source_sequence
+        {
+            return Err("LIST-01 binding evidence differs from its exact Source transition");
+        }
+        let identity = self
+            .identity()
+            .ok_or("the device has not introduced itself")?;
+        if identity.session_epoch != snapshot.session_epoch {
+            return Err("LIST-01 Source proof belongs to another Device session");
+        }
+        if self
+            .manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.backend == BackendKind::Macos)
+            && source_deadline.is_none()
+        {
+            return Err("native LIST-01 navigation requires a current frame deadline");
+        }
+        let proof = evidence
+            .to_binding_proof(env.revision, env.layer_revision)
+            .map_err(|_| "the LIST-01 Device binding proof is invalid")?;
+        if proof.continuity.scope
+            != (BindingProofScope::RowRevisitNavigationV1 {
+                scope: scope.clone(),
+            })
+            || proof.row_revisit_navigation_target_semantic() != Some(destination)
+            || !proof.supports_row_revisit_navigation()
+        {
+            return Err("the LIST-01 proof does not authorize its fixed native AXPress");
+        }
+        let mut observation = self.observation_with_deadline(
+            snapshot,
+            destination,
+            SourceFreshness::Verified,
+            ttl_ms.min(2_000),
+            limit_ms,
+            source_deadline,
+        )?;
+        observation.binding_proof = Some(proof);
+        observation.purpose = ObservationPurpose::RowRevisitNavigation;
+        observation.dependencies = ["authorization", "binding", "focus", "geometry", "layer"]
+            .into_iter()
+            .map(|name| {
+                self.dependencies
+                    .get(name)
+                    .copied()
+                    .filter(|revision| *revision > 0)
+                    .map(|revision| (name.to_owned(), revision))
+                    .ok_or("LIST-01 execution dependency is unavailable")
+            })
+            .collect::<Result<_, _>>()?;
+        observation
+            .validate()
+            .map_err(|_| "invalid current LIST-01 action evidence")?;
+        Ok(observation)
+    }
+
+    /// Build one observation for a MODAL stage from a fresh typed Source
+    /// projection. This never installs the proof in the generic binding
+    /// registry and deliberately excludes all generic menu/focus scopes.
+    pub fn modal_action_observation(
+        &self,
+        env: &EnvSnapshot,
+        binding: &ModalActionBinding,
+        pinned_parent_window_id: &str,
+        ttl_ms: u64,
+        limit_ms: u64,
+        freshness: EvidenceFreshness,
+    ) -> Result<Observation, &'static str> {
+        let snapshot = &env.snapshot;
+        snapshot
+            .validate()
+            .map_err(|_| "invalid current Source structure for MODAL action")?;
+        let proof = &binding.proof;
+        let BindingProofScope::ModalV1 { allowed_scope } = &proof.continuity.scope else {
+            return Err("MODAL action proof has no frozen MODAL scope");
+        };
+        let dynamic_scope = proof
+            .modal_scope
+            .as_ref()
+            .ok_or("MODAL proof has no exact action stage")?;
+        let source = snapshot
+            .modal_context
+            .as_ref()
+            .ok_or("current Source has no typed MODAL context")?;
+        if allowed_scope != &source.allowed_scope
+            || allowed_scope != &binding.source_context.allowed_scope
+            || proof.binding.as_str() != binding.semantic_target.as_str()
+            || proof.snapshot_id != snapshot.snapshot_id
+            || proof.environment_revision != env.revision
+            || proof.layer_revision != env.layer_revision
+            || proof.continuity.source_sequence != snapshot.source_sequence
+            || source != &binding.source_context
+            || binding.identity_boundary.as_ref() != snapshot.identity_boundary.as_ref()
+            || snapshot.app.bundle_id
+                != interaction_contracts::desktop::modal::MODAL_FIXTURE_BUNDLE_ID
+        {
+            return Err("MODAL proof is stale or outside its frozen Source scope");
+        }
+        let evidence = derive_modal_binding_evidence(
+            snapshot,
+            allowed_scope,
+            dynamic_scope,
+            pinned_parent_window_id,
+            freshness.now_ms,
+            freshness.max_age_ms,
+        )
+        .map_err(|_| "current Source cannot re-derive its exact MODAL proof")?;
+        if evidence.instance != proof.instance
+            || evidence.fingerprint != proof.fingerprint
+            || evidence.display_frame != proof.display_frame
+            || evidence.continuity != proof.continuity
+            || evidence.device_context != proof.device_context
+            || evidence.modal_scope != *dynamic_scope
+            || proof.validate().is_err()
+        {
+            return Err("MODAL proof differs from the current Source stage");
+        }
+        let purpose = match dynamic_scope {
+            ModalBindingScope::Button if proof.supports_modal_button() => {
+                ObservationPurpose::ModalButton
+            }
+            ModalBindingScope::CategoryOpener { .. } if proof.supports_modal_category_open() => {
+                ObservationPurpose::ModalCategoryOpen
+            }
+            ModalBindingScope::CategoryChoice { context, .. }
+                if proof.supports_modal_category_choice()
+                    && matches!(
+                        source.menu_stage.as_ref(),
+                        Some(ModalSourceMenuStage::Choice { context: current }) if current == context
+                    ) =>
+            {
+                ObservationPurpose::ModalCategoryChoice
+            }
+            _ => return Err("MODAL proof does not support its exact current action stage"),
+        };
+        let identity = self
+            .identity()
+            .ok_or("the device has not introduced itself")?;
+        if identity.session_epoch != snapshot.session_epoch {
+            return Err("MODAL proof belongs to another Device session");
+        }
+        let source_deadline = dynamic_scope.attempt_deadline_ms();
+        let mut observation = self.observation_with_deadline(
+            snapshot,
+            binding.semantic_target.as_str(),
+            SourceFreshness::Verified,
+            ttl_ms,
+            limit_ms,
+            source_deadline,
+        )?;
+        observation.binding_proof = Some(proof.clone());
+        observation.purpose = purpose;
+        let required: &[&str] = if purpose == ObservationPurpose::ModalCategoryChoice {
+            &[
+                "authorization",
+                "binding",
+                "focus",
+                "geometry",
+                "layer",
+                "menu",
+            ]
+        } else {
+            &["authorization", "binding", "focus", "geometry", "layer"]
+        };
+        observation.dependencies = required
+            .iter()
+            .map(|name| {
+                self.dependencies
+                    .get(*name)
+                    .copied()
+                    .filter(|revision| *revision > 0)
+                    .map(|revision| ((*name).to_owned(), revision))
+                    .ok_or("MODAL execution dependency is unavailable")
+            })
+            .collect::<Result<_, _>>()?;
+        observation
+            .validate()
+            .map_err(|_| "invalid current MODAL action evidence")?;
+        Ok(observation)
+    }
+
+    /// Build the one AXPress that consumes an exact current LIST-01 transition.
+    /// This path has no generic ActionPlan conversion or coordinate fallback.
+    pub fn row_revisit_navigation_intent(
+        &self,
+        spec: &RowRevisitNavigationIntentSpec<'_>,
+    ) -> Result<SubmitIntent, &'static str> {
+        let identity = self
+            .identity()
+            .ok_or("the device has not introduced itself")?;
+        spec.observation
+            .validate()
+            .map_err(|_| "invalid LIST-01 navigation observation")?;
+        let proof = spec
+            .observation
+            .binding_proof
+            .as_ref()
+            .ok_or("LIST-01 navigation has no current binding proof")?;
+        let binding_scope = RowRevisitNavigationBindingScope::from_navigation_proof(
+            &spec.plan.proof,
+        )
+        .map_err(|_| "LIST-01 plan has no registered page transition")?;
+        let destination = binding_scope
+            .destination_semantic()
+            .map_err(|_| "LIST-01 destination semantic is not registered")?;
+        let context_matches = match &proof.device_context {
+            DeviceContextWitness::RowRevisitNavigationV1 { source, .. } => {
+                source.as_ref() == &spec.plan.proof.read.window
+            }
+            _ => false,
+        };
+        let end_ms = spec
+            .now_ms
+            .checked_add(spec.start_slack_ms)
+            .and_then(|start| start.checked_add(spec.duration_ms))
+            .ok_or("LIST-01 intent deadline overflow")?;
+        if spec.observation.purpose != ObservationPurpose::RowRevisitNavigation
+            || spec.observation.freshness != SourceFreshness::Verified
+            || !matches!(
+                spec.observation.execution_domain,
+                ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+            )
+            || spec.observation.session_epoch != identity.session_epoch
+            || spec.observation.surface != identity.surface
+            || spec.observation.clock_domain != identity.clock_domain
+            || spec.observation.observed_ms > spec.now_ms
+            || spec.observation.valid_until_ms <= spec.now_ms
+            || end_ms > spec.observation.valid_until_ms
+            || spec.duration_ms == 0
+            || spec.duration_ms > 1_500
+            || spec.plan.binding_scope != binding_scope
+            || proof.continuity.scope
+                != (BindingProofScope::RowRevisitNavigationV1 {
+                    scope: binding_scope,
+                })
+            || proof.binding.as_str() != destination
+            || proof.row_revisit_navigation_target_semantic() != Some(destination)
+            || !proof.supports_row_revisit_navigation()
+            || proof.instance != spec.plan.proof.target_instance_ref
+            || proof.snapshot_id != spec.plan.proof.read.snapshot_id
+            || proof.continuity.source_sequence != spec.plan.proof.read.source_sequence
+            || spec.observation.source_sequence != spec.plan.proof.read.source_sequence
+            || spec.observation.target_ref != destination
+            || !context_matches
+            || proof.validate().is_err()
+        {
+            return Err("LIST-01 intent exceeds its exact same-read transition proof");
+        }
+        let intent = ActionIntent {
+            intent_id: format!("intent-{}-{}", spec.attempt, spec.sequence),
+            attempt_id: Some(spec.attempt.as_str().to_string()),
+            task_id: spec.root.as_str().to_string(),
+            task_revision: spec.task_revision,
+            root_epoch: spec.root_epoch,
+            session_epoch: identity.session_epoch,
+            execution_domain: spec.observation.execution_domain,
+            permit: spec.permit.clone(),
+            surface: identity.surface.clone(),
+            target_ref: spec.observation.target_ref.clone(),
+            binding_fingerprint: Some(proof.fingerprint.digest()),
+            binding_proof: Some(proof.clone()),
+            owned_document_proof: None,
+            coordinate_space: CoordinateSpace::DisplayPoints,
+            dependencies: spec.observation.dependencies.clone(),
+            evidence_id: spec.observation.observation_id.clone(),
+            latest_start_ms: spec
+                .now_ms
+                .checked_add(spec.start_slack_ms)
+                .ok_or("LIST-01 intent start time overflow")?,
+            duration_ms: spec.duration_ms,
+            steps: vec![ScheduledPrimitive {
+                offset_ms: 0,
+                primitive: spec.plan.primitive(),
+            }],
+        };
+        intent
+            .validate_against_observation(spec.observation)
+            .map_err(|_| "invalid LIST-01 navigation intent")?;
+        let request = SubmitIntent {
+            acked_stop_seq: self.acked_stop_seq,
+            intent: intent.into(),
+        };
+        request
+            .intent
+            .validate()
+            .map_err(|_| "invalid LIST-01 navigation submit request")?;
+        Ok(request)
+    }
+
+    /// Build exactly one AX primitive for one dedicated MODAL proof stage.
+    /// Button and category stages cannot be composed or dispatched through
+    /// the generic intent builder.
+    pub fn modal_action_intent(
+        &self,
+        spec: &ModalIntentSpec<'_>,
+    ) -> Result<SubmitIntent, &'static str> {
+        let identity = self
+            .identity()
+            .ok_or("the device has not introduced itself")?;
+        spec.observation
+            .validate()
+            .map_err(|_| "invalid MODAL action observation")?;
+        let proof = spec
+            .observation
+            .binding_proof
+            .as_ref()
+            .ok_or("MODAL action has no stage proof")?;
+        let (purpose, action, supported) = match spec.plan.kind {
+            ModalActionKind::Button => (
+                ObservationPurpose::ModalButton,
+                AxActionKind::Press,
+                proof.supports_modal_button(),
+            ),
+            ModalActionKind::CategoryOpen => (
+                ObservationPurpose::ModalCategoryOpen,
+                AxActionKind::ShowMenu,
+                proof.supports_modal_category_open(),
+            ),
+            ModalActionKind::CategoryChoice => (
+                ObservationPurpose::ModalCategoryChoice,
+                AxActionKind::Press,
+                proof.supports_modal_category_choice(),
+            ),
+        };
+        let expected_deadline = proof
+            .modal_scope
+            .as_ref()
+            .and_then(ModalBindingScope::attempt_deadline_ms);
+        let end_ms = spec
+            .now_ms
+            .checked_add(spec.start_slack_ms)
+            .and_then(|start| start.checked_add(spec.duration_ms))
+            .ok_or("MODAL intent deadline overflow")?;
+        let intent_id = format!("intent-{}-{}", spec.attempt, spec.sequence);
+        let opener_matches = match proof.modal_scope.as_ref() {
+            Some(ModalBindingScope::CategoryChoice { opened_by, .. }) => {
+                opened_by.attempt_id == *spec.attempt
+                    && opened_by.attempt_deadline_ms == spec.plan.deadline_ms
+                    && opened_by.intent_id != intent_id
+            }
+            Some(ModalBindingScope::Button | ModalBindingScope::CategoryOpener { .. }) => true,
+            None => false,
+        };
+        if spec.observation.purpose != purpose
+            || spec.observation.freshness != SourceFreshness::Verified
+            || !matches!(
+                spec.observation.execution_domain,
+                ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+            )
+            || spec.observation.session_epoch != identity.session_epoch
+            || spec.observation.surface != identity.surface
+            || spec.observation.clock_domain != identity.clock_domain
+            || spec.observation.observed_ms > spec.now_ms
+            || spec.observation.valid_until_ms <= spec.now_ms
+            || end_ms > spec.observation.valid_until_ms
+            || end_ms > spec.plan.deadline_ms
+            || expected_deadline.is_some_and(|deadline| end_ms > deadline)
+            || spec.duration_ms == 0
+            || spec.duration_ms > 1_500
+            || !supported
+            || !opener_matches
+            || proof != &spec.plan.binding.proof
+            || proof.modal_target_semantic() != Some(spec.plan.binding.semantic_target.as_str())
+            || proof.binding.as_str() != spec.plan.binding.semantic_target.as_str()
+            || proof.continuity.source_sequence != spec.observation.source_sequence
+            || spec.observation.target_ref != spec.plan.binding.semantic_target.as_str()
+            || spec.plan.attempt_id != *spec.attempt
+            || spec.plan.deadline_ms <= spec.now_ms
+        {
+            return Err("MODAL intent exceeds its exact stage proof or one-action bound");
+        }
+        let intent = ActionIntent {
+            intent_id,
+            attempt_id: Some(spec.attempt.as_str().to_string()),
+            task_id: spec.root.as_str().to_string(),
+            task_revision: spec.task_revision,
+            root_epoch: spec.root_epoch,
+            session_epoch: identity.session_epoch,
+            execution_domain: spec.observation.execution_domain,
+            permit: spec.permit.clone(),
+            surface: identity.surface.clone(),
+            target_ref: spec.observation.target_ref.clone(),
+            binding_fingerprint: Some(proof.fingerprint.digest()),
+            binding_proof: Some(proof.clone()),
+            owned_document_proof: None,
+            coordinate_space: CoordinateSpace::DisplayPoints,
+            dependencies: spec.observation.dependencies.clone(),
+            evidence_id: spec.observation.observation_id.clone(),
+            latest_start_ms: spec
+                .now_ms
+                .checked_add(spec.start_slack_ms)
+                .ok_or("MODAL intent start time overflow")?,
+            duration_ms: spec.duration_ms,
+            steps: vec![ScheduledPrimitive {
+                offset_ms: 0,
+                primitive: Primitive::AxAction { action },
+            }],
+        };
+        intent
+            .validate_against_observation(spec.observation)
+            .map_err(|_| "invalid MODAL intent")?;
+        let request = SubmitIntent {
+            acked_stop_seq: self.acked_stop_seq,
+            intent: intent.into(),
+        };
+        request
+            .intent
+            .validate()
+            .map_err(|_| "invalid MODAL submit request")?;
+        Ok(request)
+    }
+
     /// Build an intent for exactly one atomic owned-document AX SetValue.
     pub fn owned_document_intent(
         &self,
@@ -870,6 +1663,8 @@ impl DeviceView {
             device_context: evidence.device_context,
             menu_scope: None,
             focus_scope: None,
+            row_popup_scope: None,
+            modal_scope: None,
         };
         proof
             .validate()
@@ -924,6 +1719,83 @@ impl DeviceView {
                 limit_ms,
                 source_deadline,
             );
+        }
+        if let BindingProofScope::ModalParentActivationV1 {
+            allowed_scope,
+            parent_window_id,
+        } = &binding.continuity.scope
+        {
+            if binding.rule != "window_activation"
+                || menu_scope.is_some()
+                || focused_key.is_some()
+                || snapshot.complete
+                || snapshot.menu_context.is_some()
+                || freshness != SourceFreshness::Verified
+                || snapshot.snapshot_id != binding.snapshot_id
+                || snapshot.source_sequence != binding.continuity.source_sequence
+                || snapshot.observed_ms != binding.observed_ms
+                || env.layer_revision != binding.layer_revision
+                || env.revision < binding.env_revision
+                || binding.identity_boundary != snapshot.identity_boundary
+            {
+                return Err("MODAL parent activation requires its exact fresh partial Source read");
+            }
+            let evidence = derive_modal_parent_activation_binding_evidence(
+                snapshot,
+                allowed_scope,
+                parent_window_id,
+                snapshot.observed_ms.saturating_add(1),
+                2_000,
+            )
+            .map_err(|_| "current Source lacks the exact MODAL parent activation certificate")?;
+            let expected_scope = BindingProofScope::ModalParentActivationV1 {
+                allowed_scope: allowed_scope.clone(),
+                parent_window_id: parent_window_id.clone(),
+            };
+            let expected_context = DeviceContextWitness::ModalParentActivationV1 {
+                context: Box::new(evidence.device_context.clone()),
+            };
+            if evidence.instance != binding.instance
+                || evidence.fingerprint.digest() != binding.fingerprint_digest
+                || evidence.source_sequence != binding.continuity.source_sequence
+                || evidence.context_digest != binding.continuity.context_digest
+                || binding.continuity.scope != expected_scope
+                || binding.device_context != expected_context
+            {
+                return Err("the admitted MODAL parent activation binding changed");
+            }
+            let proof = evidence
+                .to_binding_proof(
+                    binding.binding_ref.clone(),
+                    env.revision,
+                    env.layer_revision,
+                )
+                .map_err(|_| "the MODAL parent activation proof is invalid")?;
+            let mut observation = self.observation_with_deadline(
+                snapshot,
+                binding.binding_ref.as_str(),
+                freshness,
+                ttl_ms.min(2_000),
+                limit_ms,
+                source_deadline,
+            )?;
+            observation.purpose = ObservationPurpose::WindowActivation;
+            observation.binding_proof = Some(proof);
+            observation.dependencies = ["authorization", "window"]
+                .into_iter()
+                .map(|name| {
+                    self.dependencies
+                        .get(name)
+                        .copied()
+                        .filter(|revision| *revision > 0)
+                        .map(|revision| (name.to_owned(), revision))
+                        .ok_or("window activation dependency unavailable")
+                })
+                .collect::<Result<_, _>>()?;
+            observation
+                .validate()
+                .map_err(|_| "invalid MODAL parent activation evidence")?;
+            return Ok(observation);
         }
         let focus_scope = if let Some(key) = focused_key {
             if menu_scope.is_some()
@@ -1080,6 +1952,8 @@ impl DeviceView {
             device_context,
             menu_scope,
             focus_scope,
+            row_popup_scope: None,
+            modal_scope: None,
         };
         proof
             .validate()
@@ -1229,6 +2103,8 @@ impl DeviceView {
             device_context: evidence.device_context,
             menu_scope: None,
             focus_scope: None,
+            row_popup_scope: None,
+            modal_scope: None,
         };
         proof
             .validate()
@@ -1405,7 +2281,7 @@ impl DeviceView {
             evidence: Box::new(spec.observation.clone()),
             latest_start_ms,
             duration_ms: spec.duration_ms,
-            action: spec.plan.action,
+            action: spec.plan.action.clone(),
         };
         intent
             .validate_against_observation(spec.observation)
@@ -1524,6 +2400,223 @@ impl DeviceView {
             .intent
             .validate()
             .map_err(|_| "invalid row-selection intent")?;
+        Ok(request)
+    }
+
+    /// Construct one typed LIST-03 viewport action against the exact current
+    /// local census. The action kind admits either one center preparation or
+    /// one bounded wheel, never a generic Primitive route.
+    pub fn row_viewport_scroll_intent(
+        &self,
+        spec: &RowViewportScrollIntentSpec<'_>,
+    ) -> Result<SubmitIntent, &'static str> {
+        let identity = self
+            .identity()
+            .ok_or("the device has not introduced itself")?;
+        spec.observation
+            .validate()
+            .map_err(|_| "invalid row viewport scroll observation")?;
+        let proof = spec
+            .observation
+            .binding_proof
+            .as_ref()
+            .ok_or("row viewport scroll observation has no proof")?;
+        let (purpose, exact_primitive) = match spec.plan.kind {
+            RowViewportScrollActionKind::PreparePointer => (
+                ObservationPurpose::RowViewportScrollPrepare,
+                proof
+                    .row_viewport_scroll_prepare_point()
+                    .is_some_and(|(x, y)| {
+                        spec.plan.primitive == (Primitive::PointerPosition { x, y })
+                    }),
+            ),
+            RowViewportScrollActionKind::Wheel => (
+                ObservationPurpose::RowViewportScroll,
+                spec.plan.primitive == (Primitive::Scroll { dx: 0, dy: -120 }),
+            ),
+        };
+        let end_ms = spec
+            .now_ms
+            .checked_add(spec.start_slack_ms)
+            .and_then(|start| start.checked_add(spec.duration_ms))
+            .ok_or("row viewport scroll deadline overflow")?;
+        if spec.observation.purpose != purpose
+            || spec.observation.freshness != SourceFreshness::Verified
+            || !matches!(
+                spec.observation.execution_domain,
+                ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+            )
+            || spec.observation.session_epoch != identity.session_epoch
+            || spec.observation.surface != identity.surface
+            || spec.observation.clock_domain != identity.clock_domain
+            || spec.observation.observed_ms > spec.now_ms
+            || spec.observation.valid_until_ms <= spec.now_ms
+            || end_ms > spec.observation.valid_until_ms
+            || spec.duration_ms == 0
+            || spec.duration_ms > 1_500
+            || !proof.supports_row_viewport_scroll()
+            || proof != &spec.plan.binding.proof
+            || proof.continuity.source_sequence != spec.observation.source_sequence
+            || spec.observation.target_ref != spec.plan.binding.scroll_semantic_target.as_str()
+            || spec.plan.binding.row_semantic_target.as_str() != "archive-row"
+            || proof.row_viewport_scroll_target_semantic()
+                != Some(spec.plan.binding.scroll_semantic_target.as_str())
+            || !exact_primitive
+        {
+            return Err(
+                "row viewport scroll intent exceeds its exact proof, source or one-wheel bound",
+            );
+        }
+        let intent = ActionIntent {
+            intent_id: format!("intent-{}-{}", spec.attempt, spec.sequence),
+            attempt_id: Some(spec.attempt.as_str().to_string()),
+            task_id: spec.root.as_str().to_string(),
+            task_revision: spec.task_revision,
+            root_epoch: spec.root_epoch,
+            session_epoch: identity.session_epoch,
+            execution_domain: spec.observation.execution_domain,
+            permit: spec.permit.clone(),
+            surface: identity.surface.clone(),
+            target_ref: spec.observation.target_ref.clone(),
+            binding_fingerprint: Some(proof.fingerprint.digest()),
+            owned_document_proof: None,
+            binding_proof: Some(proof.clone()),
+            coordinate_space: CoordinateSpace::DisplayPoints,
+            dependencies: spec.observation.dependencies.clone(),
+            evidence_id: spec.observation.observation_id.clone(),
+            latest_start_ms: spec
+                .now_ms
+                .checked_add(spec.start_slack_ms)
+                .ok_or("row viewport scroll start time overflow")?,
+            duration_ms: spec.duration_ms,
+            steps: vec![ScheduledPrimitive {
+                offset_ms: 0,
+                primitive: spec.plan.primitive.clone(),
+            }],
+        };
+        intent
+            .validate_against_observation(spec.observation)
+            .map_err(|_| "invalid row viewport scroll intent")?;
+        let request = SubmitIntent {
+            acked_stop_seq: self.acked_stop_seq,
+            intent: intent.into(),
+        };
+        request
+            .intent
+            .validate()
+            .map_err(|_| "invalid row viewport scroll request")?;
+        Ok(request)
+    }
+
+    /// Construct exactly one purpose-bound LIST-04 popup action. Open is
+    /// ShowMenu; Choice is Press. The Device independently validates the
+    /// same RowPopupEditV1 proof and proof-derived point.
+    pub fn row_popup_edit_intent(
+        &self,
+        spec: &RowPopupEditIntentSpec<'_>,
+    ) -> Result<SubmitIntent, &'static str> {
+        let identity = self
+            .identity()
+            .ok_or("the device has not introduced itself")?;
+        spec.observation
+            .validate()
+            .map_err(|_| "invalid LIST-04 popup observation")?;
+        let proof = spec
+            .observation
+            .binding_proof
+            .as_ref()
+            .ok_or("LIST-04 popup observation has no binding proof")?;
+        let (purpose, exact_primitive, supported) = match spec.plan.kind {
+            RowPopupEditActionKind::Open => (
+                ObservationPurpose::RowPopupEditOpen,
+                Primitive::AxAction {
+                    action: AxActionKind::ShowMenu,
+                },
+                proof.supports_row_popup_edit_open(),
+            ),
+            RowPopupEditActionKind::Choice => (
+                ObservationPurpose::RowPopupEditChoice,
+                Primitive::AxAction {
+                    action: AxActionKind::Press,
+                },
+                proof.supports_row_popup_edit_choice(),
+            ),
+        };
+        let end_ms = spec
+            .now_ms
+            .checked_add(spec.start_slack_ms)
+            .and_then(|start| start.checked_add(spec.duration_ms))
+            .ok_or("LIST-04 popup intent deadline overflow")?;
+        if spec.observation.purpose != purpose
+            || spec.observation.freshness != SourceFreshness::Verified
+            || !matches!(
+                spec.observation.execution_domain,
+                ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+            )
+            || spec.observation.session_epoch != identity.session_epoch
+            || spec.observation.surface != identity.surface
+            || spec.observation.clock_domain != identity.clock_domain
+            || spec.observation.observed_ms > spec.now_ms
+            || spec.observation.valid_until_ms <= spec.now_ms
+            || end_ms > spec.observation.valid_until_ms
+            || spec.duration_ms == 0
+            || spec.duration_ms > 1_500
+            || !supported
+            || proof != &spec.plan.binding.proof
+            || proof.binding.as_str() != spec.plan.binding.semantic_target.as_str()
+            || proof.continuity.source_sequence != spec.observation.source_sequence
+            || spec.observation.target_ref != spec.plan.binding.semantic_target.as_str()
+            || spec.plan.kind == RowPopupEditActionKind::Open
+                && !matches!(
+                    &spec.plan.binding.dynamic_scope,
+                    RowPopupBindingScope::Opener { .. }
+                )
+            || spec.plan.kind == RowPopupEditActionKind::Choice
+                && !matches!(
+                    &spec.plan.binding.dynamic_scope,
+                    RowPopupBindingScope::Item { .. }
+                )
+        {
+            return Err("LIST-04 popup intent exceeds its exact stage, proof or one-action bound");
+        }
+        let intent = ActionIntent {
+            intent_id: format!("intent-{}-{}", spec.attempt, spec.sequence),
+            attempt_id: Some(spec.attempt.as_str().to_string()),
+            task_id: spec.root.as_str().to_string(),
+            task_revision: spec.task_revision,
+            root_epoch: spec.root_epoch,
+            session_epoch: identity.session_epoch,
+            execution_domain: spec.observation.execution_domain,
+            permit: spec.permit.clone(),
+            surface: identity.surface.clone(),
+            target_ref: spec.observation.target_ref.clone(),
+            binding_fingerprint: Some(proof.fingerprint.digest()),
+            owned_document_proof: None,
+            binding_proof: Some(proof.clone()),
+            coordinate_space: CoordinateSpace::DisplayPoints,
+            dependencies: spec.observation.dependencies.clone(),
+            evidence_id: spec.observation.observation_id.clone(),
+            latest_start_ms: spec
+                .now_ms
+                .checked_add(spec.start_slack_ms)
+                .ok_or("LIST-04 popup start time overflow")?,
+            duration_ms: spec.duration_ms,
+            steps: vec![ScheduledPrimitive {
+                offset_ms: 0,
+                primitive: exact_primitive,
+            }],
+        };
+        intent
+            .validate_against_observation(spec.observation)
+            .map_err(|_| "invalid LIST-04 popup intent")?;
+        let request = SubmitIntent {
+            acked_stop_seq: self.acked_stop_seq,
+            intent: intent.into(),
+        };
+        request
+            .intent
+            .validate()
+            .map_err(|_| "invalid LIST-04 popup request")?;
         Ok(request)
     }
 }

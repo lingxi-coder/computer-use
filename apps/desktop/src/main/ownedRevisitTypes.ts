@@ -1,5 +1,6 @@
 import type { RootView } from '@computer-use/desktop-api';
 import type { OwnedDocumentSourceBootstrap } from './ownedDocumentBootstrap.js';
+import type { OwnedDocumentRevisitFileLineage } from './ownedDocumentLaunch.js';
 
 /** Host/Main private data. None of these types are part of desktop-api. */
 export interface OwnedRevisitChallenge {
@@ -19,6 +20,27 @@ export interface OwnedRevisitChallenge {
   old_source_namespace: string;
   clock_domain: string;
   deadline_ms: number;
+}
+
+/** Main's private completion payload for the Host-initiated first-save continuation. */
+export interface OwnedRevisitCompletion {
+  version: 1;
+  transition_id: string;
+  root_task_id: string;
+  task_revision: number;
+  root_epoch: number;
+  new_registration: OwnedDocumentSourceBootstrap;
+  file_lineage: OwnedDocumentRevisitFileLineage;
+  new_device_session_epoch: number;
+  reopen_boundary_ms: number;
+  clock_domain: string;
+}
+
+export interface OwnedFirstSaveRootRevisitResult {
+  readonly completion: OwnedRevisitCompletion;
+  readonly registration: import('./ownedDocumentLaunch.js').OwnedDocumentRegistration;
+  readonly deviceToken: string;
+  readonly sourceToken: string;
 }
 
 export function validateOwnedRevisitChallenge(value: unknown, registration: OwnedDocumentSourceBootstrap,

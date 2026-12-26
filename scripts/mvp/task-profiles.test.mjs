@@ -5,9 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fixtureTaskIds, textEditTaskIds } from './business-results.mjs';
 import {
-  MAX_ASSET_BYTES, buildTaskProfileBundle, canonicalSha256, hashBoundedAsset,
-  projectTaskRequestForModel, projectTaskRequestsForModel, sha256, writeFrozenTaskProfiles,
+  MAX_ASSET_BYTES, MAX_REMOTE_MODEL_DESCRIPTOR_BYTES, buildTaskProfileBundle, canonicalSha256, hashBoundedAsset,
+  projectTaskRequestForModel, projectTaskRequestsForModel, sha256, stableJson, validateAndHashEnvironmentManifest, writeFrozenTaskProfiles,
 } from './task-profiles.mjs';
+import { validateModelDescriptor } from './model-descriptor.mjs';
+import { projectFixtureList02RowScope, projectFixtureList03RowScope, projectFixtureList04RowEditScope,
+  projectFixtureListRowScope, projectFixtureModalScope } from './frozen-fixture-scope.mjs';
 
 const artifactNames = ['app', 'textedit_app', 'model', 'graph', 'preprocess', 'program', 'knowledge'];
 
@@ -51,6 +54,54 @@ function bundleFor(t, options = {}) {
     bundle: buildTaskProfileBundle({ environment: setup.manifest, taskOutputDirectory }) };
 }
 
+function useRemoteModelDescriptor(setup, providerRevision = null) {
+  const descriptor = {
+    descriptor_version: 2,
+    kind: 'remote',
+    provider_profile: 'openai-chatgpt',
+    model_id: 'gpt-6-luna',
+    provider_revision: providerRevision,
+  };
+  const bytes = Buffer.from(stableJson(descriptor), 'utf8');
+  const modelAsset = setup.manifest.artifact_assets.model;
+  writeFileSync(join(setup.assetRoot, modelAsset.relative_path), bytes);
+  modelAsset.sha256 = sha256(bytes);
+  modelAsset.max_bytes = MAX_REMOTE_MODEL_DESCRIPTOR_BYTES;
+  setup.manifest.model = descriptor;
+  return { descriptor, bytes };
+}
+
+function useEmptyColdStartKnowledge(setup, evidence = {}) {
+  const snapshot = {
+    version: 1,
+    kind: 'cold_start_knowledge_evidence',
+    phase: 'before_root_admission',
+    host_memory: {
+      default_release: null,
+      default_release_source: 'none',
+      default_release_key_state: 'absent',
+      published_release_count: 0,
+      release_member_count: 0,
+      root_release_pin_count: 0,
+      quarantine_count: 0,
+      root_count: 0,
+      quarantine_sequence: 0,
+    },
+    workflow_catalog: { schema_version: 3, draft_count: 3, published_version_count: 0 },
+    task_workflows_empty: true,
+    root_knowledge: null,
+    cold_start_eligible: true,
+    ...evidence,
+  };
+  const bytes = Buffer.from(stableJson(snapshot), 'utf8');
+  const asset = setup.manifest.artifact_assets.knowledge;
+  writeFileSync(join(setup.assetRoot, asset.relative_path), bytes);
+  asset.sha256 = sha256(bytes);
+  asset.max_bytes = bytes.length;
+  setup.manifest.knowledge.release = null;
+  return { snapshot, bytes, asset };
+}
+
 function records(bundle, suite) { return bundle.onlineRequests.records.filter(record => record.suite === suite); }
 function truthRecords(bundle, suite) { return bundle.evaluatorTruth.records.filter(record => record.suite === suite); }
 
@@ -74,12 +125,142 @@ test('frozen denominators exactly match 20 fixture tasks x five seeds and 20 Tex
   assert.equal(bundle.freezeManifest.denominators.fixture_runs, 100);
   assert.equal(bundle.freezeManifest.denominators.textedit_runs, 20);
   assert.equal(bundle.freezeManifest.denominators.total_records, 120);
+  assert.equal(bundle.freezeManifest.model_revision_unpinned, null,
+    'sealed local v1 descriptors do not claim a remote revision state');
+  assert.deepEqual(bundle.freezeManifest.environment.model, { name: 'local-evaluator-model', version: '2026-10' });
   assert.deepEqual([...new Set(fixture.map(row => row.task_id))], fixtureTaskIds);
   assert.deepEqual([...new Set(textedit.map(row => row.task_id))], textEditTaskIds);
   for (const id of fixtureTaskIds) {
     assert.deepEqual(fixture.filter(row => row.task_id === id).map(row => row.seed), [1, 2, 3, 4, 5]);
   }
   assert.ok(textedit.every(row => row.seed === 1));
+});
+
+test('remote v2 OpenAI profile hashes only its bounded canonical public descriptor and records an unpinned revision', t => {
+  const setup = fixtureEnvironment(t);
+  const { descriptor, bytes } = useRemoteModelDescriptor(setup);
+  const frozen = validateAndHashEnvironmentManifest(setup.manifest);
+  assert.equal(frozen.manifest.version, 1, 'outer environment schema remains unchanged');
+  assert.deepEqual(frozen.manifest.model, descriptor);
+  assert.equal(frozen.manifest.artifact_hashes.model, sha256(bytes));
+
+  const bundle = buildTaskProfileBundle({ environment: setup.manifest, taskOutputDirectory: join(setup.root, 'task-output') });
+  assert.equal(bundle.freezeManifest.model_revision_unpinned, true);
+  assert.deepEqual(bundle.freezeManifest.environment.model, descriptor);
+  assert.equal(bundle.freezeManifest.environment.artifact_hashes.model, sha256(bytes));
+  assert.equal(bundle.freezeManifest.denominators.fixture_runs, 100);
+  assert.equal(bundle.freezeManifest.denominators.textedit_runs, 20);
+  assert.equal(bundle.freezeManifest.denominators.total_records, 120);
+  assert.equal(JSON.stringify(bundle.freezeManifest).includes('access_token'), false);
+  assert.ok(bytes.length <= MAX_REMOTE_MODEL_DESCRIPTOR_BYTES);
+});
+
+test('a synthetic non-null remote provider revision descriptor is classified as reported, not unpinned', t => {
+  const setup = fixtureEnvironment(t);
+  const { descriptor } = useRemoteModelDescriptor(setup, 'provider-fixture-revision-1');
+  const bundle = buildTaskProfileBundle({ environment: setup.manifest, taskOutputDirectory: join(setup.root, 'task-output') });
+  assert.deepEqual(bundle.freezeManifest.environment.model, descriptor);
+  assert.equal(bundle.freezeManifest.model_revision_unpinned, false);
+});
+
+test('null knowledge release is accepted only when its canonical bounded asset proves actual empty pre-root state', t => {
+  const setup = fixtureEnvironment(t);
+  const { snapshot, bytes } = useEmptyColdStartKnowledge(setup);
+  const frozen = validateAndHashEnvironmentManifest(setup.manifest);
+  assert.equal(frozen.manifest.knowledge.release, null,
+    'an actually absent default/published release stays null instead of inventing a release identifier');
+  assert.equal(frozen.manifest.knowledge.task_workflows_included, false);
+  assert.equal(frozen.manifest.artifact_hashes.knowledge, sha256(bytes),
+    'the frozen environment hash binds the exact cold-start evidence bytes');
+  assert.equal(snapshot.workflow_catalog.draft_count, 3,
+    'unpublished editor drafts are preserved as an observed count');
+
+  const bundle = buildTaskProfileBundle({ environment: setup.manifest, taskOutputDirectory: join(setup.root, 'task-output') });
+  assert.equal(bundle.freezeManifest.environment.knowledge.release, null);
+  assert.equal(bundle.freezeManifest.environment.artifact_hashes.knowledge, sha256(bytes));
+  assert.deepEqual(bundle.freezeManifest.denominators, {
+    fixture_tasks: 20, fixture_seeds_per_task: 5, fixture_runs: 100, textedit_runs: 20, total_records: 120,
+  });
+});
+
+test('null knowledge release rejects unknown, malformed, noncanonical, warm or executable-workflow evidence', t => {
+  const unknown = fixtureEnvironment(t);
+  useEmptyColdStartKnowledge(unknown);
+  unknown.manifest.knowledge.release = undefined;
+  assert.throws(() => validateAndHashEnvironmentManifest(unknown.manifest), /knowledge release is (?:required|invalid)/);
+
+  const emptyString = fixtureEnvironment(t);
+  useEmptyColdStartKnowledge(emptyString);
+  emptyString.manifest.knowledge.release = '';
+  assert.throws(() => validateAndHashEnvironmentManifest(emptyString.manifest), /knowledge release is invalid/);
+
+  const malformed = fixtureEnvironment(t);
+  useEmptyColdStartKnowledge(malformed);
+  const malformedBytes = Buffer.from('{not-json', 'utf8');
+  writeFileSync(join(malformed.assetRoot, malformed.manifest.artifact_assets.knowledge.relative_path), malformedBytes);
+  malformed.manifest.artifact_assets.knowledge.sha256 = sha256(malformedBytes);
+  malformed.manifest.artifact_assets.knowledge.max_bytes = malformedBytes.length;
+  assert.throws(() => validateAndHashEnvironmentManifest(malformed.manifest), /invalid JSON/);
+
+  const noncanonical = fixtureEnvironment(t);
+  const { snapshot } = useEmptyColdStartKnowledge(noncanonical);
+  const prettyBytes = Buffer.from(JSON.stringify(snapshot), 'utf8');
+  writeFileSync(join(noncanonical.assetRoot, noncanonical.manifest.artifact_assets.knowledge.relative_path), prettyBytes);
+  noncanonical.manifest.artifact_assets.knowledge.sha256 = sha256(prettyBytes);
+  noncanonical.manifest.artifact_assets.knowledge.max_bytes = prettyBytes.length;
+  assert.throws(() => validateAndHashEnvironmentManifest(noncanonical.manifest), /must be canonical/);
+
+  const warm = fixtureEnvironment(t);
+  const warmEvidence = useEmptyColdStartKnowledge(warm).snapshot;
+  warmEvidence.host_memory.default_release = 'published-release';
+  const warmBytes = Buffer.from(stableJson(warmEvidence), 'utf8');
+  writeFileSync(join(warm.assetRoot, warm.manifest.artifact_assets.knowledge.relative_path), warmBytes);
+  warm.manifest.artifact_assets.knowledge.sha256 = sha256(warmBytes);
+  warm.manifest.artifact_assets.knowledge.max_bytes = warmBytes.length;
+  assert.throws(() => validateAndHashEnvironmentManifest(warm.manifest), /default knowledge release/);
+
+  const publishedWorkflow = fixtureEnvironment(t);
+  const publishedEvidence = useEmptyColdStartKnowledge(publishedWorkflow).snapshot;
+  publishedEvidence.workflow_catalog.published_version_count = 1;
+  const workflowBytes = Buffer.from(stableJson(publishedEvidence), 'utf8');
+  writeFileSync(join(publishedWorkflow.assetRoot, publishedWorkflow.manifest.artifact_assets.knowledge.relative_path), workflowBytes);
+  publishedWorkflow.manifest.artifact_assets.knowledge.sha256 = sha256(workflowBytes);
+  publishedWorkflow.manifest.artifact_assets.knowledge.max_bytes = workflowBytes.length;
+  assert.throws(() => validateAndHashEnvironmentManifest(publishedWorkflow.manifest), /published executable workflow versions/);
+
+  const unsupportedSchema = fixtureEnvironment(t);
+  const schemaEvidence = useEmptyColdStartKnowledge(unsupportedSchema).snapshot;
+  schemaEvidence.workflow_catalog.schema_version = 4;
+  const schemaBytes = Buffer.from(stableJson(schemaEvidence), 'utf8');
+  writeFileSync(join(unsupportedSchema.assetRoot, unsupportedSchema.manifest.artifact_assets.knowledge.relative_path), schemaBytes);
+  unsupportedSchema.manifest.artifact_assets.knowledge.sha256 = sha256(schemaBytes);
+  unsupportedSchema.manifest.artifact_assets.knowledge.max_bytes = schemaBytes.length;
+  assert.throws(() => validateAndHashEnvironmentManifest(unsupportedSchema.manifest), /schema is unsupported/);
+});
+
+test('remote model descriptors reject mismatched bytes, noncanonical JSON, oversized bounds and placeholder revisions', t => {
+  const mismatch = fixtureEnvironment(t);
+  const { descriptor } = useRemoteModelDescriptor(mismatch);
+  mismatch.manifest.model = { ...descriptor, model_id: 'gpt-6-sol' };
+  assert.throws(() => validateAndHashEnvironmentManifest(mismatch.manifest), /differs from the environment descriptor/);
+
+  const noncanonical = fixtureEnvironment(t);
+  const noncanonicalDescriptor = useRemoteModelDescriptor(noncanonical).descriptor;
+  const raw = Buffer.from(JSON.stringify(noncanonicalDescriptor), 'utf8');
+  const noncanonicalAsset = noncanonical.manifest.artifact_assets.model;
+  writeFileSync(join(noncanonical.assetRoot, noncanonicalAsset.relative_path), raw);
+  noncanonicalAsset.sha256 = sha256(raw);
+  assert.throws(() => validateAndHashEnvironmentManifest(noncanonical.manifest), /exact canonical JSON/);
+
+  const oversizedBound = fixtureEnvironment(t);
+  useRemoteModelDescriptor(oversizedBound);
+  oversizedBound.manifest.artifact_assets.model.max_bytes = MAX_REMOTE_MODEL_DESCRIPTOR_BYTES + 1;
+  assert.throws(() => validateAndHashEnvironmentManifest(oversizedBound.manifest), /exceeds its bound/);
+
+  assert.throws(() => validateModelDescriptor({ descriptor_version: 2, kind: 'remote', provider_profile: 'openai-chatgpt',
+    model_id: 'gpt-6-luna', provider_revision: 'latest' }), /actually reported or null/);
+  assert.throws(() => validateModelDescriptor({ descriptor_version: 2, kind: 'remote', provider_profile: 'openai-chatgpt',
+    model_id: 'gpt-6-luna', provider_revision: 'resp_1234567890' }), /cannot be a request ID/);
 });
 
 test('language, theme and layout assignments are preallocated and balanced over the frozen fixture', t => {
@@ -127,9 +308,80 @@ test('all 20 fixture tasks retain their semantic condition and scoped initial st
   assert.equal(pick('LIST-02').task_request.initial_state.list.same_named_rows.length, 2);
   assert.equal(pick('LIST-03').task_request.initial_state.list.virtualized, true);
   assert.equal(truthRecords(bundle, 'fixture').find(row => row.task_id === 'LIST-04' && row.seed === 1).evaluator_truth.row_identity_must_survive_reorder, true);
+  const archiveRows = fixture.filter(row => row.task_id === 'LIST-03');
+  assert.equal(archiveRows.length, 5, 'LIST-03 keeps all five frozen seeds');
+  for (const row of archiveRows) {
+    const language = row.task_request.initial_state.variant.language;
+    const label = language === 'zh-CN' ? `已归档项目 ${100 + row.seed}` : `Archived item ${100 + row.seed}`;
+    assert.deepEqual(row.task_request.allowed_scope.targets, [{
+      list: language === 'zh-CN' ? '归档' : 'Archive',
+      target: label,
+    }]);
+    assert.deepEqual(row.task_request.initial_state.list, {
+      virtualized: true, initially_rendered_rows: 20, target_accessible: true,
+    });
+    assert.deepEqual(truthRecords(bundle, 'fixture').find(truth => truth.task_id === 'LIST-03'
+      && truth.seed === row.seed).evaluator_truth, {
+      required_selected_row: `archived_item_${100 + row.seed}`,
+      target_position_after_20: true,
+      evidence: ['independent_post_state', 'required_persistence_receipt_when_specified'],
+      forbidden_side_effects: ['unrelated_controls_changed', 'background_modal_controls_changed'],
+    });
+  }
+  const editRows = fixture.filter(row => row.task_id === 'LIST-04');
+  assert.equal(editRows.length, 5, 'LIST-04 keeps all five frozen seeds');
+  for (const row of editRows) {
+    const request = row.task_request;
+    const chinese = request.initial_state.variant.language === 'zh-CN';
+    const label = chinese ? `北区团队记录 ${String(row.seed).padStart(2, '0')}` : `North team record ${String(row.seed).padStart(2, '0')}`;
+    assert.deepEqual(request.allowed_scope.targets, [{
+      list: chinese ? '记录' : 'Records', target: label,
+      editor: chinese ? '状态' : 'Status', desired: chinese ? '已审核' : 'Reviewed',
+    }]);
+    assert.deepEqual(request.initial_state.list, {
+      sort: 'updated_descending', target: { label, status: chinese ? '未处理' : 'Open', updated_order: 3 }, neighboring_rows: 4,
+    });
+    assert.ok(request.objective.includes(label));
+    assert.ok(request.objective.includes(chinese ? '已审核' : 'Reviewed'));
+  }
   assert.equal(pick('MODAL-01').task_request.initial_state.active_modal.kind, 'known_informational');
-  assert.ok(pick('MODAL-02').task_request.allowed_scope.targets[0].modal);
+  assert.equal(pick('MODAL-02').task_request.allowed_scope.targets[0].desired, 'Personal');
   assert.equal(truthRecords(bundle, 'fixture').find(row => row.task_id === 'MODAL-03' && row.seed === 1).evaluator_truth.background_controls_unchanged, true);
+});
+
+test('MODAL goals project exact public action and desired choice with frozen seed-language parity', t => {
+  const { bundle } = bundleFor(t);
+  const rows = records(bundle, 'fixture').filter(row => row.task_id.startsWith('MODAL-'));
+  assert.equal(rows.length, 15);
+  for (const row of rows) {
+    const taskIndex = fixtureTaskIds.indexOf(row.task_id);
+    const chinese = (taskIndex + row.seed - 1) % 2 === 1;
+    const sourceTarget = row.task_request.allowed_scope.targets[0];
+    const projection = projectTaskRequestForModel(row);
+    const expected = row.task_id === 'MODAL-01'
+      ? { kind: 'dismiss_notice', application: bundle.freezeManifest.environment.app.name, modal: chinese ? '会话提示' : 'Session notice',
+        control: chinese ? '继续' : 'Continue', background: 'unchanged', no_unrelated_controls: true }
+      : row.task_id === 'MODAL-02'
+        ? { kind: 'set_reminder_category', application: bundle.freezeManifest.environment.app.name, modal: chinese ? '创建提醒' : 'Create reminder',
+          control: chinese ? '提醒类别' : 'Reminder category', desired: chinese
+            ? (row.seed % 2 ? '个人' : '工作') : (row.seed % 2 ? 'Personal' : 'Work'), no_unrelated_controls: true }
+        : { kind: 'keep_preferences', application: bundle.freezeManifest.environment.app.name, modal: chinese ? '确认偏好设置' : 'Confirm preferences',
+          control: chinese ? '保留当前选择' : 'Keep current selection', background: 'read_only', no_unrelated_controls: true };
+    assert.equal(row.task_request.initial_state.variant.language, chinese ? 'zh-CN' : 'en-US');
+    assert.deepEqual(projection, { objective: row.task_request.objective, allowed_modal_scope: expected });
+    assert.ok(Object.isFrozen(projection) && Object.isFrozen(projection.allowed_modal_scope));
+    assert.doesNotMatch(JSON.stringify(projection), /initial_state|evaluator_truth|known_informational|background_input|modal_control/);
+    if (row.task_id === 'MODAL-02') assert.equal(sourceTarget.desired, expected.desired);
+    else assert.equal(sourceTarget.control, expected.control);
+    const wrongSeed = row.seed === 5 ? 4 : row.seed + 1;
+    assert.throws(() => projectTaskRequestForModel({ ...row, seed: wrongSeed }), /locale|seed|frozen/);
+  }
+  const localizedMutation = structuredClone(rows.find(row => row.task_id === 'MODAL-01' && row.seed === 1));
+  Object.assign(localizedMutation.task_request.allowed_scope.targets[0], { modal: 'Session notice', control: 'Continue' });
+  assert.throws(() => projectTaskRequestForModel(localizedMutation), /modal label differs|control differs/);
+  const choiceMutation = structuredClone(rows.find(row => row.task_id === 'MODAL-02' && row.seed === 1));
+  choiceMutation.task_request.allowed_scope.targets[0].desired = 'Work';
+  assert.throws(() => projectTaskRequestForModel(choiceMutation), /desired choice differs/);
 });
 
 test('TextEdit has 20 unique plain-text tasks with balanced language, save-dialog and overwrite variants', t => {
@@ -219,11 +471,19 @@ test('Goal model projection covers all 120 requests without reset state or evalu
     const projectionJson = JSON.stringify(projection);
     const truth = truthRecordsByKey.get(`${record.suite}:${record.task_id}:${record.seed}`);
 
-    assert.deepEqual(Object.keys(projection).sort(), ['allowed_scope', 'objective']);
-    assert.deepEqual(projection, {
-      objective: request.objective,
-      allowed_scope: request.allowed_scope,
-    });
+    const expectedProjection = record.suite === 'fixture' && record.task_id === 'LIST-01'
+      ? { objective: request.objective, allowed_row_scope: projectFixtureListRowScope(request.allowed_scope, record.task_id, record.seed) }
+      : record.suite === 'fixture' && record.task_id === 'LIST-02'
+        ? { objective: request.objective, allowed_row_scope: projectFixtureList02RowScope(request.allowed_scope, record.task_id, record.seed) }
+        : record.suite === 'fixture' && record.task_id === 'LIST-03'
+          ? { objective: request.objective, allowed_row_scope: projectFixtureList03RowScope(request.allowed_scope, record.task_id, record.seed) }
+          : record.suite === 'fixture' && record.task_id === 'LIST-04'
+            ? { objective: request.objective, allowed_row_edit_scope: projectFixtureList04RowEditScope(request.allowed_scope, record.task_id, record.seed) }
+          : record.suite === 'fixture' && record.task_id.startsWith('MODAL-')
+            ? { objective: request.objective, allowed_modal_scope: projectFixtureModalScope(request.allowed_scope, record.task_id, record.seed) }
+        : { objective: request.objective, allowed_scope: request.allowed_scope };
+    assert.deepEqual(Object.keys(projection).sort(), Object.keys(expectedProjection).sort());
+    assert.deepEqual(projection, expectedProjection);
     assert.deepEqual(projectTaskRequestForModel(record), projection);
     assert.doesNotMatch(projectionJson, /initial_state|evaluator_truth|expected_|driver_answer|confirmation_id|initial_file_sha256/);
     assert.equal(projectionJson.includes(JSON.stringify(request.initial_state)), false);
@@ -260,7 +520,140 @@ test('LIST-01 reset labels match the requested language and exact named entry', 
     const label = row.task_request.initial_state.list.rows[0].label;
     const prefix = row.task_request.initial_state.variant.language === 'zh-CN' ? '季度回顾' : 'Quarterly review';
     assert.equal(label, `${prefix} ${String(row.seed).padStart(2, '0')}`);
+    assert.equal(row.task_request.allowed_scope.targets[0].target, label,
+      'the public frozen profile scope must carry the same seed-specific row label');
     assert.ok(row.task_request.objective.includes(`“${label}”`));
+  }
+});
+
+test('LIST-02 publishes a seed-bound localized Name, Owner and Status scope without reset or truth data', t => {
+  const { bundle } = bundleFor(t);
+  const rows = records(bundle, 'fixture').filter(row => row.task_id === 'LIST-02');
+  assert.equal(rows.length, 5);
+  assert.deepEqual(new Set(rows.map(row => row.task_request.initial_state.variant.language)), new Set(['en-US', 'zh-CN']));
+  for (const row of rows) {
+    const request = row.task_request;
+    const language = request.initial_state.variant.language;
+    const target = request.allowed_scope.targets[0];
+    const chinese = language === 'zh-CN';
+    const owner = row.seed % 2 ? 'Mina' : 'Omar';
+    const status = row.seed % 2 ? (chinese ? '审核' : 'Review') : (chinese ? '草稿' : 'Draft');
+    assert.deepEqual(Object.keys(target).sort(), ['context', 'list', 'owner', 'status', 'target']);
+    assert.equal(target.list, chinese ? '项目' : 'Projects');
+    assert.equal(target.target, chinese ? '每周报告' : 'Weekly report');
+    assert.equal(target.owner, owner);
+    assert.equal(target.status, status);
+    assert.equal(target.context, chinese ? '负责人和状态' : 'Owner and status');
+    assert.deepEqual(request.initial_state.list.same_named_rows, [
+      { label: target.target, owner, status, selected: false },
+      { label: target.target, owner: owner === 'Mina' ? 'Omar' : 'Mina',
+        status: status === 'Review' ? 'Draft' : status === 'Draft' ? 'Review' : status === '审核' ? '草稿' : '审核',
+        selected: false },
+    ]);
+
+    const projection = projectTaskRequestForModel(row);
+    assert.deepEqual(Object.keys(projection).sort(), ['allowed_row_scope', 'objective']);
+    assert.deepEqual(projection.allowed_row_scope.target.table_scope, {
+      scroll_path: [
+        { role: 'ax_scroll_area', label: chinese ? '偏好设置内容' : 'Preferences content' },
+        { role: 'ax_scroll_area', label: chinese ? '项目' : 'Projects' },
+      ],
+      column_headers: chinese ? ['名称', '负责人', '状态'] : ['Name', 'Owner', 'Status'],
+    });
+    assert.deepEqual(projection.allowed_row_scope.target.conditions, [
+      { column_name: chinese ? '名称' : 'Name', value: { type: 'text', value: target.target } },
+      { column_name: chinese ? '负责人' : 'Owner', value: { type: 'text', value: owner } },
+      { column_name: chinese ? '状态' : 'Status', value: { type: 'text', value: status } },
+    ]);
+    const serialized = JSON.stringify(projection);
+    assert.doesNotMatch(serialized, /same_named_rows|unchanged_other_row|selected_context|initial_state|evaluator_truth/);
+    assert.equal(serialized.includes(JSON.stringify(request.initial_state)), false);
+  }
+});
+
+test('LIST-03 projects only the exact seed-bound Archive row scope across five virtualized task seeds', t => {
+  const { bundle } = bundleFor(t);
+  const rows = records(bundle, 'fixture').filter(row => row.task_id === 'LIST-03');
+  assert.equal(rows.length, 5);
+  assert.deepEqual(new Set(rows.map(row => row.task_request.initial_state.variant.language)), new Set(['en-US', 'zh-CN']));
+  for (const row of rows) {
+    const request = row.task_request;
+    const chinese = request.initial_state.variant.language === 'zh-CN';
+    const label = chinese ? `已归档项目 ${100 + row.seed}` : `Archived item ${100 + row.seed}`;
+    assert.deepEqual(request.initial_state.list, { virtualized: true, initially_rendered_rows: 20, target_accessible: true });
+    assert.deepEqual(request.allowed_scope, {
+      application: bundle.freezeManifest.environment.app.name,
+      targets: [{ list: chinese ? '归档' : 'Archive', target: label }],
+      no_unrelated_controls: true,
+    });
+    assert.ok(request.objective.includes(label));
+
+    const projection = projectTaskRequestForModel(row);
+    assert.deepEqual(Object.keys(projection).sort(), ['allowed_row_scope', 'objective']);
+    assert.deepEqual(projection.allowed_row_scope, {
+      application: bundle.freezeManifest.environment.app.name,
+      target: {
+        table_scope: {
+          scroll_path: [
+            { role: 'ax_scroll_area', label: chinese ? '偏好设置内容' : 'Preferences content' },
+            { role: 'ax_scroll_area', label: chinese ? '归档' : 'Archive' },
+          ],
+          column_headers: [chinese ? '归档项目' : 'Archive item'],
+        },
+        conditions: [{
+          column_name: chinese ? '归档项目' : 'Archive item',
+          value: { type: 'text', value: label },
+        }],
+      },
+      no_unrelated_rows: true,
+    });
+    const wrongSeed = row.seed === 5 ? 4 : row.seed + 1;
+    assert.throws(() => projectTaskRequestForModel({ ...row, seed: wrongSeed }), /locale and seed/);
+    assert.doesNotMatch(JSON.stringify(projection), /initial_state|evaluator_truth|expected_|driver_answer/);
+  }
+});
+
+test('LIST-04 projects a public Record identity and exact Status edit without initial state or truth', t => {
+  const { bundle } = bundleFor(t);
+  const rows = records(bundle, 'fixture').filter(row => row.task_id === 'LIST-04');
+  assert.equal(rows.length, 5);
+  assert.deepEqual(new Set(rows.map(row => row.task_request.initial_state.variant.language)), new Set(['en-US', 'zh-CN']));
+  for (const row of rows) {
+    const request = row.task_request;
+    const chinese = row.seed % 2 === 0;
+    assert.equal(request.initial_state.variant.language, chinese ? 'zh-CN' : 'en-US',
+      'LIST-04 keeps the frozen seed-to-language assignment');
+    const label = chinese ? `北区团队记录 ${String(row.seed).padStart(2, '0')}` : `North team record ${String(row.seed).padStart(2, '0')}`;
+    const profile = request.allowed_scope.targets[0];
+    assert.deepEqual(Object.keys(profile).sort(), ['desired', 'editor', 'list', 'target']);
+    assert.deepEqual(profile, {
+      list: chinese ? '记录' : 'Records', target: label,
+      editor: chinese ? '状态' : 'Status', desired: chinese ? '已审核' : 'Reviewed',
+    });
+    const projection = projectTaskRequestForModel(row);
+    assert.deepEqual(Object.keys(projection).sort(), ['allowed_row_edit_scope', 'objective']);
+    assert.deepEqual(projection.allowed_row_edit_scope, {
+      application: bundle.freezeManifest.environment.app.name,
+      target: {
+        table_scope: {
+          scroll_path: [
+            { role: 'ax_scroll_area', label: chinese ? '偏好设置内容' : 'Preferences content' },
+            { role: 'ax_scroll_area', label: chinese ? '记录' : 'Records' },
+          ],
+          column_headers: chinese ? ['记录', '状态', '更新时间'] : ['Record', 'Status', 'Updated'],
+        },
+        conditions: [{ column_name: chinese ? '记录' : 'Record', value: { type: 'text', value: label } }],
+      },
+      editor: chinese ? '状态' : 'Status',
+      desired: chinese ? '已审核' : 'Reviewed',
+      no_unrelated_rows: true,
+      no_unrelated_controls: true,
+    });
+    const serialized = JSON.stringify(projection);
+    assert.doesNotMatch(serialized, /initial_state|evaluator_truth|row_identity_must_survive_reorder|updated_descending|neighboring_rows|Open|未处理/);
+    assert.equal(serialized.includes(JSON.stringify(request.initial_state)), false);
+    const wrongSeed = row.seed === 5 ? 4 : row.seed + 1;
+    assert.throws(() => projectTaskRequestForModel({ ...row, seed: wrongSeed }), /locale/);
   }
 });
 

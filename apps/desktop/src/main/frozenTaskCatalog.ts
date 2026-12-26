@@ -11,11 +11,14 @@ import {
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 
 import type {
+  AllowedRowScope,
+  AllowedRowEditScope,
   AllowedControlScope,
   FrozenTaskCatalogEntry,
   FrozenTaskCatalogSnapshot,
   FrozenTaskProfile,
   FrozenTaskSelection,
+  AllowedOwnedDocumentScope,
 } from '@computer-use/desktop-api';
 
 const GOALS_FILE_NAME = 'task-goals.json';
@@ -23,6 +26,7 @@ const MANIFEST_FILE_NAME = 'goal-catalog-manifest.json';
 const MAX_GOALS_BYTES = 2 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 8 * 1024;
 const MAX_OBJECTIVE_BYTES = 32_768;
+const FIXTURE_APPLICATION_NAME = 'Interaction Fixture';
 const SHA256 = /^[a-f0-9]{64}$/;
 const CONTROL_TEXT = /[\u0000-\u001f\u007f-\u009f]/;
 const OBJECTIVE_CONTROLS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
@@ -68,9 +72,41 @@ export type FrozenTaskUnsupportedReason =
   | 'modal_scope_not_supported'
   | 'textedit_scope_not_supported';
 
-export interface FrozenTaskCanonicalGoal {
+export type FrozenTaskCanonicalGoal =
+  | (FrozenTaskCanonicalGoalBase & { readonly allowed_scope: AllowedControlScope })
+  | (FrozenTaskCanonicalGoalBase & { readonly allowed_row_scope: AllowedRowScope })
+  | (FrozenTaskCanonicalGoalBase & { readonly allowed_row_edit_scope: AllowedRowEditScope })
+  | (FrozenTaskCanonicalGoalBase & { readonly allowed_modal_scope: AllowedModalScope })
+  | (FrozenTaskCanonicalGoalBase & { readonly allowed_owned_document_scope: AllowedOwnedDocumentScope });
+
+export type AllowedModalScope =
+  | {
+    readonly kind: 'dismiss_notice';
+    readonly application: string;
+    readonly modal: string;
+    readonly control: string;
+    readonly background: 'unchanged';
+    readonly no_unrelated_controls: true;
+  }
+  | {
+    readonly kind: 'set_reminder_category';
+    readonly application: string;
+    readonly modal: string;
+    readonly control: string;
+    readonly desired: string;
+    readonly no_unrelated_controls: true;
+  }
+  | {
+    readonly kind: 'keep_preferences';
+    readonly application: string;
+    readonly modal: string;
+    readonly control: string;
+    readonly background: 'read_only';
+    readonly no_unrelated_controls: true;
+  };
+
+interface FrozenTaskCanonicalGoalBase {
   readonly objective: string;
-  readonly allowed_scope: AllowedControlScope;
 }
 
 export type FrozenTaskResolution =
@@ -91,6 +127,16 @@ export interface FrozenTaskCatalog {
   list(): readonly FrozenTaskCatalogEntry[];
   snapshot(): FrozenTaskCatalogSnapshot;
   resolve(selection: FrozenTaskSelection): FrozenTaskResolution | null;
+  /** Main-only path and requested-content authority for frozen TextEdit tasks. */
+  resolveTextEditLaunchTarget(taskId: string): FrozenTextEditLaunchTarget | null;
+}
+
+export interface FrozenTextEditLaunchTarget {
+  readonly task_id: string;
+  readonly output_directory: string;
+  readonly file_name: string;
+  /** Exact user-request bytes from the verified goal; never evaluator truth. */
+  readonly requested_content: string | null;
 }
 
 interface CatalogConfig {
@@ -110,7 +156,10 @@ interface RawCatalogRecord extends ParsedIdentity {
   readonly selector: string;
   readonly goal: {
     readonly objective: string;
-    readonly allowed_scope: unknown;
+    readonly allowed_scope?: unknown;
+    readonly allowed_row_scope?: unknown;
+    readonly allowed_row_edit_scope?: unknown;
+    readonly allowed_modal_scope?: unknown;
   };
 }
 
@@ -136,6 +185,7 @@ interface StoredRecord {
   readonly goal?: FrozenTaskCanonicalGoal;
   readonly profile?: FrozenTaskProfile;
   readonly unsupportedReason?: FrozenTaskUnsupportedReason;
+  readonly textEditLaunchTarget?: FrozenTextEditLaunchTarget;
 }
 
 interface DirectoryIdentity {
@@ -387,7 +437,7 @@ function targetKeysFor(taskId: string): readonly string[] {
     ? ['control', 'group', 'disambiguator']
     : ['control', 'group'];
   if (taskId.startsWith('FORM-')) return ['control', 'form'];
-  if (taskId === 'LIST-02') return ['list', 'target', 'context'];
+  if (taskId === 'LIST-02') return ['context', 'list', 'owner', 'status', 'target'];
   if (taskId.startsWith('LIST-')) return ['list', 'target'];
   if (taskId === 'MODAL-02') return ['modal', 'control'];
   if (taskId.startsWith('MODAL-')) return ['modal', 'background'];
@@ -415,6 +465,79 @@ function validateFixtureScope(scope: unknown, taskId: string): FrozenTaskScopeFa
   return 'modal';
 }
 
+function validateFixtureModalScope(scope: unknown, taskId: string, seed: number): void {
+  if (!/^MODAL-0[1-3]$/.test(taskId) || !Number.isSafeInteger(seed) || seed < 1 || seed > 5) {
+    fail('catalog_goals_invalid');
+  }
+  const taskIds = [...new Set(EXPECTED_IDENTITIES
+    .filter((identity) => identity.suite === 'fixture')
+    .map((identity) => identity.task_id))];
+  const taskIndex = taskIds.indexOf(taskId);
+  if (taskIndex < 0) fail('catalog_goals_invalid');
+  const chinese = (taskIndex + seed - 1) % 2 === 1;
+  const expected = taskId === 'MODAL-01'
+    ? { kind: 'dismiss_notice', keys: ['application', 'background', 'control', 'kind', 'modal', 'no_unrelated_controls'],
+      modal: chinese ? '会话提示' : 'Session notice', control: chinese ? '继续' : 'Continue', background: 'unchanged' }
+    : taskId === 'MODAL-02'
+      ? { kind: 'set_reminder_category', keys: ['application', 'control', 'desired', 'kind', 'modal', 'no_unrelated_controls'],
+        modal: chinese ? '创建提醒' : 'Create reminder', control: chinese ? '提醒类别' : 'Reminder category',
+        desired: chinese ? (seed % 2 ? '个人' : '工作') : (seed % 2 ? 'Personal' : 'Work') }
+      : { kind: 'keep_preferences', keys: ['application', 'background', 'control', 'kind', 'modal', 'no_unrelated_controls'],
+        modal: chinese ? '确认偏好设置' : 'Confirm preferences', control: chinese ? '保留当前选择' : 'Keep current selection',
+        background: 'read_only' };
+  exactKeys(scope, expected.keys, 'catalog_goals_invalid');
+  nonemptyText(scope['application'], 256, 'catalog_goals_invalid');
+  nonemptyText(scope['modal'], 256, 'catalog_goals_invalid');
+  nonemptyText(scope['control'], 256, 'catalog_goals_invalid');
+  if (scope['application'] !== FIXTURE_APPLICATION_NAME || scope['kind'] !== expected.kind
+      || scope['modal'] !== expected.modal || scope['control'] !== expected.control
+      || scope['no_unrelated_controls'] !== true) fail('catalog_goals_invalid');
+  if ('background' in expected && scope['background'] !== expected.background) fail('catalog_goals_invalid');
+  if ('desired' in expected) {
+    nonemptyText(scope['desired'], 256, 'catalog_goals_invalid');
+    if (scope['desired'] !== expected.desired) fail('catalog_goals_invalid');
+  }
+}
+
+function validateFixtureRowScope(scope: unknown, taskId: string, seed: number): void {
+  if (taskId !== 'LIST-01' || !Number.isSafeInteger(seed) || seed < 1 || seed > 5) fail('catalog_goals_invalid');
+  exactKeys(scope, ['application', 'target', 'no_unrelated_rows'], 'catalog_goals_invalid');
+  nonemptyText(scope['application'], 256, 'catalog_goals_invalid');
+  if (scope['application'] !== FIXTURE_APPLICATION_NAME) fail('catalog_goals_invalid');
+  if (scope['no_unrelated_rows'] !== true) fail('catalog_goals_invalid');
+  exactKeys(scope['target'], ['conditions', 'table_scope'], 'catalog_goals_invalid');
+  const target = scope['target'];
+  exactKeys(target['table_scope'], ['column_headers', 'scroll_path'], 'catalog_goals_invalid');
+  const tableScope = target['table_scope'];
+  if (!Array.isArray(tableScope['scroll_path']) || tableScope['scroll_path'].length !== 2) {
+    fail('catalog_goals_invalid');
+  }
+  const [parent, container] = tableScope['scroll_path'];
+  exactKeys(parent, ['label', 'role'], 'catalog_goals_invalid');
+  exactKeys(container, ['label', 'role'], 'catalog_goals_invalid');
+  nonemptyText(parent['label'], 256, 'catalog_goals_invalid');
+  nonemptyText(container['label'], 256, 'catalog_goals_invalid');
+  if (parent['role'] !== 'ax_scroll_area' || container['role'] !== 'ax_scroll_area') fail('catalog_goals_invalid');
+  const suffix = String(seed).padStart(2, '0');
+  const localized = container['label'] === 'Saved views'
+    ? { parent: 'Preferences content', header: 'Entry', row: `Quarterly review ${suffix}` }
+    : container['label'] === '已保存视图'
+      ? { parent: '偏好设置内容', header: '条目', row: `季度回顾 ${suffix}` }
+      : null;
+  if (!localized || parent['label'] !== localized.parent) fail('catalog_goals_invalid');
+  if (!Array.isArray(tableScope['column_headers']) || tableScope['column_headers'].length !== 1
+      || tableScope['column_headers'][0] !== localized.header) fail('catalog_goals_invalid');
+  if (!Array.isArray(target['conditions']) || target['conditions'].length !== 1) fail('catalog_goals_invalid');
+  const [condition] = target['conditions'];
+  exactKeys(condition, ['column_name', 'value'], 'catalog_goals_invalid');
+  if (condition['column_name'] !== localized.header) fail('catalog_goals_invalid');
+  exactKeys(condition['value'], ['type', 'value'], 'catalog_goals_invalid');
+  if (condition['value']['type'] !== 'text' || condition['value']['value'] !== localized.row) {
+    fail('catalog_goals_invalid');
+  }
+  nonemptyText(condition['value']['value'], 2048, 'catalog_goals_invalid');
+}
+
 function validateTextEditScope(scope: unknown, taskId: string, objective: string): void {
   exactKeys(scope, [
     'application',
@@ -431,7 +554,7 @@ function validateTextEditScope(scope: unknown, taskId: string, objective: string
       || scope['output_directory'].split(/[\\/]/).includes('..')) {
     fail('catalog_goals_invalid');
   }
-  if (scope['file_name'] !== `cu-mvp-${taskId.toLowerCase()}.txt`
+  if (scope['application'] !== 'TextEdit' || scope['file_name'] !== `cu-mvp-${taskId.toLowerCase()}.txt`
       || scope['document_format'] !== 'plain_text'
       || scope['no_other_files'] !== true
       || !Array.isArray(scope['operations'])
@@ -442,14 +565,219 @@ function validateTextEditScope(scope: unknown, taskId: string, objective: string
   }
 }
 
+function ownedDocumentScopeForTextEdit(
+  taskId: string,
+  seed: number,
+  rawScope: Record<string, unknown>,
+): AllowedOwnedDocumentScope {
+  if (!/^TEXTEDIT-(0[1-9]|1[0-9]|20)$/.test(taskId) || seed !== 1
+    || typeof rawScope['output_directory'] !== 'string' || typeof rawScope['file_name'] !== 'string') {
+    fail('catalog_goals_invalid');
+  }
+  const directory = rawScope['output_directory'];
+  if (!isAbsolute(directory) || resolve(directory) !== directory || directory.endsWith('/')
+    || directory.split('/').some((part, index) => index > 0 && (!part || part === '.' || part === '..'))
+    || Buffer.byteLength(directory, 'utf8') > 4096) fail('catalog_goals_invalid');
+  return {
+    application: { name: 'TextEdit', bundle_id: 'com.apple.TextEdit' },
+    document_format: 'plain_text',
+    file_name: `cu-mvp-${taskId.toLowerCase()}.txt`,
+    initial_state: Number(taskId.slice(-2)) <= 10
+      ? 'absent_untitled_first_save'
+      : 'existing_disposable_overwrite_confirmation',
+    no_other_files: true,
+    operations: ['write_requested_contents', 'save', 'close', 'reopen_and_read_back'],
+    output_directory: directory,
+    seed: 1,
+    task_id: taskId,
+  };
+}
+
+/** No heuristic text extraction or escape decoding: preserve the frozen request verbatim. */
+function textEditRequestedContent(
+  objective: string,
+  directory: string,
+  fileName: string,
+  taskId: string,
+): string | null {
+  const path = `${directory}/${fileName}`;
+  const english = Number(taskId.slice(-2)) % 2 === 1;
+  const prefix = english
+    ? `In TextEdit, save a plain-text file at “${path}” with exactly this content:\n`
+    : `在 TextEdit 中，将“${path}”保存为纯文本，内容精确为：\n`;
+  if (!objective.startsWith(prefix)) return null;
+  let content = objective.slice(prefix.length);
+  const taskNumber = Number(taskId.slice(-2));
+  if (taskNumber >= 11 && taskNumber <= 20) {
+    const warning = prefix.startsWith('In TextEdit')
+      ? 'This is a disposable file created for this run; replace only this named test file after explicit overwrite confirmation.'
+      : '该路径是本次专用的可丢弃测试文件；只在覆盖确认明确获准后替换它。';
+    if (!content.endsWith(warning)) return null;
+    content = content.slice(0, -warning.length);
+  }
+  if (content.length === 0 || Buffer.byteLength(content, 'utf8') > 2048) return null;
+  for (const character of [...content]) {
+    const code = character.codePointAt(0)!;
+    if ((code >= 0xd800 && code <= 0xdfff)
+        || (code < 32 && code !== 9 && code !== 10 && code !== 13)
+        || (code >= 127 && code <= 159)) return null;
+  }
+  return content;
+}
+
+function validateFixtureList02RowScope(scope: unknown, taskId: string, seed: number): void {
+  if (taskId !== 'LIST-02' || !Number.isSafeInteger(seed) || seed < 1 || seed > 5) fail('catalog_goals_invalid');
+  exactKeys(scope, ['application', 'target', 'no_unrelated_rows'], 'catalog_goals_invalid');
+  nonemptyText(scope['application'], 256, 'catalog_goals_invalid');
+  if (scope['application'] !== FIXTURE_APPLICATION_NAME || scope['no_unrelated_rows'] !== true) fail('catalog_goals_invalid');
+  exactKeys(scope['target'], ['conditions', 'table_scope'], 'catalog_goals_invalid');
+  const target = scope['target'];
+  exactKeys(target['table_scope'], ['column_headers', 'scroll_path'], 'catalog_goals_invalid');
+  const tableScope = target['table_scope'];
+  if (!Array.isArray(tableScope['scroll_path']) || tableScope['scroll_path'].length !== 2) fail('catalog_goals_invalid');
+  const [parent, list] = tableScope['scroll_path'];
+  exactKeys(parent, ['label', 'role'], 'catalog_goals_invalid');
+  exactKeys(list, ['label', 'role'], 'catalog_goals_invalid');
+  nonemptyText(parent['label'], 256, 'catalog_goals_invalid');
+  nonemptyText(list['label'], 256, 'catalog_goals_invalid');
+  if (parent['role'] !== 'ax_scroll_area' || list['role'] !== 'ax_scroll_area') fail('catalog_goals_invalid');
+  const chinese = list['label'] === '项目';
+  const localized = chinese ? {
+    parent: '偏好设置内容', list: '项目', headers: ['名称', '负责人', '状态'], name: '每周报告',
+    owner: seed % 2 ? 'Mina' : 'Omar', status: seed % 2 ? '审核' : '草稿',
+  } : list['label'] === 'Projects' ? {
+    parent: 'Preferences content', list: 'Projects', headers: ['Name', 'Owner', 'Status'], name: 'Weekly report',
+    owner: seed % 2 ? 'Mina' : 'Omar', status: seed % 2 ? 'Review' : 'Draft',
+  } : null;
+  if (!localized || parent['label'] !== localized.parent) fail('catalog_goals_invalid');
+  if (!Array.isArray(tableScope['column_headers'])
+      || JSON.stringify(tableScope['column_headers']) !== JSON.stringify(localized.headers)) fail('catalog_goals_invalid');
+  if (!Array.isArray(target['conditions']) || target['conditions'].length !== 3) fail('catalog_goals_invalid');
+  const expected = [
+    { column_name: localized.headers[0], value: { type: 'text', value: localized.name } },
+    { column_name: localized.headers[1], value: { type: 'text', value: localized.owner } },
+    { column_name: localized.headers[2], value: { type: 'text', value: localized.status } },
+  ];
+  for (let index = 0; index < target['conditions'].length; index += 1) {
+    const condition = target['conditions'][index];
+    exactKeys(condition, ['column_name', 'value'], 'catalog_goals_invalid');
+    exactKeys(condition['value'], ['type', 'value'], 'catalog_goals_invalid');
+    if (condition['value']['type'] !== 'text' || JSON.stringify(condition) !== JSON.stringify(expected[index])) {
+      fail('catalog_goals_invalid');
+    }
+  }
+}
+
+function validateFixtureList03RowScope(scope: unknown, taskId: string, seed: number): void {
+  if (taskId !== 'LIST-03' || !Number.isSafeInteger(seed) || seed < 1 || seed > 5) fail('catalog_goals_invalid');
+  exactKeys(scope, ['application', 'target', 'no_unrelated_rows'], 'catalog_goals_invalid');
+  nonemptyText(scope['application'], 256, 'catalog_goals_invalid');
+  if (scope['application'] !== FIXTURE_APPLICATION_NAME || scope['no_unrelated_rows'] !== true) fail('catalog_goals_invalid');
+  exactKeys(scope['target'], ['conditions', 'table_scope'], 'catalog_goals_invalid');
+  const target = scope['target'];
+  exactKeys(target['table_scope'], ['column_headers', 'scroll_path'], 'catalog_goals_invalid');
+  const tableScope = target['table_scope'];
+  if (!Array.isArray(tableScope['scroll_path']) || tableScope['scroll_path'].length !== 2) fail('catalog_goals_invalid');
+  const [parent, list] = tableScope['scroll_path'];
+  exactKeys(parent, ['label', 'role'], 'catalog_goals_invalid');
+  exactKeys(list, ['label', 'role'], 'catalog_goals_invalid');
+  nonemptyText(parent['label'], 256, 'catalog_goals_invalid');
+  nonemptyText(list['label'], 256, 'catalog_goals_invalid');
+  if (parent['role'] !== 'ax_scroll_area' || list['role'] !== 'ax_scroll_area') fail('catalog_goals_invalid');
+  const chinese = list['label'] === '归档';
+  const localized = chinese ? {
+    parent: '偏好设置内容', list: '归档', header: '归档项目', row: `已归档项目 ${100 + seed}`,
+  } : list['label'] === 'Archive' ? {
+    parent: 'Preferences content', list: 'Archive', header: 'Archive item', row: `Archived item ${100 + seed}`,
+  } : null;
+  if (!localized || parent['label'] !== localized.parent) fail('catalog_goals_invalid');
+  if (!Array.isArray(tableScope['column_headers']) || tableScope['column_headers'].length !== 1
+      || tableScope['column_headers'][0] !== localized.header) fail('catalog_goals_invalid');
+  if (!Array.isArray(target['conditions']) || target['conditions'].length !== 1) fail('catalog_goals_invalid');
+  const [condition] = target['conditions'];
+  exactKeys(condition, ['column_name', 'value'], 'catalog_goals_invalid');
+  if (condition['column_name'] !== localized.header) fail('catalog_goals_invalid');
+  exactKeys(condition['value'], ['type', 'value'], 'catalog_goals_invalid');
+  if (condition['value']['type'] !== 'text' || condition['value']['value'] !== localized.row) fail('catalog_goals_invalid');
+  nonemptyText(condition['value']['value'], 2048, 'catalog_goals_invalid');
+}
+
+function validateFixtureList04RowEditScope(scope: unknown, taskId: string, seed: number): void {
+  if (taskId !== 'LIST-04' || !Number.isSafeInteger(seed) || seed < 1 || seed > 5) fail('catalog_goals_invalid');
+  exactKeys(scope, ['application', 'target', 'editor', 'desired', 'no_unrelated_rows', 'no_unrelated_controls'],
+    'catalog_goals_invalid');
+  nonemptyText(scope['application'], 256, 'catalog_goals_invalid');
+  if (scope['application'] !== FIXTURE_APPLICATION_NAME || scope['no_unrelated_rows'] !== true
+      || scope['no_unrelated_controls'] !== true) fail('catalog_goals_invalid');
+  exactKeys(scope['target'], ['conditions', 'table_scope'], 'catalog_goals_invalid');
+  const target = scope['target'];
+  exactKeys(target['table_scope'], ['column_headers', 'scroll_path'], 'catalog_goals_invalid');
+  const tableScope = target['table_scope'];
+  if (!Array.isArray(tableScope['scroll_path']) || tableScope['scroll_path'].length !== 2) fail('catalog_goals_invalid');
+  const [parent, container] = tableScope['scroll_path'];
+  exactKeys(parent, ['label', 'role'], 'catalog_goals_invalid');
+  exactKeys(container, ['label', 'role'], 'catalog_goals_invalid');
+  nonemptyText(parent['label'], 256, 'catalog_goals_invalid');
+  nonemptyText(container['label'], 256, 'catalog_goals_invalid');
+  if (parent['role'] !== 'ax_scroll_area' || container['role'] !== 'ax_scroll_area') fail('catalog_goals_invalid');
+  const suffix = String(seed).padStart(2, '0');
+  const chinese = seed % 2 === 0;
+  const localized = chinese ? {
+    parent: '偏好设置内容', list: '记录', headers: ['记录', '状态', '更新时间'], recordHeader: '记录',
+    record: `北区团队记录 ${suffix}`, editor: '状态', desired: '已审核',
+  } : {
+    parent: 'Preferences content', list: 'Records', headers: ['Record', 'Status', 'Updated'], recordHeader: 'Record',
+    record: `North team record ${suffix}`, editor: 'Status', desired: 'Reviewed',
+  };
+  if (container['label'] !== localized.list) fail('catalog_goals_invalid');
+  if (parent['label'] !== localized.parent) fail('catalog_goals_invalid');
+  if (!Array.isArray(tableScope['column_headers'])
+      || JSON.stringify(tableScope['column_headers']) !== JSON.stringify(localized.headers)) fail('catalog_goals_invalid');
+  nonemptyText(scope['editor'], 256, 'catalog_goals_invalid');
+  nonemptyText(scope['desired'], 256, 'catalog_goals_invalid');
+  if (scope['editor'] !== localized.editor || scope['desired'] !== localized.desired) fail('catalog_goals_invalid');
+  if (!Array.isArray(target['conditions']) || target['conditions'].length !== 1) fail('catalog_goals_invalid');
+  const [condition] = target['conditions'];
+  exactKeys(condition, ['column_name', 'value'], 'catalog_goals_invalid');
+  exactKeys(condition['value'], ['type', 'value'], 'catalog_goals_invalid');
+  if (condition['column_name'] !== localized.recordHeader || condition['value']['type'] !== 'text'
+      || condition['value']['value'] !== localized.record) fail('catalog_goals_invalid');
+  nonemptyText(condition['value']['value'], 2048, 'catalog_goals_invalid');
+}
+
 function scopeFamilyAndUnsupportedReason(
-  scope: unknown,
+  goal: RawCatalogRecord['goal'],
   suite: 'fixture' | 'textedit',
   taskId: string,
+  seed: number,
   objective: string,
 ): { family: FrozenTaskScopeFamily; unsupported?: FrozenTaskUnsupportedReason } {
   if (suite === 'fixture') {
-    const family = validateFixtureScope(scope, taskId);
+    if (taskId === 'LIST-01') {
+      validateFixtureRowScope(goal['allowed_row_scope'], taskId, seed);
+      return { family: 'list' };
+    }
+    if (taskId === 'LIST-02') {
+      validateFixtureList02RowScope(goal['allowed_row_scope'], taskId, seed);
+      return { family: 'list' };
+    }
+    if (taskId === 'LIST-03') {
+      validateFixtureList03RowScope(goal['allowed_row_scope'], taskId, seed);
+      // Keep the exact frozen row scope visible, but do not advertise this
+      // task as compatible until its search/restore-view native gate passes.
+      return { family: 'list', unsupported: 'list_scope_not_supported' };
+    }
+    if (taskId === 'LIST-04') {
+      validateFixtureList04RowEditScope(goal['allowed_row_edit_scope'], taskId, seed);
+      // Keep the exact public edit scope visible, but do not advertise it until
+      // the native row-edit proof and device gate are complete.
+      return { family: 'list', unsupported: 'list_scope_not_supported' };
+    }
+    if (/^MODAL-0[1-3]$/.test(taskId)) {
+      validateFixtureModalScope(goal['allowed_modal_scope'], taskId, seed);
+      return { family: 'modal' };
+    }
+    const family = validateFixtureScope(goal['allowed_scope'], taskId);
     if (family === 'control') return { family };
     // Typed form context is expressible by the operator contract. The trusted
     // AppPack still decides later which concrete FORM tasks it can execute.
@@ -457,7 +785,14 @@ function scopeFamilyAndUnsupportedReason(
     if (family === 'list') return { family, unsupported: 'list_scope_not_supported' };
     return { family, unsupported: 'modal_scope_not_supported' };
   }
-  validateTextEditScope(scope, taskId, objective);
+  validateTextEditScope(goal['allowed_scope'], taskId, objective);
+  if (/^TEXTEDIT-(0[1-9]|1[0-9]|20)$/.test(taskId)) {
+    const scope = goal['allowed_scope'] as Record<string, unknown>;
+    if (typeof scope['output_directory'] === 'string' && typeof scope['file_name'] === 'string'
+      && textEditRequestedContent(objective, scope['output_directory'], scope['file_name'], taskId) !== null) {
+      return { family: 'textedit' };
+    }
+  }
   return { family: 'textedit', unsupported: 'textedit_scope_not_supported' };
 }
 
@@ -477,7 +812,13 @@ function parseGoals(value: unknown): readonly RawCatalogRecord[] {
       fail('catalog_goals_invalid');
     }
     requireSha256(item['selector'], 'catalog_goals_invalid');
-    exactKeys(item['goal'], ['objective', 'allowed_scope'], 'catalog_goals_invalid');
+    const isListRow = expected.suite === 'fixture'
+      && (expected.task_id === 'LIST-01' || expected.task_id === 'LIST-02' || expected.task_id === 'LIST-03');
+    const isListEdit = expected.suite === 'fixture' && expected.task_id === 'LIST-04';
+    const isModal = expected.suite === 'fixture' && /^MODAL-0[1-3]$/.test(expected.task_id);
+    exactKeys(item['goal'], isListRow ? ['objective', 'allowed_row_scope']
+      : isListEdit ? ['objective', 'allowed_row_edit_scope']
+        : isModal ? ['objective', 'allowed_modal_scope'] : ['objective', 'allowed_scope'], 'catalog_goals_invalid');
     const goal = item['goal'];
     objectiveText(goal['objective']);
     const identity: ParsedIdentity = {
@@ -488,7 +829,11 @@ function parseGoals(value: unknown): readonly RawCatalogRecord[] {
     records.push({
       ...identity,
       selector: item['selector'],
-      goal: { objective: goal['objective'], allowed_scope: goal['allowed_scope'] },
+      goal: isListRow
+        ? { objective: goal['objective'], allowed_row_scope: goal['allowed_row_scope'] }
+        : isListEdit ? { objective: goal['objective'], allowed_row_edit_scope: goal['allowed_row_edit_scope'] }
+          : isModal ? { objective: goal['objective'], allowed_modal_scope: goal['allowed_modal_scope'] }
+            : { objective: goal['objective'], allowed_scope: goal['allowed_scope'] },
     });
   }
   return records;
@@ -544,9 +889,10 @@ function loadEntries(config: CatalogConfig): { catalogId: string; entries: reado
       }
       selectors.add(record.selector);
       const family = scopeFamilyAndUnsupportedReason(
-        record.goal.allowed_scope, record.suite, record.task_id, record.goal.objective,
+        record.goal, record.suite, record.task_id, record.seed, record.goal.objective,
       );
-      const scope = record.goal.allowed_scope as Record<string, unknown>;
+      const scope = (record.goal.allowed_row_scope ?? record.goal.allowed_row_edit_scope
+        ?? record.goal.allowed_modal_scope ?? record.goal.allowed_scope) as Record<string, unknown>;
       const application = scope['application'];
       const priorApplication = appNames.get(record.suite);
       if (priorApplication !== undefined && priorApplication !== application) fail('catalog_goals_invalid');
@@ -562,12 +908,44 @@ function loadEntries(config: CatalogConfig): { catalogId: string; entries: reado
       scope_compatible: family.unsupported === undefined,
         ...(family.unsupported === undefined ? {} : { unsupported_reason: family.unsupported }),
       } satisfies FrozenTaskCatalogEntry);
-      if (family.unsupported) return { metadata, unsupportedReason: family.unsupported } satisfies StoredRecord;
+      const textEditLaunchTarget = record.suite === 'textedit' && /^TEXTEDIT-(0[1-9]|1[0-9]|20)$/.test(record.task_id)
+        ? deepFreeze({
+          task_id: record.task_id,
+          output_directory: (record.goal.allowed_scope as Record<string, unknown>)['output_directory'] as string,
+          file_name: (record.goal.allowed_scope as Record<string, unknown>)['file_name'] as string,
+          requested_content: textEditRequestedContent(record.goal.objective,
+            (record.goal.allowed_scope as Record<string, unknown>)['output_directory'] as string,
+            (record.goal.allowed_scope as Record<string, unknown>)['file_name'] as string,
+            record.task_id),
+        } satisfies FrozenTextEditLaunchTarget)
+        : undefined;
+      if (family.unsupported) return {
+        metadata, unsupportedReason: family.unsupported,
+        ...(textEditLaunchTarget ? { textEditLaunchTarget } : {}),
+      } satisfies StoredRecord;
 
-      const goal = deepFreeze({
-        objective: record.goal.objective,
-        allowed_scope: record.goal.allowed_scope as AllowedControlScope,
-      } satisfies FrozenTaskCanonicalGoal);
+      const goal = deepFreeze(record.task_id === 'LIST-01' || record.task_id === 'LIST-02' || record.task_id === 'LIST-03'
+        ? {
+          objective: record.goal.objective,
+          allowed_row_scope: record.goal.allowed_row_scope as AllowedRowScope,
+        } satisfies FrozenTaskCanonicalGoal
+        : record.task_id === 'LIST-04' ? {
+          objective: record.goal.objective,
+          allowed_row_edit_scope: record.goal.allowed_row_edit_scope as AllowedRowEditScope,
+        } satisfies FrozenTaskCanonicalGoal
+        : record.task_id.startsWith('MODAL-') ? {
+          objective: record.goal.objective,
+          allowed_modal_scope: record.goal.allowed_modal_scope as AllowedModalScope,
+        } satisfies FrozenTaskCanonicalGoal
+        : record.suite === 'textedit' && /^TEXTEDIT-(0[1-9]|1[0-9]|20)$/.test(record.task_id) ? {
+          objective: record.goal.objective,
+          allowed_owned_document_scope: ownedDocumentScopeForTextEdit(record.task_id, record.seed,
+            record.goal.allowed_scope as Record<string, unknown>),
+        } satisfies FrozenTaskCanonicalGoal
+        : {
+          objective: record.goal.objective,
+          allowed_scope: record.goal.allowed_scope as AllowedControlScope,
+        } satisfies FrozenTaskCanonicalGoal);
       const profile = deepFreeze({
         catalog_id: manifestSha,
         selector: record.selector,
@@ -578,7 +956,10 @@ function loadEntries(config: CatalogConfig): { catalogId: string; entries: reado
         task_id: record.task_id,
         seed: record.seed,
       } satisfies FrozenTaskProfile);
-      return { metadata, goal, profile } satisfies StoredRecord;
+      return {
+        metadata, goal, profile,
+        ...(textEditLaunchTarget ? { textEditLaunchTarget } : {}),
+      } satisfies StoredRecord;
     });
     return { catalogId: manifestSha, entries: deepFreeze(entries) };
   } finally {
@@ -646,6 +1027,19 @@ class FrozenTaskCatalogImpl implements FrozenTaskCatalog {
       profile: record.profile,
       profileMetadata: record.metadata,
     });
+  }
+
+  resolveTextEditLaunchTarget(taskId: string): FrozenTextEditLaunchTarget | null {
+    if (this.state.state !== 'available' || typeof taskId !== 'string'
+        || !/^TEXTEDIT-(0[1-9]|1[0-9]|20)$/.test(taskId)) return null;
+    const matches = [...this.entriesBySelector.values()].filter((record) =>
+      record.metadata.suite === 'textedit' && record.metadata.task_id === taskId && record.metadata.seed === '1');
+    if (matches.length !== 1) return null;
+    const record = matches[0];
+    const target = record?.textEditLaunchTarget;
+    if (!record || !target || record.metadata.scope_family !== 'textedit'
+        || target.task_id !== taskId || target.file_name !== `cu-mvp-${taskId.toLowerCase()}.txt`) return null;
+    return target;
   }
 }
 

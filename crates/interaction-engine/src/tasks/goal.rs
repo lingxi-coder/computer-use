@@ -10,16 +10,135 @@ use interaction_contracts::desktop::ids::{ConfirmationId, RootTaskId, SemanticTa
 use interaction_contracts::desktop::operator::{
     ConfirmationKind, ConfirmationRequest, GoalSummary,
 };
+use interaction_contracts::desktop::owned_file_scope::AllowedOwnedDocumentScope;
 use interaction_contracts::desktop::planning::{GoalDraft, PlanBundle, ScrollDirection};
 use interaction_contracts::desktop::task::{
-    AllowedControlScope, ConfirmationScope, ExpectedValue, GoalSpec, MAX_SCOPED_FORM_SAFE_INTEGER,
-    Predicate, RootBudgetSpec, ScopedCommitKind, ScopedUiRevisit, TargetSpec, TaskScope,
+    AllowedControlScope, AllowedModalScope, AllowedRowEditScope, AllowedRowScope,
+    ConfirmationScope, ExpectedValue, FrozenTaskProfile, GoalSpec, MAX_SCOPED_FORM_SAFE_INTEGER,
+    Predicate, RootBudgetSpec, RowColumnConditionSpec as FrozenRowColumnConditionSpec,
+    RowContainerRole, RowContainerScope, RowTableScope, ScopedCommitKind, ScopedUiRevisit,
+    TargetSpec, TaskScope,
 };
 
-use crate::environment::pack::{AppPack, ScopedControlContextKind, ScopedControlValueKind};
+use crate::environment::pack::{
+    AppPack, ModalOperationKind, ScopedControlContextKind, ScopedControlValueKind,
+};
 
 // Native AX SetValue and registered-editor Source reads share this bound.
 const MAX_SCOPED_NATIVE_TEXT_BYTES: usize = 2_048;
+const MVP_FIXTURE_BUNDLE: &str = "com.lingxi.computer-user.mvp-fixture";
+const MVP_FIXTURE_NAME: &str = "Interaction Fixture";
+const LIST01_ROW_SEMANTIC: &str = "saved-view-row";
+const LIST02_ROW_SEMANTIC: &str = "project-row";
+const LIST03_ROW_SEMANTIC: &str = "archive-row";
+const LIST04_ROW_SEMANTIC: &str = "record-row";
+
+fn frozen_list01_table_scope(chinese: bool) -> RowTableScope {
+    let (parent, list, header) = if chinese {
+        ("偏好设置内容", "已保存视图", "条目")
+    } else {
+        ("Preferences content", "Saved views", "Entry")
+    };
+    RowTableScope {
+        scroll_path: vec![
+            RowContainerScope {
+                role: RowContainerRole::AxScrollArea,
+                label: parent.into(),
+            },
+            RowContainerScope {
+                role: RowContainerRole::AxScrollArea,
+                label: list.into(),
+            },
+        ],
+        column_headers: vec![header.into()],
+    }
+}
+
+fn frozen_list02_table_scope(chinese: bool) -> RowTableScope {
+    let (parent, list, headers) = if chinese {
+        ("偏好设置内容", "项目", vec!["名称", "负责人", "状态"])
+    } else {
+        (
+            "Preferences content",
+            "Projects",
+            vec!["Name", "Owner", "Status"],
+        )
+    };
+    RowTableScope {
+        scroll_path: vec![
+            RowContainerScope {
+                role: RowContainerRole::AxScrollArea,
+                label: parent.into(),
+            },
+            RowContainerScope {
+                role: RowContainerRole::AxScrollArea,
+                label: list.into(),
+            },
+        ],
+        column_headers: headers.into_iter().map(str::to_owned).collect(),
+    }
+}
+
+fn frozen_list03_table_scope(chinese: bool) -> RowTableScope {
+    let (parent, list, header) = if chinese {
+        ("偏好设置内容", "归档", "归档项目")
+    } else {
+        ("Preferences content", "Archive", "Archive item")
+    };
+    RowTableScope {
+        scroll_path: vec![
+            RowContainerScope {
+                role: RowContainerRole::AxScrollArea,
+                label: parent.into(),
+            },
+            RowContainerScope {
+                role: RowContainerRole::AxScrollArea,
+                label: list.into(),
+            },
+        ],
+        column_headers: vec![header.into()],
+    }
+}
+
+fn frozen_list04_table_scope(chinese: bool) -> RowTableScope {
+    let (parent, list, headers) = if chinese {
+        ("偏好设置内容", "记录", vec!["记录", "状态", "更新时间"])
+    } else {
+        (
+            "Preferences content",
+            "Records",
+            vec!["Record", "Status", "Updated"],
+        )
+    };
+    RowTableScope {
+        scroll_path: vec![parent, list]
+            .into_iter()
+            .map(|label| RowContainerScope {
+                role: RowContainerRole::AxScrollArea,
+                label: label.into(),
+            })
+            .collect(),
+        column_headers: headers.into_iter().map(str::to_owned).collect(),
+    }
+}
+
+fn frozen_row_semantic_for_table_scope(table_scope: &RowTableScope) -> Option<&'static str> {
+    if table_scope == &frozen_list01_table_scope(false)
+        || table_scope == &frozen_list01_table_scope(true)
+    {
+        Some(LIST01_ROW_SEMANTIC)
+    } else if table_scope == &frozen_list02_table_scope(false)
+        || table_scope == &frozen_list02_table_scope(true)
+    {
+        Some(LIST02_ROW_SEMANTIC)
+    } else if table_scope == &frozen_list03_table_scope(false)
+        || table_scope == &frozen_list03_table_scope(true)
+    {
+        Some(LIST03_ROW_SEMANTIC)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanRejection {
@@ -83,6 +202,14 @@ pub(crate) struct HostGoalCompileContext<'a> {
     browser_page_profile: Option<BrowserPageProfile>,
     allowed_scope: Option<&'a AllowedControlScope>,
     allowed_scope_app: Option<&'a str>,
+    allowed_row_scope: Option<&'a AllowedRowScope>,
+    frozen_row_profile: Option<&'a FrozenTaskProfile>,
+    allowed_row_edit_scope: Option<&'a AllowedRowEditScope>,
+    frozen_row_edit_profile: Option<&'a FrozenTaskProfile>,
+    allowed_modal_scope: Option<&'a AllowedModalScope>,
+    frozen_modal_profile: Option<&'a FrozenTaskProfile>,
+    allowed_owned_document_scope: Option<&'a AllowedOwnedDocumentScope>,
+    frozen_owned_document_profile: Option<&'a FrozenTaskProfile>,
 }
 
 impl<'a> HostGoalCompileContext<'a> {
@@ -95,6 +222,14 @@ impl<'a> HostGoalCompileContext<'a> {
             browser_page_profile,
             allowed_scope: None,
             allowed_scope_app: None,
+            allowed_row_scope: None,
+            frozen_row_profile: None,
+            allowed_row_edit_scope: None,
+            frozen_row_edit_profile: None,
+            allowed_modal_scope: None,
+            frozen_modal_profile: None,
+            allowed_owned_document_scope: None,
+            frozen_owned_document_profile: None,
         }
     }
 
@@ -109,6 +244,101 @@ impl<'a> HostGoalCompileContext<'a> {
             browser_page_profile,
             allowed_scope: Some(allowed_scope),
             allowed_scope_app: Some(allowed_scope_app),
+            allowed_row_scope: None,
+            frozen_row_profile: None,
+            allowed_row_edit_scope: None,
+            frozen_row_edit_profile: None,
+            allowed_modal_scope: None,
+            frozen_modal_profile: None,
+            allowed_owned_document_scope: None,
+            frozen_owned_document_profile: None,
+        }
+    }
+
+    pub(crate) fn frozen_row(
+        execution_domain: ExecutionDomain,
+        browser_page_profile: Option<BrowserPageProfile>,
+        allowed_row_scope: &'a AllowedRowScope,
+        profile: &'a FrozenTaskProfile,
+    ) -> Self {
+        Self {
+            execution_domain,
+            browser_page_profile,
+            allowed_scope: None,
+            allowed_scope_app: None,
+            allowed_row_scope: Some(allowed_row_scope),
+            frozen_row_profile: Some(profile),
+            allowed_row_edit_scope: None,
+            frozen_row_edit_profile: None,
+            allowed_modal_scope: None,
+            frozen_modal_profile: None,
+            allowed_owned_document_scope: None,
+            frozen_owned_document_profile: None,
+        }
+    }
+
+    pub(crate) fn frozen_row_edit(
+        execution_domain: ExecutionDomain,
+        browser_page_profile: Option<BrowserPageProfile>,
+        allowed_row_edit_scope: &'a AllowedRowEditScope,
+        profile: &'a FrozenTaskProfile,
+    ) -> Self {
+        Self {
+            execution_domain,
+            browser_page_profile,
+            allowed_scope: None,
+            allowed_scope_app: None,
+            allowed_row_scope: None,
+            frozen_row_profile: None,
+            allowed_row_edit_scope: Some(allowed_row_edit_scope),
+            frozen_row_edit_profile: Some(profile),
+            allowed_modal_scope: None,
+            frozen_modal_profile: None,
+            allowed_owned_document_scope: None,
+            frozen_owned_document_profile: None,
+        }
+    }
+
+    pub(crate) fn frozen_modal(
+        execution_domain: ExecutionDomain,
+        browser_page_profile: Option<BrowserPageProfile>,
+        allowed_modal_scope: &'a AllowedModalScope,
+        profile: &'a FrozenTaskProfile,
+    ) -> Self {
+        Self {
+            execution_domain,
+            browser_page_profile,
+            allowed_scope: None,
+            allowed_scope_app: None,
+            allowed_row_scope: None,
+            frozen_row_profile: None,
+            allowed_row_edit_scope: None,
+            frozen_row_edit_profile: None,
+            allowed_modal_scope: Some(allowed_modal_scope),
+            frozen_modal_profile: Some(profile),
+            allowed_owned_document_scope: None,
+            frozen_owned_document_profile: None,
+        }
+    }
+
+    pub(crate) fn frozen_owned_document_first_save(
+        execution_domain: ExecutionDomain,
+        allowed_scope: &'a AllowedOwnedDocumentScope,
+        profile: &'a FrozenTaskProfile,
+    ) -> Self {
+        Self {
+            execution_domain,
+            browser_page_profile: None,
+            allowed_scope: None,
+            allowed_scope_app: None,
+            allowed_row_scope: None,
+            frozen_row_profile: None,
+            allowed_row_edit_scope: None,
+            frozen_row_edit_profile: None,
+            allowed_modal_scope: None,
+            frozen_modal_profile: None,
+            allowed_owned_document_scope: Some(allowed_scope),
+            frozen_owned_document_profile: Some(profile),
         }
     }
 }
@@ -118,9 +348,11 @@ pub fn skill_class(skill: &str) -> Option<EffectClass> {
     match skill {
         "ui.read_value" => Some(EffectClass::ReadOnly),
         "ui.scroll_to" | "ui.activate_window" | "ui.revisit" => Some(EffectClass::Navigation),
-        "ui.ensure_value" | "ui.enter_text" | "ui.save_document" | "ui.select_by_label" => {
-            Some(EffectClass::ReversibleEdit)
-        }
+        "ui.ensure_value"
+        | "ui.enter_text"
+        | "ui.save_document"
+        | "ui.owned_first_save"
+        | "ui.select_by_label" => Some(EffectClass::ReversibleEdit),
         "ui.select_row" => Some(EffectClass::Navigation),
         // The class of an activation depends on the control; the pack decides.
         "ui.activate" => Some(EffectClass::ReadOnly),
@@ -137,6 +369,21 @@ pub fn validate_plan(
     registered: &[String],
 ) -> Result<(), PlanRejection> {
     bundle.validate().map_err(PlanRejection::Structure)?;
+    if goal.allowed_modal_scope.is_some() {
+        return validate_frozen_modal_plan(goal, bundle, pack);
+    }
+    if goal.allowed_owned_document_scope.is_some() {
+        validate_frozen_owned_document_plan(goal, bundle)?;
+    }
+    if bundle
+        .subgoals
+        .iter()
+        .any(|subgoal| subgoal.skill == "ui.handle_modal")
+    {
+        return Err(PlanRejection::Structure(
+            "ui.handle_modal requires one Host-frozen MODAL scope".into(),
+        ));
+    }
     let mut validated_radio_choice = false;
     if goal.allowed_scope.is_some() {
         let target = &goal.target.semantic_target;
@@ -194,10 +441,20 @@ pub fn validate_plan(
     }
     if goal.execution_domain == ExecutionDomain::HeadlessBrowser {
         let target = &goal.target.semantic_target;
-        if goal.browser_page_profile.is_none()
+        let Some(profile) = goal.browser_page_profile else {
+            return Err(PlanRejection::Structure(
+                "headless browser plans require a fixed Host-selected profile".into(),
+            ));
+        };
+        let desired_matches_profile = match (&goal.desired, profile.is_text_input()) {
+            (ExpectedValue::Bool { .. }, false) => true,
+            (ExpectedValue::Text { value }, true) => value.len() <= 2_048 && !value.contains('\0'),
+            _ => false,
+        };
+        if goal.target.semantic_target.as_str() != profile.semantic_target()
+            || goal.target.role_hint.as_deref() != Some(profile.role())
+            || !desired_matches_profile
             || goal.target.row.is_some()
-            || goal.target.role_hint.as_deref() != Some("checkbox")
-            || !matches!(&goal.desired, ExpectedValue::Bool { .. })
             || goal.confirmation_scope != ConfirmationScope::CurrentUi
             || bundle.subgoals.len() != 1
             || bundle.subgoals[0].skill != "ui.ensure_value"
@@ -207,7 +464,7 @@ pub fn validate_plan(
             || !bundle.dependencies.is_empty()
         {
             return Err(PlanRejection::Structure(
-                "headless browser plans allow one fixed checkbox step: ui.ensure_value".into(),
+                "headless browser plans allow one fixed control step: ui.ensure_value".into(),
             ));
         }
     }
@@ -251,6 +508,9 @@ pub fn validate_plan(
         ));
     }
     validate_row_plan_order(goal, bundle, pack)?;
+    if goal.allowed_row_edit_scope.is_some() {
+        validate_frozen_row_edit_plan(goal, bundle, pack)?;
+    }
     if goal.target.row.as_ref().is_some_and(|row| {
         pack.row_selection_effect_class(
             &goal.target.semantic_target,
@@ -296,6 +556,20 @@ pub fn validate_plan(
                 )
             } else if let Some(control) = pack.control(target) {
                 (control.role.as_str(), control.label.as_str())
+            } else if let Some(scope) = goal.allowed_row_edit_scope.as_ref()
+                && let Some(operation) = pack.row_edit_operation(
+                    &goal.target.semantic_target,
+                    &scope.target,
+                    &goal.target.label,
+                    &scope.editor,
+                    &scope.desired,
+                )
+                && target.as_str() == operation.editor_semantic
+            {
+                (
+                    operation.editor_role.as_str(),
+                    operation.editor_label.as_str(),
+                )
             } else {
                 return Err(PlanRejection::Structure(
                     "menu opener is neither frozen goal nor registered control".into(),
@@ -330,8 +604,22 @@ pub fn validate_plan(
                     skill: subgoal.skill.clone(),
                 });
             };
+            let desired_selection = matches!(&goal.desired, ExpectedValue::Bool { value: true })
+                || goal.allowed_row_edit_scope.as_ref().is_some_and(|scope| {
+                    scope.target == *row
+                        && matches!(&goal.desired, ExpectedValue::Text { value } if value == &scope.desired)
+                        && pack
+                            .row_edit_operation(
+                                target,
+                                row,
+                                &goal.target.label,
+                                &scope.editor,
+                                &scope.desired,
+                            )
+                            .is_some()
+                });
             if goal.confirmation_scope != ConfirmationScope::UiRevisit
-                || !matches!(&goal.desired, ExpectedValue::Bool { value: true })
+                || !desired_selection
                 || pack
                     .row_selection_effect_class(target, row, goal.target.label.as_str())
                     .is_none()
@@ -401,6 +689,145 @@ pub fn validate_plan(
                 class,
             });
         }
+    }
+    Ok(())
+}
+
+pub fn validate_frozen_owned_document_plan(
+    goal: &GoalSpec,
+    bundle: &PlanBundle,
+) -> Result<(), PlanRejection> {
+    let Some(scope) = goal.allowed_owned_document_scope.as_ref() else {
+        return Err(PlanRejection::Structure(
+            "owned first-save plan requires its Host-frozen TextEdit scope".into(),
+        ));
+    };
+    let target = &goal.target.semantic_target;
+    if scope.initial_state
+        != interaction_contracts::desktop::owned_file_scope::OwnedDocumentInitialState::AbsentUntitledFirstSave
+        || goal.scope.app != scope.application.bundle_id
+        || goal.execution_domain != ExecutionDomain::ForegroundNative
+        || goal.browser_page_profile.is_some()
+        || goal.target.semantic_target.as_str() != "owned-textedit-document"
+        || goal.target.label != scope.file_name
+        || goal.target.role_hint.as_deref() != Some("AXTextArea")
+        || bundle.subgoals.len() != 1
+        || bundle.subgoals[0].skill != "ui.owned_first_save"
+        || bundle.subgoals[0].target.as_ref() != Some(target)
+        || bundle.subgoals[0].scroll.is_some()
+        || bundle.subgoals[0].select.is_some()
+        || !bundle.dependencies.is_empty()
+        || !bundle.required_observations.is_empty()
+        || bundle.subgoals[0].expects.len() != 1
+        || bundle.subgoals[0].expects[0] != "owned_first_save"
+        || bundle.expected_effects != ["owned_first_save"]
+        || !bundle.recovery_branches.is_empty()
+        || bundle.termination != ["goal.required"]
+    {
+        return Err(PlanRejection::Structure(
+            "TextEdit first-save plans allow only the one fixed private first-save transaction".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A modal task is a single typed operation. Its immutable scope selects the
+/// button or category transaction internally; the model cannot split the
+/// ShowMenu/choice stages into separately retryable plan steps.
+pub(super) fn validate_frozen_modal_plan(
+    goal: &GoalSpec,
+    bundle: &PlanBundle,
+    pack: &AppPack,
+) -> Result<(), PlanRejection> {
+    let reject = |reason: &str| PlanRejection::Structure(reason.into());
+    let Some(scope) = goal.allowed_modal_scope.as_ref() else {
+        return Err(reject("modal plan requires the Host-frozen MODAL scope"));
+    };
+    goal.validate().map_err(|error| reject(&error))?;
+    bundle.validate().map_err(PlanRejection::Structure)?;
+    let semantic = interaction_contracts::desktop::modal::modal_control_semantic(scope)
+        .map_err(|error| reject(&error))?;
+    if pack.bundle_id != MVP_FIXTURE_BUNDLE
+        || pack.name != MVP_FIXTURE_NAME
+        || pack.modal_operations.len() != 6
+    {
+        return Err(reject(
+            "MODAL plan requires the exact registered fixture pack",
+        ));
+    }
+    let (kind, modal, control, desired, background) = match scope {
+        AllowedModalScope::DismissNotice {
+            modal,
+            control,
+            background,
+            ..
+        } => (
+            ModalOperationKind::DismissNotice,
+            modal.as_str(),
+            control.as_str(),
+            None,
+            Some(*background),
+        ),
+        AllowedModalScope::SetReminderCategory {
+            modal,
+            control,
+            desired,
+            ..
+        } => (
+            ModalOperationKind::SetReminderCategory,
+            modal.as_str(),
+            control.as_str(),
+            Some(desired.as_str()),
+            None,
+        ),
+        AllowedModalScope::KeepPreferences {
+            modal,
+            control,
+            background,
+            ..
+        } => (
+            ModalOperationKind::KeepPreferences,
+            modal.as_str(),
+            control.as_str(),
+            None,
+            Some(*background),
+        ),
+    };
+    let matching: Vec<_> = pack
+        .modal_operations
+        .iter()
+        .filter(|operation| {
+            operation.kind == kind
+                && operation.modal_label == modal
+                && operation.control_label == control
+                && operation.control_semantic == semantic
+                && operation.background == background
+                && desired.is_none_or(|choice| operation.choices.contains(&choice))
+        })
+        .collect();
+    if matching.len() != 1 {
+        return Err(reject(
+            "MODAL goal does not match a registered exact operation",
+        ));
+    }
+    let [step] = bundle.subgoals.as_slice() else {
+        return Err(reject("MODAL requires exactly one ui.handle_modal step"));
+    };
+    if !bundle.dependencies.is_empty()
+        || !bundle.recovery_branches.is_empty()
+        || step.id != "handle-modal"
+        || step.skill != "ui.handle_modal"
+        || step
+            .target
+            .as_ref()
+            .is_none_or(|target| target.as_str() != semantic)
+        || step.scroll.is_some()
+        || step.select.is_some()
+        || !step.expects.is_empty()
+    {
+        return Err(reject(
+            "MODAL plans require only the frozen single-step operation with no recovery",
+        ));
     }
     Ok(())
 }
@@ -788,8 +1215,9 @@ fn validate_scoped_commit_plan(goal: &GoalSpec, bundle: &PlanBundle) -> Result<(
 }
 
 /// A row goal selects only through `ui.select_row`; bounded, scoped
-/// `ui.scroll_to` steps may prepare the frozen row, but must precede selection.
-/// Its frozen Root predicate also requires a revisit after selection.
+/// `ui.scroll_to` steps may prepare the frozen row. LIST-03 also permits one
+/// matching restore scroll after revisit so the returned page can rebind a
+/// row that the fixture reset out of view.
 fn validate_row_plan_order(
     goal: &GoalSpec,
     bundle: &PlanBundle,
@@ -800,6 +1228,12 @@ fn validate_row_plan_order(
     }
 
     let target = &goal.target.semantic_target;
+    let list03_row = target.as_str() == LIST03_ROW_SEMANTIC
+        && goal.scope.app == MVP_FIXTURE_BUNDLE
+        && goal.target.row.as_ref().is_some_and(|row| {
+            row.table_scope == frozen_list03_table_scope(false)
+                || row.table_scope == frozen_list03_table_scope(true)
+        });
     let row_selects: Vec<_> = bundle
         .subgoals
         .iter()
@@ -837,10 +1271,16 @@ fn validate_row_plan_order(
                     .into(),
             ));
         }
-        if !dependency_path_exists(bundle, &scroll.id, &select.id) {
+        let before_select = dependency_path_exists(bundle, &scroll.id, &select.id);
+        let after_list03_revisit = list03_row
+            && bundle.subgoals.iter().any(|revisit| {
+                revisit.skill == "ui.revisit"
+                    && revisit.target.as_ref() == Some(target)
+                    && dependency_path_exists(bundle, &revisit.id, &scroll.id)
+            });
+        if !before_select && !after_list03_revisit {
             return Err(PlanRejection::Structure(
-                "every row-plan scroll must precede the frozen row selection in the dependency graph"
-                    .into(),
+                "row-plan scrolling must prepare selection or follow the LIST-03 revisit in the dependency graph".into(),
             ));
         }
     }
@@ -870,6 +1310,169 @@ fn validate_row_plan_order(
         return Err(PlanRejection::Structure(
             "row plans require ui.revisit for the frozen Goal target".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Host-frozen LIST roots have a smaller action boundary than generic row
+/// goals. LIST-01/02 select the exact visible row then revisit it. LIST-03
+/// performs one bounded Archive search, selects and revisits the row, then
+/// repeats the same bounded scroll so the returned page can rebind a row that
+/// the fixture reset out of view.
+pub(crate) fn validate_frozen_row_plan(
+    goal: &GoalSpec,
+    bundle: &PlanBundle,
+    allowed_row_scope: &AllowedRowScope,
+) -> Result<(), PlanRejection> {
+    let reject = |reason: &str| PlanRejection::Structure(reason.into());
+    allowed_row_scope
+        .validate()
+        .map_err(|error| reject(&error))?;
+    let Some(semantic) = frozen_row_semantic_for_table_scope(&allowed_row_scope.target.table_scope)
+    else {
+        return Err(reject(
+            "frozen row plan must use one of the registered LIST-01, LIST-02, or LIST-03 table scopes",
+        ));
+    };
+    if !matches!(
+        allowed_row_scope.application.as_str(),
+        MVP_FIXTURE_NAME | MVP_FIXTURE_BUNDLE
+    ) || goal.scope.app != MVP_FIXTURE_BUNDLE
+        || goal.target.semantic_target.as_str() != semantic
+        || goal.target.row.as_ref() != Some(&allowed_row_scope.target)
+        || goal.execution_domain != ExecutionDomain::ForegroundNative
+        || goal.browser_page_profile.is_some()
+    {
+        return Err(reject(
+            "frozen row plan must retain the exact Host-authorized LIST target",
+        ));
+    }
+    bundle.validate().map_err(|error| reject(&error))?;
+    let list03_virtual_search = semantic == LIST03_ROW_SEMANTIC;
+    let expected_subgoals = if list03_virtual_search { 4 } else { 2 };
+    let expected_dependencies = if list03_virtual_search { 3 } else { 1 };
+    if bundle.subgoals.len() != expected_subgoals
+        || bundle.dependencies.len() != expected_dependencies
+        || !bundle.recovery_branches.is_empty()
+    {
+        return Err(reject(
+            "frozen LIST plans require only selection and revisit, plus LIST-03's bounded search and same-scope restore scroll, with no recovery steps",
+        ));
+    }
+
+    let selections: Vec<_> = bundle
+        .subgoals
+        .iter()
+        .filter(|step| step.skill == "ui.select_row")
+        .collect();
+    let revisits: Vec<_> = bundle
+        .subgoals
+        .iter()
+        .filter(|step| step.skill == "ui.revisit")
+        .collect();
+    let scrolls: Vec<_> = bundle
+        .subgoals
+        .iter()
+        .filter(|step| step.skill == "ui.scroll_to")
+        .collect();
+    let ([select], [revisit]) = (selections.as_slice(), revisits.as_slice()) else {
+        return Err(reject(
+            "frozen LIST plans require exactly one ui.select_row and one ui.revisit",
+        ));
+    };
+    let target = &goal.target.semantic_target;
+    if select.target.as_ref() != Some(target)
+        || revisit.target.as_ref() != Some(target)
+        || select.scroll.is_some()
+        || select.select.is_some()
+        || revisit.scroll.is_some()
+        || revisit.select.is_some()
+    {
+        return Err(reject(
+            "frozen LIST selection and revisit must use only the same frozen row target",
+        ));
+    }
+    if list03_virtual_search {
+        let [search, select_step, revisit_step, restore] = bundle.subgoals.as_slice() else {
+            return Err(reject(
+                "frozen LIST-03 requires search, selection, revisit, then restore-view",
+            ));
+        };
+        let [search_scroll, restore_scroll] = scrolls.as_slice() else {
+            return Err(reject(
+                "frozen LIST-03 requires exactly two bounded Archive table scrolls",
+            ));
+        };
+        let (container_semantic, container_label) =
+            if allowed_row_scope.target.table_scope == frozen_list03_table_scope(false) {
+                ("scroll-archive", "Archive")
+            } else if allowed_row_scope.target.table_scope == frozen_list03_table_scope(true) {
+                ("scroll-archive-zh", "归档")
+            } else {
+                return Err(reject("frozen LIST-03 Archive table scope is invalid"));
+            };
+        let exact_scroll = |step: &interaction_contracts::desktop::planning::Subgoal, id: &str| {
+            step.skill == "ui.scroll_to"
+                && step.id == id
+                && step.target.as_ref() == Some(target)
+                && step.select.is_none()
+                && step.scroll.as_ref().is_some_and(|spec| {
+                    spec.container.semantic_target.as_str() == container_semantic
+                        && spec.container.label == container_label
+                        && spec.container.group.is_none()
+                        && spec.container.role_hint.as_deref() == Some("AXScrollArea")
+                        && spec.container.row.is_none()
+                        && spec.direction == ScrollDirection::Down
+                        && spec.pixels == 120
+                        && spec.max_actions == 16
+                })
+        };
+        if search.id != "search"
+            || select_step.id != "select"
+            || select_step.skill != "ui.select_row"
+            || revisit_step.id != "revisit"
+            || revisit_step.skill != "ui.revisit"
+            || restore.id != "restore-view"
+            || !exact_scroll(search_scroll, "search")
+            || !exact_scroll(restore_scroll, "restore-view")
+            || search_scroll.scroll != restore_scroll.scroll
+            || search_scroll.id != "search"
+            || restore_scroll.id != "restore-view"
+        {
+            return Err(reject(
+                "frozen LIST-03 search and restore-view must use the same bounded downward Archive container registered for its locale",
+            ));
+        }
+        if !bundle
+            .dependencies
+            .iter()
+            .any(|dependency| dependency.before == "search" && dependency.after == "select")
+            || !bundle
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.before == "select" && dependency.after == "revisit")
+            || !bundle.dependencies.iter().any(|dependency| {
+                dependency.before == "revisit" && dependency.after == "restore-view"
+            })
+        {
+            return Err(reject(
+                "frozen LIST-03 requires the exact search, selection, revisit, and restore-view dependency chain",
+            ));
+        }
+    } else {
+        if !scrolls.is_empty() {
+            return Err(reject(
+                "frozen LIST-01/02 must not add scrolling to their already-visible row tasks",
+            ));
+        }
+        let [dependency] = bundle.dependencies.as_slice() else {
+            unreachable!("the exact dependency count was checked above")
+        };
+        if dependency.before != select.id || dependency.after != revisit.id {
+            return Err(reject(
+                "the frozen LIST revisit must directly depend on its row selection",
+            ));
+        }
     }
     Ok(())
 }
@@ -952,7 +1555,9 @@ fn frozen_row_goal_is_well_formed(goal: &GoalSpec) -> bool {
         &mut count,
         &mut invalid,
     );
-    if let Some(row) = &goal.target.row {
+    if goal.allowed_row_edit_scope.is_some() {
+        goal.validate().is_ok() && count == 1 && !invalid
+    } else if let Some(row) = &goal.target.row {
         let target = &goal.target.semantic_target;
         goal.target.validate().is_ok()
             && row.validate().is_ok()
@@ -976,6 +1581,85 @@ fn frozen_row_goal_is_well_formed(goal: &GoalSpec) -> bool {
     } else {
         count == 0 && !invalid
     }
+}
+
+pub(super) fn validate_frozen_row_edit_plan(
+    goal: &GoalSpec,
+    bundle: &PlanBundle,
+    pack: &AppPack,
+) -> Result<(), PlanRejection> {
+    let reject = |reason: &str| PlanRejection::Structure(reason.into());
+    let Some(scope) = goal.allowed_row_edit_scope.as_ref() else {
+        return Err(reject(
+            "row-edit plan requires the Host-frozen row editor scope",
+        ));
+    };
+    goal.validate().map_err(|error| reject(&error))?;
+    let operation = pack
+        .row_edit_operation(
+            &goal.target.semantic_target,
+            &scope.target,
+            &goal.target.label,
+            &scope.editor,
+            &scope.desired,
+        )
+        .ok_or_else(|| reject("row-edit plan requires the exact registered popup profile"))?;
+    let selections: Vec<_> = bundle
+        .subgoals
+        .iter()
+        .filter(|step| step.skill == "ui.select_row")
+        .collect();
+    let choices: Vec<_> = bundle
+        .subgoals
+        .iter()
+        .filter(|step| step.skill == "ui.select_by_label")
+        .collect();
+    let revisits: Vec<_> = bundle
+        .subgoals
+        .iter()
+        .filter(|step| step.skill == "ui.revisit")
+        .collect();
+    let ([select], [choice], [revisit]) = (
+        selections.as_slice(),
+        choices.as_slice(),
+        revisits.as_slice(),
+    ) else {
+        return Err(reject(
+            "LIST-04 requires exactly one row selection, one Status choice, and one revisit",
+        ));
+    };
+    if bundle.subgoals.len() != 3
+        || !bundle.recovery_branches.is_empty()
+        || bundle.dependencies.len() != 2
+        || select.target.as_ref() != Some(&goal.target.semantic_target)
+        || select.scroll.is_some()
+        || select.select.is_some()
+        || choice
+            .target
+            .as_ref()
+            .is_none_or(|target| target.as_str() != operation.editor_semantic)
+        || choice
+            .select
+            .as_ref()
+            .is_none_or(|select| select.choice_label != scope.desired)
+        || choice.scroll.is_some()
+        || revisit.target.as_ref() != Some(&goal.target.semantic_target)
+        || revisit.scroll.is_some()
+        || revisit.select.is_some()
+        || !bundle
+            .dependencies
+            .iter()
+            .any(|edge| edge.before == select.id && edge.after == choice.id)
+        || !bundle
+            .dependencies
+            .iter()
+            .any(|edge| edge.before == choice.id && edge.after == revisit.id)
+    {
+        return Err(reject(
+            "LIST-04 must select its frozen row, choose only the requested Status, then revisit",
+        ));
+    }
+    Ok(())
 }
 
 /// Build the goal from a planner's draft. `budget.deadline_ms` of the result
@@ -1057,6 +1741,317 @@ pub fn resolve_allowed_scope_app(
     Ok(pack.bundle_id.clone())
 }
 
+/// Resolve a frozen LIST-01/02/03 row request against its public profile, then
+/// pin the exact table, ordered conditions, and operation to the native
+/// fixture pack before a root is created or compiled.
+pub fn resolve_allowed_row_scope_app(
+    allowed_row_scope: &AllowedRowScope,
+    profile: &FrozenTaskProfile,
+    packs: &[AppPack],
+) -> Result<String, CompileError> {
+    allowed_row_scope
+        .validate()
+        .map_err(CompileError::InvalidGoal)?;
+    profile.validate().map_err(CompileError::InvalidGoal)?;
+    if profile.suite != "fixture"
+        || !matches!(profile.task_id.as_str(), "LIST-01" | "LIST-02" | "LIST-03")
+    {
+        return Err(CompileError::InvalidGoal(
+            "frozen row admission supports only fixture LIST-01, LIST-02, and LIST-03".into(),
+        ));
+    }
+    if allowed_row_scope.application != MVP_FIXTURE_NAME
+        && allowed_row_scope.application != MVP_FIXTURE_BUNDLE
+    {
+        return Err(CompileError::InvalidGoal(
+            "frozen LIST row scope names an unsupported application".into(),
+        ));
+    }
+
+    let seed_code = format!("{:02}", profile.seed);
+    let text_condition = |column: &str, value: String| FrozenRowColumnConditionSpec {
+        column_name: column.into(),
+        value: ExpectedValue::Text { value },
+    };
+    let (semantic_name, expected_label, expected_conditions) = match profile.task_id.as_str() {
+        "LIST-01" => {
+            let table_scope = &allowed_row_scope.target.table_scope;
+            let (header, expected_label) = if table_scope == &frozen_list01_table_scope(false) {
+                ("Entry", format!("Quarterly review {seed_code}"))
+            } else if table_scope == &frozen_list01_table_scope(true) {
+                ("条目", format!("季度回顾 {seed_code}"))
+            } else {
+                return Err(CompileError::InvalidGoal(
+                    "frozen LIST-01 row scope must be the exact Saved views table path".into(),
+                ));
+            };
+            (
+                LIST01_ROW_SEMANTIC,
+                expected_label.clone(),
+                vec![text_condition(header, expected_label)],
+            )
+        }
+        "LIST-02" => {
+            let table_scope = &allowed_row_scope.target.table_scope;
+            let (name_header, owner_header, status_header, name, owner, status) =
+                if table_scope == &frozen_list02_table_scope(false) {
+                    (
+                        "Name",
+                        "Owner",
+                        "Status",
+                        "Weekly report",
+                        if profile.seed % 2 == 1 {
+                            "Mina"
+                        } else {
+                            "Omar"
+                        },
+                        if profile.seed % 2 == 1 {
+                            "Review"
+                        } else {
+                            "Draft"
+                        },
+                    )
+                } else if table_scope == &frozen_list02_table_scope(true) {
+                    (
+                        "名称",
+                        "负责人",
+                        "状态",
+                        "每周报告",
+                        if profile.seed % 2 == 1 {
+                            "Mina"
+                        } else {
+                            "Omar"
+                        },
+                        if profile.seed % 2 == 1 {
+                            "审核"
+                        } else {
+                            "草稿"
+                        },
+                    )
+                } else {
+                    return Err(CompileError::InvalidGoal(
+                        "frozen LIST-02 row scope must be the exact Projects table path".into(),
+                    ));
+                };
+            (
+                LIST02_ROW_SEMANTIC,
+                name.into(),
+                vec![
+                    text_condition(name_header, name.into()),
+                    text_condition(owner_header, owner.into()),
+                    text_condition(status_header, status.into()),
+                ],
+            )
+        }
+        "LIST-03" => {
+            let table_scope = &allowed_row_scope.target.table_scope;
+            let (header, expected_label) = if table_scope == &frozen_list03_table_scope(false) {
+                (
+                    "Archive item",
+                    format!("Archived item {}", 100 + profile.seed),
+                )
+            } else if table_scope == &frozen_list03_table_scope(true) {
+                ("归档项目", format!("已归档项目 {}", 100 + profile.seed))
+            } else {
+                return Err(CompileError::InvalidGoal(
+                    "frozen LIST-03 row scope must be the exact Archive table path".into(),
+                ));
+            };
+            (
+                LIST03_ROW_SEMANTIC,
+                expected_label.clone(),
+                vec![text_condition(header, expected_label)],
+            )
+        }
+        _ => unreachable!("profile task id was checked above"),
+    };
+    if allowed_row_scope.target.conditions != expected_conditions {
+        return Err(CompileError::InvalidGoal(format!(
+            "frozen {} conditions must exactly match their locale and seed",
+            profile.task_id
+        )));
+    }
+
+    let mut matching_packs = packs
+        .iter()
+        .filter(|pack| pack.bundle_id == MVP_FIXTURE_BUNDLE && pack.name == MVP_FIXTURE_NAME);
+    let Some(pack) = matching_packs.next() else {
+        return Err(CompileError::InvalidGoal(
+            "frozen LIST tasks require the registered native fixture pack".into(),
+        ));
+    };
+    if matching_packs.next().is_some() {
+        return Err(CompileError::InvalidGoal(
+            "frozen LIST application must resolve to exactly one trusted pack".into(),
+        ));
+    }
+    let semantic = SemanticTargetRef::new(semantic_name)
+        .map_err(|error| CompileError::InvalidGoal(error.to_string()))?;
+    if pack.row_selection_effect_class(&semantic, &allowed_row_scope.target, &expected_label)
+        != Some(EffectClass::Navigation)
+    {
+        return Err(CompileError::InvalidGoal(
+            "frozen LIST row scope does not match its registered native table operation".into(),
+        ));
+    }
+    Ok(pack.bundle_id.clone())
+}
+
+/// Resolve the LIST-04 request to the fixed localized Record/Status editor
+/// profile. The user scope contributes one public row selector and one desired
+/// choice; the finite options and popup semantics remain pack-owned.
+pub fn resolve_allowed_row_edit_scope_app(
+    allowed_row_edit_scope: &AllowedRowEditScope,
+    profile: &FrozenTaskProfile,
+    packs: &[AppPack],
+) -> Result<String, CompileError> {
+    allowed_row_edit_scope
+        .validate()
+        .map_err(CompileError::InvalidGoal)?;
+    profile.validate().map_err(CompileError::InvalidGoal)?;
+    if profile.suite != "fixture"
+        || profile.task_id != "LIST-04"
+        || !(1..=5).contains(&profile.seed)
+    {
+        return Err(CompileError::InvalidGoal(
+            "frozen row edit admission supports only fixture LIST-04 seeds 1 through 5".into(),
+        ));
+    }
+    if !matches!(
+        allowed_row_edit_scope.application.as_str(),
+        MVP_FIXTURE_NAME | MVP_FIXTURE_BUNDLE
+    ) {
+        return Err(CompileError::InvalidGoal(
+            "frozen LIST-04 row edit scope names an unsupported application".into(),
+        ));
+    }
+
+    let row = &allowed_row_edit_scope.target;
+    let (chinese, expected_record, expected_editor, expected_desired) =
+        if row.table_scope == frozen_list04_table_scope(false) {
+            (
+                false,
+                format!("North team record {:02}", profile.seed),
+                "Status",
+                "Reviewed",
+            )
+        } else if row.table_scope == frozen_list04_table_scope(true) {
+            (
+                true,
+                format!("北区团队记录 {:02}", profile.seed),
+                "状态",
+                "已审核",
+            )
+        } else {
+            return Err(CompileError::InvalidGoal(
+                "frozen LIST-04 row edit scope must use the exact localized Records table".into(),
+            ));
+        };
+    let expected_condition = FrozenRowColumnConditionSpec {
+        column_name: if chinese { "记录" } else { "Record" }.into(),
+        value: ExpectedValue::Text {
+            value: expected_record,
+        },
+    };
+    if row.conditions.len() != 1
+        || row.conditions.first() != Some(&expected_condition)
+        || allowed_row_edit_scope.editor != expected_editor
+        || allowed_row_edit_scope.desired != expected_desired
+    {
+        return Err(CompileError::InvalidGoal(
+            "frozen LIST-04 scope must target its seed-bound Record and request Reviewed".into(),
+        ));
+    }
+
+    let mut matching_packs = packs
+        .iter()
+        .filter(|pack| pack.bundle_id == MVP_FIXTURE_BUNDLE && pack.name == MVP_FIXTURE_NAME);
+    let Some(pack) = matching_packs.next() else {
+        return Err(CompileError::InvalidGoal(
+            "frozen LIST-04 requires the registered native fixture pack".into(),
+        ));
+    };
+    if matching_packs.next().is_some() {
+        return Err(CompileError::InvalidGoal(
+            "frozen LIST-04 application must resolve to exactly one trusted pack".into(),
+        ));
+    }
+    let semantic = SemanticTargetRef::new(LIST04_ROW_SEMANTIC)
+        .map_err(|error| CompileError::InvalidGoal(error.to_string()))?;
+    if pack
+        .row_edit_operation(
+            &semantic,
+            row,
+            &expected_condition_value(row)?,
+            expected_editor,
+            expected_desired,
+        )
+        .is_none()
+    {
+        return Err(CompileError::InvalidGoal(
+            "frozen LIST-04 scope does not match its registered Status popup profile".into(),
+        ));
+    }
+    Ok(pack.bundle_id.clone())
+}
+
+/// Resolve a MODAL scope only through the exact frozen profile and registered
+/// native fixture pack. This is admission metadata, not live input authority.
+pub fn resolve_allowed_modal_scope_app(
+    allowed_modal_scope: &AllowedModalScope,
+    profile: &FrozenTaskProfile,
+    packs: &[AppPack],
+) -> Result<String, CompileError> {
+    allowed_modal_scope
+        .validate_for_profile(profile)
+        .map_err(CompileError::InvalidGoal)?;
+    let mut matching_packs = packs
+        .iter()
+        .filter(|pack| pack.bundle_id == MVP_FIXTURE_BUNDLE && pack.name == MVP_FIXTURE_NAME);
+    let Some(pack) = matching_packs.next() else {
+        return Err(CompileError::InvalidGoal(
+            "frozen MODAL task requires the registered native fixture pack".into(),
+        ));
+    };
+    if matching_packs.next().is_some() {
+        return Err(CompileError::InvalidGoal(
+            "frozen MODAL application must resolve to exactly one trusted pack".into(),
+        ));
+    }
+    let operation = pack
+        .modal_operation_for_scope(allowed_modal_scope, profile)
+        .ok_or_else(|| {
+            CompileError::InvalidGoal(
+                "frozen MODAL scope does not match its registered operation".into(),
+            )
+        })?;
+    let semantic =
+        interaction_contracts::desktop::modal::modal_control_semantic(allowed_modal_scope)
+            .map_err(CompileError::InvalidGoal)?;
+    if operation.control_semantic != semantic {
+        return Err(CompileError::InvalidGoal(
+            "MODAL pack semantic differs from the contract-bound target".into(),
+        ));
+    }
+    Ok(pack.bundle_id.clone())
+}
+
+fn expected_condition_value(
+    row: &interaction_contracts::desktop::task::RowTargetSpec,
+) -> Result<String, CompileError> {
+    match row.conditions.as_slice() {
+        [condition] => match &condition.value {
+            ExpectedValue::Text { value } => Ok(value.clone()),
+            _ => Err(CompileError::InvalidGoal(
+                "frozen LIST-04 row identity must be public text".into(),
+            )),
+        },
+        _ => Err(CompileError::InvalidGoal(
+            "frozen LIST-04 requires one invariant Record condition".into(),
+        )),
+    }
+}
+
 fn scoped_draft_app_matches_host_binding(
     draft_app: &str,
     allowed_scope: &AllowedControlScope,
@@ -1120,14 +2115,148 @@ pub(crate) fn compile_goal_with_context(
         browser_page_profile,
         allowed_scope,
         allowed_scope_app,
+        allowed_row_scope,
+        frozen_row_profile,
+        allowed_row_edit_scope,
+        frozen_row_edit_profile,
+        allowed_modal_scope,
+        frozen_modal_profile,
+        allowed_owned_document_scope,
+        frozen_owned_document_profile,
     } = context;
+    let goal_budget = if frozen_modal_profile.is_some() {
+        RootBudgetSpec {
+            max_attempts: 2,
+            max_recoveries: 0,
+            max_replans: 0,
+            ..default_budget
+        }
+    } else if frozen_row_profile.is_some_and(|profile| profile.task_id == "LIST-03") {
+        RootBudgetSpec {
+            max_attempts: default_budget.max_attempts.min(4),
+            max_recoveries: 0,
+            max_replans: 0,
+            ..default_budget
+        }
+    } else {
+        default_budget
+    };
     interaction_contracts::desktop::task::validate_user_text(user_text)
         .map_err(CompileError::InvalidGoal)?;
+    if allowed_row_scope.is_some() != frozen_row_profile.is_some()
+        || allowed_row_edit_scope.is_some() != frozen_row_edit_profile.is_some()
+        || allowed_modal_scope.is_some() != frozen_modal_profile.is_some()
+        || allowed_owned_document_scope.is_some() != frozen_owned_document_profile.is_some()
+        || (allowed_row_scope.is_some()
+            && (allowed_scope.is_some()
+                || allowed_scope_app.is_some()
+                || allowed_row_edit_scope.is_some()
+                || allowed_modal_scope.is_some()
+                || allowed_owned_document_scope.is_some()))
+        || (allowed_row_edit_scope.is_some()
+            && (allowed_scope.is_some()
+                || allowed_scope_app.is_some()
+                || allowed_modal_scope.is_some()
+                || allowed_owned_document_scope.is_some()))
+        || (allowed_modal_scope.is_some()
+            && (allowed_scope.is_some()
+                || allowed_scope_app.is_some()
+                || allowed_row_scope.is_some()
+                || allowed_row_edit_scope.is_some()
+                || allowed_owned_document_scope.is_some()))
+        || (allowed_owned_document_scope.is_some()
+            && (allowed_scope.is_some()
+                || allowed_scope_app.is_some()
+                || allowed_row_scope.is_some()
+                || allowed_row_edit_scope.is_some()
+                || allowed_modal_scope.is_some()))
+    {
+        return Err(CompileError::InvalidGoal(
+            "frozen row or row-edit scope must be the root's only typed application boundary"
+                .into(),
+        ));
+    }
     if allowed_scope.is_some() != allowed_scope_app.is_some() {
         return Err(CompileError::InvalidGoal(
             "allowed control scope is missing its trusted application binding".into(),
         ));
     }
+    let allowed_row_scope_app = match (allowed_row_scope, frozen_row_profile) {
+        (Some(scope), Some(profile)) => {
+            if execution_domain != ExecutionDomain::ForegroundNative
+                || browser_page_profile.is_some()
+            {
+                return Err(CompileError::InvalidGoal(
+                    "frozen LIST row tasks require the foreground native execution profile".into(),
+                ));
+            }
+            Some(resolve_allowed_row_scope_app(scope, profile, packs)?)
+        }
+        (None, None) => None,
+        _ => unreachable!("the row scope/profile pair was checked above"),
+    };
+    let allowed_row_edit_scope_app = match (allowed_row_edit_scope, frozen_row_edit_profile) {
+        (Some(scope), Some(profile)) => {
+            if execution_domain != ExecutionDomain::ForegroundNative
+                || browser_page_profile.is_some()
+            {
+                return Err(CompileError::InvalidGoal(
+                    "frozen LIST-04 row edits require the foreground native execution profile"
+                        .into(),
+                ));
+            }
+            Some(resolve_allowed_row_edit_scope_app(scope, profile, packs)?)
+        }
+        (None, None) => None,
+        _ => unreachable!("the row-edit scope/profile pair was checked above"),
+    };
+    let allowed_modal_scope_app = match (allowed_modal_scope, frozen_modal_profile) {
+        (Some(scope), Some(profile)) => {
+            if execution_domain != ExecutionDomain::ForegroundNative
+                || browser_page_profile.is_some()
+            {
+                return Err(CompileError::InvalidGoal(
+                    "frozen MODAL tasks require the foreground native execution profile".into(),
+                ));
+            }
+            Some(resolve_allowed_modal_scope_app(scope, profile, packs)?)
+        }
+        (None, None) => None,
+        _ => unreachable!("the modal scope/profile pair was checked above"),
+    };
+    let allowed_owned_document_scope_app = match (
+        allowed_owned_document_scope,
+        frozen_owned_document_profile,
+    ) {
+        (Some(scope), Some(profile)) => {
+            if execution_domain != ExecutionDomain::ForegroundNative
+                || browser_page_profile.is_some()
+            {
+                return Err(CompileError::InvalidGoal(
+                    "frozen TextEdit first-save tasks require the foreground native execution profile".into(),
+                ));
+            }
+            scope
+                .validate_for_profile(profile, &scope.output_directory)
+                .map_err(CompileError::InvalidGoal)?;
+            let mut matching_packs = packs.iter().filter(|pack| {
+                pack.bundle_id == scope.application.bundle_id && pack.name == scope.application.name
+            });
+            let Some(pack) = matching_packs.next() else {
+                return Err(CompileError::InvalidGoal(
+                    "frozen TextEdit first-save task has no registered application pack".into(),
+                ));
+            };
+            if matching_packs.next().is_some() || draft.app != scope.application.bundle_id {
+                return Err(CompileError::InvalidGoal(
+                    "planner-selected app is outside the frozen TextEdit first-save task".into(),
+                ));
+            }
+            Some(pack.bundle_id.clone())
+        }
+        (None, None) => None,
+        _ => unreachable!("the owned-document scope/profile pair was checked above"),
+    };
     if let (Some(allowed_scope), Some(allowed_scope_app)) = (allowed_scope, allowed_scope_app) {
         let resolved = resolve_allowed_scope_app(allowed_scope, packs, browser_page_profile)?;
         if resolved != allowed_scope_app {
@@ -1158,21 +2287,44 @@ pub(crate) fn compile_goal_with_context(
             (None, None) => draft.app == profile.app(),
             _ => false,
         };
+        let desired_matches_profile = match (&draft.desired, profile.is_text_input()) {
+            (ExpectedValue::Bool { .. }, false) => true,
+            (ExpectedValue::Text { value }, true) => value.len() <= 2_048 && !value.contains('\0'),
+            _ => false,
+        };
         if !app_is_authorized
             || draft.target.semantic_target.as_str() != profile.semantic_target()
             || draft.target.label != profile.label()
             || draft.target.group.is_some()
             || draft.target.role_hint.as_deref() != Some(profile.role())
             || draft.target.row.is_some()
-            || !matches!(&draft.desired, ExpectedValue::Bool { .. })
+            || !desired_matches_profile
             || draft.confirmation_scope != ConfirmationScope::CurrentUi
             || draft.max_effect_class != EffectClass::ReversibleEdit
         {
             return Err(CompileError::InvalidGoal(
-                "headless browser goals must match the Host-selected fixed checkbox profile".into(),
+                "headless browser goals must match the Host-selected fixed control profile".into(),
             ));
         }
         profile_pack
+    } else if let Some(canonical_app) = allowed_modal_scope_app
+        .as_deref()
+        .or(allowed_row_scope_app.as_deref())
+        .or(allowed_row_edit_scope_app.as_deref())
+        .or(allowed_owned_document_scope_app.as_deref())
+    {
+        let mut matching_packs = packs.iter().filter(|pack| pack.bundle_id == canonical_app);
+        let Some(pack) = matching_packs.next() else {
+            return Err(CompileError::InvalidGoal(
+                "trusted frozen task binding has no registered app pack".into(),
+            ));
+        };
+        if matching_packs.next().is_some() || draft.app != canonical_app {
+            return Err(CompileError::InvalidGoal(
+                "planner-selected app is outside the exact frozen task application".into(),
+            ));
+        }
+        pack.clone()
     } else {
         if browser_page_profile.is_some() {
             return Err(CompileError::InvalidGoal(
@@ -1215,28 +2367,99 @@ pub(crate) fn compile_goal_with_context(
             allowed_scope,
             allowed_scope_app.unwrap(),
             execution_domain,
+            browser_page_profile,
             &pack,
         )?;
     }
-    let scoped_revisit = match (allowed_scope, draft.confirmation_scope, execution_domain) {
-        (Some(scope), ConfirmationScope::UiRevisit, ExecutionDomain::ForegroundNative) => {
-            let scoped = pack.scoped_control(&scope.targets[0]).ok_or_else(|| {
+    if let (Some(allowed_row_scope), Some(profile), Some(allowed_app)) = (
+        allowed_row_scope,
+        frozen_row_profile,
+        allowed_row_scope_app.as_deref(),
+    ) {
+        validate_frozen_row_draft(draft, allowed_row_scope, profile, allowed_app, &pack)?;
+    }
+    if let (Some(allowed_scope), Some(profile), Some(allowed_app)) = (
+        allowed_row_edit_scope,
+        frozen_row_edit_profile,
+        allowed_row_edit_scope_app.as_deref(),
+    ) {
+        validate_frozen_row_edit_draft(draft, allowed_scope, profile, allowed_app, &pack)?;
+    }
+    if let (Some(scope), Some(profile), Some(allowed_app)) = (
+        allowed_modal_scope,
+        frozen_modal_profile,
+        allowed_modal_scope_app.as_deref(),
+    ) {
+        validate_frozen_modal_draft(draft, scope, profile, allowed_app, &pack)?;
+    }
+    if let Some(scope) = allowed_owned_document_scope
+        && (draft.app != scope.application.bundle_id
+            || draft.target.semantic_target.as_str() != "owned-textedit-document"
+            || draft.target.label != scope.file_name
+            || draft.target.group.is_some()
+            || draft.target.role_hint.as_deref() != Some("AXTextArea")
+            || draft.target.row.is_some()
+            || !matches!(&draft.desired, ExpectedValue::Text { value }
+                if !value.is_empty() && value.len() <= 2_048 && !value.contains('\0'))
+            || draft.confirmation_scope != ConfirmationScope::UiRevisit
+            || draft.max_effect_class != EffectClass::ReversibleEdit)
+    {
+        return Err(CompileError::InvalidGoal(
+            "planner draft differs from the frozen TextEdit first-save target".into(),
+        ));
+    }
+    let row_edit_operation = if let Some(scope) = allowed_row_edit_scope {
+        let label = expected_condition_value(&scope.target)?;
+        let operation = pack
+            .row_edit_operation(
+                &SemanticTargetRef::new(LIST04_ROW_SEMANTIC)
+                    .map_err(|error| CompileError::InvalidGoal(error.to_string()))?,
+                &scope.target,
+                &label,
+                &scope.editor,
+                &scope.desired,
+            )
+            .ok_or_else(|| {
                 CompileError::InvalidGoal(
-                    "foreground revisit target is not an exact registered fixture control".into(),
+                    "frozen LIST-04 editor profile is not registered by the app pack".into(),
                 )
             })?;
-            let (home, away) = pack.scoped_revisit_pages(scoped.control).ok_or_else(|| {
-                CompileError::InvalidGoal(
-                    "the trusted app pack has no scoped revisit pair for this control".into(),
-                )
-            })?;
-            Some(ScopedUiRevisit {
-                home: target_spec(home)?,
-                away: target_spec(away)?,
-            })
+        Some(operation)
+    } else {
+        None
+    };
+    let scoped_revisit = if let Some(operation) = row_edit_operation {
+        let (home, away) = pack.row_edit_revisit_pages(operation).ok_or_else(|| {
+            CompileError::InvalidGoal(
+                "the trusted app pack has no scoped revisit pair for the row editor".into(),
+            )
+        })?;
+        Some(ScopedUiRevisit {
+            home: target_spec(home)?,
+            away: target_spec(away)?,
+        })
+    } else {
+        match (allowed_scope, draft.confirmation_scope, execution_domain) {
+            (Some(scope), ConfirmationScope::UiRevisit, ExecutionDomain::ForegroundNative) => {
+                let scoped = pack.scoped_control(&scope.targets[0]).ok_or_else(|| {
+                    CompileError::InvalidGoal(
+                        "foreground revisit target is not an exact registered fixture control"
+                            .into(),
+                    )
+                })?;
+                let (home, away) = pack.scoped_revisit_pages(scoped.control).ok_or_else(|| {
+                    CompileError::InvalidGoal(
+                        "the trusted app pack has no scoped revisit pair for this control".into(),
+                    )
+                })?;
+                Some(ScopedUiRevisit {
+                    home: target_spec(home)?,
+                    away: target_spec(away)?,
+                })
+            }
+            (Some(_), _, _) => None,
+            (None, _, _) => None,
         }
-        (Some(_), _, _) => None,
-        (None, _, _) => None,
     };
     let scoped_commit = if let Some(scope) = allowed_scope {
         let scoped = pack.scoped_control(&scope.targets[0]).ok_or_else(|| {
@@ -1278,7 +2501,9 @@ pub(crate) fn compile_goal_with_context(
     }
     if let Some(row) = &draft.target.row {
         row.validate().map_err(CompileError::InvalidGoal)?;
-        if !matches!(&draft.desired, ExpectedValue::Bool { value: true }) {
+        if allowed_row_edit_scope.is_none()
+            && !matches!(&draft.desired, ExpectedValue::Bool { value: true })
+        {
             return Err(CompileError::InvalidGoal(
                 "row targets can only request selected=true".into(),
             ));
@@ -1305,17 +2530,54 @@ pub(crate) fn compile_goal_with_context(
                 "row selection effect exceeds the frozen goal ceiling".into(),
             ));
         }
+        if let Some(scope) = allowed_row_edit_scope {
+            let label = expected_condition_value(&scope.target)?;
+            if pack
+                .row_edit_operation(
+                    &SemanticTargetRef::new(LIST04_ROW_SEMANTIC)
+                        .map_err(|error| CompileError::InvalidGoal(error.to_string()))?,
+                    row,
+                    &label,
+                    &scope.editor,
+                    &scope.desired,
+                )
+                .is_none()
+            {
+                return Err(CompileError::InvalidGoal(
+                    "row edit does not match its fixed Status popup profile".into(),
+                ));
+            }
+        }
     }
-    let goal_app = allowed_scope_app.unwrap_or(&draft.app).to_string();
+    let goal_app = allowed_row_scope_app
+        .as_deref()
+        .or(allowed_row_edit_scope_app.as_deref())
+        .or(allowed_modal_scope_app.as_deref())
+        .or(allowed_owned_document_scope_app.as_deref())
+        .or(allowed_scope_app)
+        .unwrap_or(&draft.app)
+        .to_string();
     let target = draft.target.semantic_target.clone();
     let mut checks = vec![Predicate::ContextMatches {
         app: goal_app.clone(),
     }];
-    if draft.target.row.is_some() {
+    if let Some(modal_scope) = allowed_modal_scope {
+        checks.push(Predicate::ModalCompleted {
+            allowed_scope: modal_scope.clone(),
+        });
+    } else if draft.target.row.is_some() {
         checks.push(Predicate::RowSelected {
             target: target.clone(),
             observed_after_action: true,
         });
+        if let (Some(scope), Some(operation)) = (allowed_row_edit_scope, row_edit_operation) {
+            checks.push(Predicate::RowCellValueEquals {
+                target: target.clone(),
+                column_name: operation.value_column.clone(),
+                expected: scope.desired.clone(),
+                observed_after_action: true,
+            });
+        }
     } else {
         checks.push(Predicate::ReadValueEquals {
             target: target.clone(),
@@ -1336,6 +2598,12 @@ pub(crate) fn compile_goal_with_context(
         }
         ConfirmationScope::UiRevisit => checks.push(Predicate::Revisited { target }),
         ConfirmationScope::Commit => checks.push(Predicate::CommitConfirmed { target }),
+        ConfirmationScope::ModalCompletion if allowed_modal_scope.is_some() => {}
+        ConfirmationScope::ModalCompletion => {
+            return Err(CompileError::InvalidGoal(
+                "modal completion requires a Host-frozen typed modal scope".into(),
+            ));
+        }
     }
     if scoped_commit
         .as_ref()
@@ -1353,13 +2621,21 @@ pub(crate) fn compile_goal_with_context(
         user_text: user_text.to_string(),
         scope: TaskScope {
             app: goal_app,
-            account: if allowed_scope.is_some() {
+            account: if allowed_scope.is_some()
+                || allowed_row_scope.is_some()
+                || allowed_row_edit_scope.is_some()
+                || allowed_modal_scope.is_some()
+                || allowed_owned_document_scope.is_some()
+            {
                 None
             } else {
                 draft.account.clone()
             },
         },
         allowed_scope: allowed_scope.cloned(),
+        allowed_row_edit_scope: allowed_row_edit_scope.cloned(),
+        allowed_modal_scope: allowed_modal_scope.cloned(),
+        allowed_owned_document_scope: allowed_owned_document_scope.cloned(),
         scoped_revisit,
         scoped_commit,
         target: draft.target.clone(),
@@ -1367,10 +2643,172 @@ pub(crate) fn compile_goal_with_context(
         confirmation_scope: draft.confirmation_scope,
         max_effect_class: draft.max_effect_class,
         required: Predicate::And { of: checks },
-        budget: default_budget,
+        budget: goal_budget,
     };
     goal.validate().map_err(CompileError::InvalidGoal)?;
     Ok((goal, pack))
+}
+
+fn validate_frozen_row_draft(
+    draft: &GoalDraft,
+    allowed_row_scope: &AllowedRowScope,
+    profile: &FrozenTaskProfile,
+    allowed_app: &str,
+    pack: &AppPack,
+) -> Result<(), CompileError> {
+    let Some(condition) = allowed_row_scope.target.conditions.first() else {
+        return Err(CompileError::InvalidGoal(
+            "frozen LIST row scope must contain its primary text condition".into(),
+        ));
+    };
+    let ExpectedValue::Text {
+        value: frozen_label,
+    } = &condition.value
+    else {
+        return Err(CompileError::InvalidGoal(
+            "frozen LIST row label must be public text".into(),
+        ));
+    };
+    let semantic_name = match profile.task_id.as_str() {
+        "LIST-01" => LIST01_ROW_SEMANTIC,
+        "LIST-02" => LIST02_ROW_SEMANTIC,
+        "LIST-03" => LIST03_ROW_SEMANTIC,
+        _ => {
+            return Err(CompileError::InvalidGoal(
+                "frozen row goal profile is not a supported LIST task".into(),
+            ));
+        }
+    };
+    let semantic = SemanticTargetRef::new(semantic_name)
+        .map_err(|error| CompileError::InvalidGoal(error.to_string()))?;
+    if profile.suite != "fixture"
+        || !matches!(profile.task_id.as_str(), "LIST-01" | "LIST-02" | "LIST-03")
+        || !(1..=5).contains(&profile.seed)
+        || allowed_app != MVP_FIXTURE_BUNDLE
+        || pack.bundle_id != MVP_FIXTURE_BUNDLE
+        || pack.name != MVP_FIXTURE_NAME
+        || draft.app != allowed_app
+        || draft.account.is_some()
+        || draft.target.semantic_target != semantic
+        || draft.target.label.as_str() != frozen_label.as_str()
+        || draft.target.group.is_some()
+        || draft.target.role_hint.as_deref() != Some("AXRow")
+        || draft.target.row.as_ref() != Some(&allowed_row_scope.target)
+        || !matches!(&draft.desired, ExpectedValue::Bool { value: true })
+        || draft.confirmation_scope != ConfirmationScope::UiRevisit
+        || draft.max_effect_class != EffectClass::Navigation
+        || pack.row_selection_effect_class(&semantic, &allowed_row_scope.target, frozen_label)
+            != Some(EffectClass::Navigation)
+    {
+        return Err(CompileError::InvalidGoal(
+            "planner row goal must exactly match the Host-frozen LIST selector".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_frozen_row_edit_draft(
+    draft: &GoalDraft,
+    allowed_scope: &AllowedRowEditScope,
+    profile: &FrozenTaskProfile,
+    allowed_app: &str,
+    pack: &AppPack,
+) -> Result<(), CompileError> {
+    allowed_scope
+        .validate()
+        .map_err(CompileError::InvalidGoal)?;
+    if profile.suite != "fixture"
+        || profile.task_id != "LIST-04"
+        || !(1..=5).contains(&profile.seed)
+        || allowed_app != MVP_FIXTURE_BUNDLE
+        || pack.bundle_id != MVP_FIXTURE_BUNDLE
+        || pack.name != MVP_FIXTURE_NAME
+        || draft.app != allowed_app
+        || draft.account.is_some()
+        || draft.target.semantic_target.as_str() != LIST04_ROW_SEMANTIC
+        || draft.target.label != expected_condition_value(&allowed_scope.target)?
+        || draft.target.group.is_some()
+        || draft.target.role_hint.as_deref() != Some("AXRow")
+        || draft.target.row.as_ref() != Some(&allowed_scope.target)
+        || draft.desired
+            != (ExpectedValue::Text {
+                value: allowed_scope.desired.clone(),
+            })
+        || draft.confirmation_scope != ConfirmationScope::UiRevisit
+        || draft.max_effect_class != EffectClass::ReversibleEdit
+    {
+        return Err(CompileError::InvalidGoal(
+            "planner row-edit goal must exactly match the Host-frozen LIST-04 selector and desired status".into(),
+        ));
+    }
+    let semantic = SemanticTargetRef::new(LIST04_ROW_SEMANTIC)
+        .map_err(|error| CompileError::InvalidGoal(error.to_string()))?;
+    if pack
+        .row_edit_operation(
+            &semantic,
+            &allowed_scope.target,
+            &draft.target.label,
+            &allowed_scope.editor,
+            &allowed_scope.desired,
+        )
+        .is_none()
+        || pack.row_selection_effect_class(&semantic, &allowed_scope.target, &draft.target.label)
+            != Some(EffectClass::Navigation)
+    {
+        return Err(CompileError::InvalidGoal(
+            "LIST-04 row and Status editor do not match their exact registered pack profile".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_frozen_modal_draft(
+    draft: &GoalDraft,
+    scope: &AllowedModalScope,
+    profile: &FrozenTaskProfile,
+    allowed_app: &str,
+    pack: &AppPack,
+) -> Result<(), CompileError> {
+    scope
+        .validate_for_profile(profile)
+        .map_err(CompileError::InvalidGoal)?;
+    let operation = pack
+        .modal_operation_for_scope(scope, profile)
+        .ok_or_else(|| {
+            CompileError::InvalidGoal(
+                "MODAL draft does not match the registered modal operation".into(),
+            )
+        })?;
+    let semantic = interaction_contracts::desktop::modal::modal_control_semantic(scope)
+        .map_err(CompileError::InvalidGoal)?;
+    let (desired, effect) = match scope {
+        AllowedModalScope::DismissNotice { .. } | AllowedModalScope::KeepPreferences { .. } => {
+            (ExpectedValue::Bool { value: true }, EffectClass::Navigation)
+        }
+        AllowedModalScope::SetReminderCategory { desired, .. } => (
+            ExpectedValue::Text {
+                value: desired.clone(),
+            },
+            EffectClass::ReversibleEdit,
+        ),
+    };
+    if operation.control_semantic != semantic
+        || draft.app != allowed_app
+        || draft.account.is_some()
+        || draft.target.semantic_target.as_str() != semantic
+        || draft.target.label != operation.control_label
+        || draft.target.group.as_deref() != Some(operation.modal_label)
+        || draft.target.role_hint.as_deref() != Some(operation.control_role)
+        || draft.target.row.is_some()
+        || draft.desired != desired
+        || draft.confirmation_scope != ConfirmationScope::ModalCompletion
+        || draft.max_effect_class != effect
+    {
+        return Err(CompileError::InvalidGoal(
+            "MODAL draft must preserve the exact frozen control, desired result, and typed completion".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_scoped_draft(
@@ -1378,6 +2816,7 @@ fn validate_scoped_draft(
     allowed_scope: &AllowedControlScope,
     allowed_app: &str,
     execution_domain: ExecutionDomain,
+    browser_page_profile: Option<BrowserPageProfile>,
     pack: &AppPack,
 ) -> Result<(), CompileError> {
     let scope_target = &allowed_scope.targets[0];
@@ -1420,10 +2859,25 @@ fn validate_scoped_draft(
         }
         _ => false,
     };
+    let fixed_browser_text_control = browser_page_profile
+        == Some(BrowserPageProfile::FixtureTextInput)
+        && execution_domain == ExecutionDomain::HeadlessBrowser
+        && pack.bundle_id == BrowserPageProfile::FixtureTextInput.app()
+        && scope_target.control == BrowserPageProfile::FixtureTextInput.label()
+        && scope_target.group.is_none()
+        && scope_target.form.is_none()
+        && scope_target.disambiguator.is_none()
+        && control.semantic == BrowserPageProfile::FixtureTextInput.semantic_target()
+        && control.label == BrowserPageProfile::FixtureTextInput.label()
+        && control.role == BrowserPageProfile::FixtureTextInput.role()
+        && scoped.value_kind == ScopedControlValueKind::Text
+        && scoped.context_kind == ScopedControlContextKind::Unspecified
+        && scoped.context_label.is_none();
     let role_matches_value_kind = match scoped.value_kind {
         ScopedControlValueKind::Bool => simple_control_role(&control.role),
         ScopedControlValueKind::Text => {
             matches!(control.role.as_str(), "AXTextField" | "AXTextArea")
+                || fixed_browser_text_control
         }
         ScopedControlValueKind::Number => control.role == "AXTextField",
         ScopedControlValueKind::Choice(_) => control.role == "AXPopUpButton",
@@ -1506,6 +2960,9 @@ pub fn confirmation_for(goal: &GoalSpec) -> ConfirmationRequest {
                 target_label: goal.target.label.clone(),
                 group: goal.target.group.clone(),
                 row: goal.target.row.clone(),
+                allowed_row_edit_scope: goal.allowed_row_edit_scope.clone(),
+                allowed_modal_scope: goal.allowed_modal_scope.clone(),
+                allowed_owned_document_scope: goal.allowed_owned_document_scope.clone(),
                 desired: goal.desired.clone(),
                 confirmation_scope: goal.confirmation_scope,
                 max_effect_class: goal.max_effect_class,
@@ -1525,7 +2982,9 @@ mod tests {
     use interaction_contracts::desktop::ids::SemanticTargetRef;
     use interaction_contracts::desktop::planning::{Dependency, Subgoal};
     use interaction_contracts::desktop::task::{
-        AllowedControlScope, AllowedControlTarget, ExpectedValue, TargetSpec,
+        AllowedControlScope, AllowedControlTarget, AllowedModalScope, AllowedRowScope,
+        ExpectedValue, FrozenTaskProfile, ModalBackgroundPolicy, RowColumnConditionSpec,
+        RowContainerRole, RowContainerScope, RowTableScope, RowTargetSpec, TargetSpec,
     };
 
     fn registered() -> Vec<String> {
@@ -1584,10 +3043,16 @@ mod tests {
                 role_hint: Some("AXRow".into()),
                 row: Some(interaction_contracts::desktop::task::RowTargetSpec {
                     table_scope: interaction_contracts::desktop::task::RowTableScope {
-                        scroll_path: vec![interaction_contracts::desktop::task::RowContainerScope {
-                            role: interaction_contracts::desktop::task::RowContainerRole::AxScrollArea,
-                            label: "Saved views".into(),
-                        }],
+                        scroll_path: vec![
+                            interaction_contracts::desktop::task::RowContainerScope {
+                                role: interaction_contracts::desktop::task::RowContainerRole::AxScrollArea,
+                                label: "Preferences content".into(),
+                            },
+                            interaction_contracts::desktop::task::RowContainerScope {
+                                role: interaction_contracts::desktop::task::RowContainerRole::AxScrollArea,
+                                label: "Saved views".into(),
+                            },
+                        ],
                         column_headers: vec!["Entry".into()],
                     },
                     conditions: vec![
@@ -1604,6 +3069,391 @@ mod tests {
             confirmation_scope: scope,
             max_effect_class,
         }
+    }
+
+    fn list01_row_scope(seed: u32, chinese: bool) -> AllowedRowScope {
+        let (outer_label, container_label, header, row_label) = if chinese {
+            (
+                "偏好设置内容",
+                "已保存视图",
+                "条目",
+                format!("季度回顾 {seed:02}"),
+            )
+        } else {
+            (
+                "Preferences content",
+                "Saved views",
+                "Entry",
+                format!("Quarterly review {seed:02}"),
+            )
+        };
+        AllowedRowScope {
+            application: "Interaction Fixture".into(),
+            target: RowTargetSpec {
+                table_scope: RowTableScope {
+                    scroll_path: vec![
+                        RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: outer_label.into(),
+                        },
+                        RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: container_label.into(),
+                        },
+                    ],
+                    column_headers: vec![header.into()],
+                },
+                conditions: vec![RowColumnConditionSpec {
+                    column_name: header.into(),
+                    value: ExpectedValue::Text { value: row_label },
+                }],
+            },
+            no_unrelated_rows: true,
+        }
+    }
+
+    fn list01_profile(seed: u32) -> FrozenTaskProfile {
+        FrozenTaskProfile {
+            catalog_id: "a".repeat(64),
+            selector: "b".repeat(64),
+            source_freeze_sha256: "c".repeat(64),
+            source_request_sha256: "d".repeat(64),
+            goals_sha256: "e".repeat(64),
+            suite: "fixture".into(),
+            task_id: "LIST-01".into(),
+            seed,
+        }
+    }
+
+    fn list01_draft(scope: &AllowedRowScope) -> GoalDraft {
+        let [condition] = scope.target.conditions.as_slice() else {
+            panic!("test LIST-01 scope has one row condition")
+        };
+        let ExpectedValue::Text { value: label } = &condition.value else {
+            panic!("test LIST-01 row condition has text")
+        };
+        GoalDraft {
+            app: MVP_FIXTURE_BUNDLE.into(),
+            account: None,
+            target: TargetSpec {
+                semantic_target: SemanticTargetRef::new(LIST01_ROW_SEMANTIC).unwrap(),
+                label: label.clone(),
+                group: None,
+                role_hint: Some("AXRow".into()),
+                row: Some(scope.target.clone()),
+            },
+            desired: ExpectedValue::Bool { value: true },
+            confirmation_scope: ConfirmationScope::UiRevisit,
+            max_effect_class: EffectClass::Navigation,
+        }
+    }
+
+    fn compile_list01_row(
+        draft: &GoalDraft,
+        scope: &AllowedRowScope,
+        profile: &FrozenTaskProfile,
+        execution_domain: ExecutionDomain,
+    ) -> Result<(GoalSpec, AppPack), CompileError> {
+        compile_goal_with_context(
+            &RootTaskId::new("frozen-list01-root").unwrap(),
+            "Open the requested saved view.",
+            draft,
+            HostGoalCompileContext::frozen_row(execution_domain, None, scope, profile),
+            budget(),
+            &[AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap()],
+        )
+    }
+
+    fn list02_row_scope(seed: u32, chinese: bool) -> AllowedRowScope {
+        let (table_scope, name_header, owner_header, status_header, name, owner, status) =
+            if chinese {
+                (
+                    frozen_list02_table_scope(true),
+                    "名称",
+                    "负责人",
+                    "状态",
+                    "每周报告",
+                    if seed % 2 == 1 { "Mina" } else { "Omar" },
+                    if seed % 2 == 1 { "审核" } else { "草稿" },
+                )
+            } else {
+                (
+                    frozen_list02_table_scope(false),
+                    "Name",
+                    "Owner",
+                    "Status",
+                    "Weekly report",
+                    if seed % 2 == 1 { "Mina" } else { "Omar" },
+                    if seed % 2 == 1 { "Review" } else { "Draft" },
+                )
+            };
+        AllowedRowScope {
+            application: MVP_FIXTURE_NAME.into(),
+            target: RowTargetSpec {
+                table_scope,
+                conditions: vec![
+                    RowColumnConditionSpec {
+                        column_name: name_header.into(),
+                        value: ExpectedValue::Text { value: name.into() },
+                    },
+                    RowColumnConditionSpec {
+                        column_name: owner_header.into(),
+                        value: ExpectedValue::Text {
+                            value: owner.into(),
+                        },
+                    },
+                    RowColumnConditionSpec {
+                        column_name: status_header.into(),
+                        value: ExpectedValue::Text {
+                            value: status.into(),
+                        },
+                    },
+                ],
+            },
+            no_unrelated_rows: true,
+        }
+    }
+
+    fn list02_profile(seed: u32) -> FrozenTaskProfile {
+        FrozenTaskProfile {
+            task_id: "LIST-02".into(),
+            ..list01_profile(seed)
+        }
+    }
+
+    fn list02_draft(scope: &AllowedRowScope) -> GoalDraft {
+        let Some(condition) = scope.target.conditions.first() else {
+            panic!("test LIST-02 scope has its Name condition")
+        };
+        let ExpectedValue::Text { value: label } = &condition.value else {
+            panic!("test LIST-02 Name condition has text")
+        };
+        GoalDraft {
+            app: MVP_FIXTURE_BUNDLE.into(),
+            account: None,
+            target: TargetSpec {
+                semantic_target: SemanticTargetRef::new(LIST02_ROW_SEMANTIC).unwrap(),
+                label: label.clone(),
+                group: None,
+                role_hint: Some("AXRow".into()),
+                row: Some(scope.target.clone()),
+            },
+            desired: ExpectedValue::Bool { value: true },
+            confirmation_scope: ConfirmationScope::UiRevisit,
+            max_effect_class: EffectClass::Navigation,
+        }
+    }
+
+    fn compile_list02_row(
+        draft: &GoalDraft,
+        scope: &AllowedRowScope,
+        profile: &FrozenTaskProfile,
+        execution_domain: ExecutionDomain,
+    ) -> Result<(GoalSpec, AppPack), CompileError> {
+        compile_goal_with_context(
+            &RootTaskId::new("frozen-list02-root").unwrap(),
+            "Open the requested project row.",
+            draft,
+            HostGoalCompileContext::frozen_row(execution_domain, None, scope, profile),
+            budget(),
+            &[AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap()],
+        )
+    }
+
+    fn list03_row_scope(seed: u32, chinese: bool) -> AllowedRowScope {
+        let table_scope = frozen_list03_table_scope(chinese);
+        let header = table_scope.column_headers[0].clone();
+        let label = if chinese {
+            format!("已归档项目 {}", 100 + seed)
+        } else {
+            format!("Archived item {}", 100 + seed)
+        };
+        AllowedRowScope {
+            application: MVP_FIXTURE_NAME.into(),
+            target: RowTargetSpec {
+                table_scope,
+                conditions: vec![RowColumnConditionSpec {
+                    column_name: header,
+                    value: ExpectedValue::Text { value: label },
+                }],
+            },
+            no_unrelated_rows: true,
+        }
+    }
+
+    fn list03_profile(seed: u32) -> FrozenTaskProfile {
+        FrozenTaskProfile {
+            task_id: "LIST-03".into(),
+            ..list01_profile(seed)
+        }
+    }
+
+    fn list03_draft(scope: &AllowedRowScope) -> GoalDraft {
+        let [condition] = scope.target.conditions.as_slice() else {
+            panic!("test LIST-03 scope has one row condition")
+        };
+        let ExpectedValue::Text { value: label } = &condition.value else {
+            panic!("test LIST-03 row condition has text")
+        };
+        GoalDraft {
+            app: MVP_FIXTURE_BUNDLE.into(),
+            account: None,
+            target: TargetSpec {
+                semantic_target: SemanticTargetRef::new(LIST03_ROW_SEMANTIC).unwrap(),
+                label: label.clone(),
+                group: None,
+                role_hint: Some("AXRow".into()),
+                row: Some(scope.target.clone()),
+            },
+            desired: ExpectedValue::Bool { value: true },
+            confirmation_scope: ConfirmationScope::UiRevisit,
+            max_effect_class: EffectClass::Navigation,
+        }
+    }
+
+    fn compile_list03_row(
+        draft: &GoalDraft,
+        scope: &AllowedRowScope,
+        profile: &FrozenTaskProfile,
+        execution_domain: ExecutionDomain,
+    ) -> Result<(GoalSpec, AppPack), CompileError> {
+        compile_goal_with_context(
+            &RootTaskId::new("frozen-list03-root").unwrap(),
+            "Select the requested archived item.",
+            draft,
+            HostGoalCompileContext::frozen_row(execution_domain, None, scope, profile),
+            budget(),
+            &[AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap()],
+        )
+    }
+
+    fn list04_row_edit_scope(seed: u32, chinese: bool) -> AllowedRowEditScope {
+        let table_scope = frozen_list04_table_scope(chinese);
+        AllowedRowEditScope {
+            application: MVP_FIXTURE_NAME.into(),
+            target: RowTargetSpec {
+                table_scope,
+                conditions: vec![FrozenRowColumnConditionSpec {
+                    column_name: if chinese { "记录" } else { "Record" }.into(),
+                    value: ExpectedValue::Text {
+                        value: if chinese {
+                            format!("北区团队记录 {seed:02}")
+                        } else {
+                            format!("North team record {seed:02}")
+                        },
+                    },
+                }],
+            },
+            editor: if chinese { "状态" } else { "Status" }.into(),
+            desired: if chinese { "已审核" } else { "Reviewed" }.into(),
+            no_unrelated_rows: true,
+            no_unrelated_controls: true,
+        }
+    }
+
+    fn list04_profile(seed: u32) -> FrozenTaskProfile {
+        FrozenTaskProfile {
+            task_id: "LIST-04".into(),
+            ..list01_profile(seed)
+        }
+    }
+
+    fn modal_profile(task_id: &str, seed: u32) -> FrozenTaskProfile {
+        FrozenTaskProfile {
+            task_id: task_id.into(),
+            ..list01_profile(seed)
+        }
+    }
+
+    fn compile_modal(
+        scope: &AllowedModalScope,
+        profile: &FrozenTaskProfile,
+    ) -> Result<(GoalSpec, AppPack), CompileError> {
+        let pack = AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap();
+        let operation = pack
+            .modal_operation_for_scope(scope, profile)
+            .expect("frozen MODAL test scope is registered");
+        let semantic = interaction_contracts::desktop::modal::modal_control_semantic(scope)
+            .expect("frozen MODAL semantic is registered");
+        let (desired, max_effect_class) = match scope {
+            AllowedModalScope::DismissNotice { .. } | AllowedModalScope::KeepPreferences { .. } => {
+                (ExpectedValue::Bool { value: true }, EffectClass::Navigation)
+            }
+            AllowedModalScope::SetReminderCategory { desired, .. } => (
+                ExpectedValue::Text {
+                    value: desired.clone(),
+                },
+                EffectClass::ReversibleEdit,
+            ),
+        };
+        let draft = GoalDraft {
+            app: MVP_FIXTURE_BUNDLE.into(),
+            account: None,
+            target: TargetSpec {
+                semantic_target: SemanticTargetRef::new(semantic).unwrap(),
+                label: operation.control_label.into(),
+                group: Some(operation.modal_label.into()),
+                role_hint: Some(operation.control_role.into()),
+                row: None,
+            },
+            desired,
+            confirmation_scope: ConfirmationScope::ModalCompletion,
+            max_effect_class,
+        };
+        compile_goal_with_context(
+            &RootTaskId::new("modal-root").unwrap(),
+            "Complete the exact modal task.",
+            &draft,
+            HostGoalCompileContext::frozen_modal(
+                ExecutionDomain::ForegroundNative,
+                None,
+                scope,
+                profile,
+            ),
+            budget(),
+            &[pack],
+        )
+    }
+
+    fn list04_draft(scope: &AllowedRowEditScope) -> GoalDraft {
+        let [condition] = scope.target.conditions.as_slice() else {
+            panic!("test LIST-04 scope has one invariant Record condition")
+        };
+        let ExpectedValue::Text { value: label } = &condition.value else {
+            panic!("test LIST-04 Record condition is public text")
+        };
+        GoalDraft {
+            app: MVP_FIXTURE_BUNDLE.into(),
+            account: None,
+            target: TargetSpec {
+                semantic_target: SemanticTargetRef::new(LIST04_ROW_SEMANTIC).unwrap(),
+                label: label.clone(),
+                group: None,
+                role_hint: Some("AXRow".into()),
+                row: Some(scope.target.clone()),
+            },
+            desired: ExpectedValue::Text {
+                value: scope.desired.clone(),
+            },
+            confirmation_scope: ConfirmationScope::UiRevisit,
+            max_effect_class: EffectClass::ReversibleEdit,
+        }
+    }
+
+    fn compile_list04_row_edit(
+        draft: &GoalDraft,
+        scope: &AllowedRowEditScope,
+        profile: &FrozenTaskProfile,
+        execution_domain: ExecutionDomain,
+    ) -> Result<(GoalSpec, AppPack), CompileError> {
+        compile_goal_with_context(
+            &RootTaskId::new("frozen-list04-root").unwrap(),
+            "Set the requested record status.",
+            draft,
+            HostGoalCompileContext::frozen_row_edit(execution_domain, None, scope, profile),
+            budget(),
+            &[AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap()],
+        )
     }
 
     fn compile(draft: &GoalDraft) -> Result<GoalSpec, CompileError> {
@@ -1644,6 +3494,39 @@ mod tests {
                 row: None,
             },
             desired: ExpectedValue::Bool { value: false },
+            confirmation_scope: ConfirmationScope::CurrentUi,
+            max_effect_class: EffectClass::ReversibleEdit,
+        }
+    }
+
+    fn browser_text_scope() -> AllowedControlScope {
+        AllowedControlScope {
+            application: "Browser fixture".into(),
+            targets: vec![interaction_contracts::desktop::task::AllowedControlTarget {
+                control: BrowserPageProfile::FixtureTextInput.label().into(),
+                group: None,
+                form: None,
+                disambiguator: None,
+            }],
+            no_unrelated_controls: true,
+        }
+    }
+
+    fn browser_text_draft(value: &str) -> GoalDraft {
+        let profile = BrowserPageProfile::FixtureTextInput;
+        GoalDraft {
+            app: profile.app().into(),
+            account: None,
+            target: TargetSpec {
+                semantic_target: SemanticTargetRef::new(profile.semantic_target()).unwrap(),
+                label: profile.label().into(),
+                group: None,
+                role_hint: Some(profile.role().into()),
+                row: None,
+            },
+            desired: ExpectedValue::Text {
+                value: value.into(),
+            },
             confirmation_scope: ConfirmationScope::CurrentUi,
             max_effect_class: EffectClass::ReversibleEdit,
         }
@@ -1793,6 +3676,26 @@ mod tests {
         )
     }
 
+    fn compile_browser_text_scope(
+        draft: &GoalDraft,
+        allowed_scope: &AllowedControlScope,
+        allowed_scope_app: &str,
+    ) -> Result<(GoalSpec, AppPack), CompileError> {
+        compile_goal_with_context(
+            &RootTaskId::new("scoped-browser-text-root").unwrap(),
+            "set the browser fixture text entry",
+            draft,
+            HostGoalCompileContext::scoped(
+                ExecutionDomain::HeadlessBrowser,
+                Some(BrowserPageProfile::FixtureTextInput),
+                allowed_scope,
+                allowed_scope_app,
+            ),
+            budget(),
+            &[AppPack::browser_fixture()],
+        )
+    }
+
     fn step(id: &str, skill: &str, target: &str) -> Subgoal {
         Subgoal {
             select: None,
@@ -1823,10 +3726,73 @@ mod tests {
         }
     }
 
-    fn row_plan() -> PlanBundle {
+    fn row_plan_for(semantic: &str) -> PlanBundle {
         bundle(vec![
-            step("select", "ui.select_row", "saved-view-row"),
-            step("revisit", "ui.revisit", "saved-view-row"),
+            step("select", "ui.select_row", semantic),
+            step("revisit", "ui.revisit", semantic),
+        ])
+    }
+
+    fn row_plan() -> PlanBundle {
+        row_plan_for(LIST01_ROW_SEMANTIC)
+    }
+
+    fn list03_plan(chinese: bool) -> PlanBundle {
+        let (container_semantic, container_label) = if chinese {
+            ("scroll-archive-zh", "归档")
+        } else {
+            ("scroll-archive", "Archive")
+        };
+        let mut scroll = step("search", "ui.scroll_to", LIST03_ROW_SEMANTIC);
+        scroll.scroll = Some(interaction_contracts::desktop::planning::ScrollToSpec {
+            container: TargetSpec {
+                semantic_target: SemanticTargetRef::new(container_semantic).unwrap(),
+                label: container_label.into(),
+                group: None,
+                role_hint: Some("AXScrollArea".into()),
+                row: None,
+            },
+            direction: ScrollDirection::Down,
+            pixels: 120,
+            max_actions: 16,
+        });
+        let mut restore = step("restore-view", "ui.scroll_to", LIST03_ROW_SEMANTIC);
+        restore.scroll = scroll.scroll.clone();
+        bundle(vec![
+            scroll,
+            step("select", "ui.select_row", LIST03_ROW_SEMANTIC),
+            step("revisit", "ui.revisit", LIST03_ROW_SEMANTIC),
+            restore,
+        ])
+    }
+
+    fn list04_plan(scope: &AllowedRowEditScope) -> PlanBundle {
+        let target = SemanticTargetRef::new(LIST04_ROW_SEMANTIC).unwrap();
+        let row_label = expected_condition_value(&scope.target).unwrap();
+        let pack = AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap();
+        let operation = pack
+            .row_edit_operation(
+                &target,
+                &scope.target,
+                &row_label,
+                &scope.editor,
+                &scope.desired,
+            )
+            .unwrap();
+        let mut choice = step(
+            "choose-status",
+            "ui.select_by_label",
+            &operation.editor_semantic,
+        );
+        choice.select = Some(
+            interaction_contracts::desktop::planning::SelectByLabelSpec {
+                choice_label: scope.desired.clone(),
+            },
+        );
+        bundle(vec![
+            step("select-row", "ui.select_row", LIST04_ROW_SEMANTIC),
+            choice,
+            step("revisit", "ui.revisit", LIST04_ROW_SEMANTIC),
         ])
     }
 
@@ -1859,6 +3825,113 @@ mod tests {
         let mut text_desired = draft;
         text_desired.desired = ExpectedValue::Text { value: "on".into() };
         assert!(compile_browser_scope(&text_desired, &scope, "browser.fixture").is_err());
+    }
+
+    #[test]
+    fn scoped_browser_text_goal_compiles_only_for_the_exact_host_profile() {
+        let scope = browser_text_scope();
+        let draft = browser_text_draft("Hello");
+        let (goal, pack) = compile_browser_text_scope(&draft, &scope, "browser.fixture").unwrap();
+        assert_eq!(goal.execution_domain, ExecutionDomain::HeadlessBrowser);
+        assert_eq!(
+            goal.browser_page_profile,
+            Some(BrowserPageProfile::FixtureTextInput)
+        );
+        assert_eq!(goal.allowed_scope, Some(scope.clone()));
+        assert_eq!(
+            goal.target.semantic_target.as_str(),
+            "browser.fixture.text_input"
+        );
+        assert_eq!(goal.target.role_hint.as_deref(), Some("textbox"));
+        assert_eq!(
+            goal.desired,
+            ExpectedValue::Text {
+                value: "Hello".into()
+            }
+        );
+        assert_eq!(goal.max_effect_class, EffectClass::ReversibleEdit);
+        assert_eq!(goal.confirmation_scope, ConfirmationScope::CurrentUi);
+        assert_eq!(pack.bundle_id, "browser.fixture");
+        assert!(goal.validate().is_ok());
+
+        let mut wrong_profile_scope = browser_scope();
+        wrong_profile_scope.targets[0].control = "Background option".into();
+        assert!(
+            compile_browser_text_scope(&draft, &wrong_profile_scope, "browser.fixture").is_err()
+        );
+
+        let mut wrong_app = draft.clone();
+        wrong_app.app = "other.bundle".into();
+        assert!(compile_browser_text_scope(&wrong_app, &scope, "browser.fixture").is_err());
+        assert!(compile_browser_text_scope(&draft, &scope, "other.bundle").is_err());
+
+        let mut wrong_semantic = draft.clone();
+        wrong_semantic.target.semantic_target = SemanticTargetRef::new("other.control").unwrap();
+        assert!(compile_browser_text_scope(&wrong_semantic, &scope, "browser.fixture").is_err());
+        let mut wrong_label = draft.clone();
+        wrong_label.target.label = "Other text entry".into();
+        assert!(compile_browser_text_scope(&wrong_label, &scope, "browser.fixture").is_err());
+        let mut wrong_role = draft.clone();
+        wrong_role.target.role_hint = Some("AXTextField".into());
+        assert!(compile_browser_text_scope(&wrong_role, &scope, "browser.fixture").is_err());
+
+        let mut contextual_scope = scope.clone();
+        contextual_scope.targets[0].group = Some("Settings".into());
+        assert!(compile_browser_text_scope(&draft, &contextual_scope, "browser.fixture").is_err());
+        let mut form_scope = scope.clone();
+        form_scope.targets[0].form = Some("Settings".into());
+        assert!(compile_browser_text_scope(&draft, &form_scope, "browser.fixture").is_err());
+        let mut disambiguated_scope = scope.clone();
+        disambiguated_scope.targets[0].disambiguator = Some("primary".into());
+        assert!(
+            compile_browser_text_scope(&draft, &disambiguated_scope, "browser.fixture").is_err()
+        );
+
+        let mut wrong_confirmation = draft.clone();
+        wrong_confirmation.confirmation_scope = ConfirmationScope::UiRevisit;
+        assert!(
+            compile_browser_text_scope(&wrong_confirmation, &scope, "browser.fixture").is_err()
+        );
+        let mut widened_effect = draft.clone();
+        widened_effect.max_effect_class = EffectClass::Commit;
+        assert!(compile_browser_text_scope(&widened_effect, &scope, "browser.fixture").is_err());
+        let mut bool_value = draft.clone();
+        bool_value.desired = ExpectedValue::Bool { value: true };
+        assert!(compile_browser_text_scope(&bool_value, &scope, "browser.fixture").is_err());
+        assert!(
+            compile_browser_text_scope(
+                &browser_text_draft(&"x".repeat(2_049)),
+                &scope,
+                "browser.fixture",
+            )
+            .is_err()
+        );
+        assert!(
+            compile_browser_text_scope(
+                &browser_text_draft("bad\0value"),
+                &scope,
+                "browser.fixture",
+            )
+            .is_err()
+        );
+
+        // The browser-only `textbox` role does not become a native or generic scoped Text role.
+        assert!(
+            compile_goal_with_context(
+                &RootTaskId::new("native-browser-text-rejected").unwrap(),
+                "set text",
+                &draft,
+                HostGoalCompileContext::scoped(
+                    ExecutionDomain::ForegroundNative,
+                    None,
+                    &scope,
+                    "browser.fixture",
+                ),
+                budget(),
+                &[AppPack::browser_fixture()],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2814,6 +4887,908 @@ mod tests {
     }
 
     #[test]
+    fn frozen_list01_scope_accepts_only_seed_bound_saved_views_profiles() {
+        for seed in 1..=5 {
+            for chinese in [false, true] {
+                let scope = list01_row_scope(seed, chinese);
+                let profile = list01_profile(seed);
+                assert_eq!(
+                    resolve_allowed_row_scope_app(
+                        &scope,
+                        &profile,
+                        &[AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap()],
+                    ),
+                    Ok(MVP_FIXTURE_BUNDLE.into()),
+                );
+            }
+        }
+
+        let scope = list01_row_scope(3, false);
+        let profile = list01_profile(3);
+        let mut wrong_app = scope.clone();
+        wrong_app.application = "Another app".into();
+        let mut wrong_table = scope.clone();
+        wrong_table.target.table_scope.scroll_path[1].label = "Archive".into();
+        let mut missing_ancestor = scope.clone();
+        missing_ancestor.target.table_scope.scroll_path.remove(0);
+        let mut wrong_header = scope.clone();
+        wrong_header.target.table_scope.column_headers[0] = "Status".into();
+        let mut wrong_seed = scope.clone();
+        wrong_seed.target.conditions[0].value = ExpectedValue::Text {
+            value: "Quarterly review 04".into(),
+        };
+        let mut multiple_conditions = scope.clone();
+        multiple_conditions
+            .target
+            .conditions
+            .push(RowColumnConditionSpec {
+                column_name: "Entry".into(),
+                value: ExpectedValue::Text {
+                    value: "other".into(),
+                },
+            });
+        let mut other_profile = profile.clone();
+        other_profile.task_id = "LIST-02".into();
+        for (scope, profile) in [
+            (&wrong_app, &profile),
+            (&wrong_table, &profile),
+            (&missing_ancestor, &profile),
+            (&wrong_header, &profile),
+            (&wrong_seed, &profile),
+            (&multiple_conditions, &profile),
+            (&scope, &other_profile),
+        ] {
+            assert!(
+                resolve_allowed_row_scope_app(
+                    scope,
+                    profile,
+                    &[AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap()],
+                )
+                .is_err()
+            );
+        }
+        assert!(resolve_allowed_row_scope_app(&scope, &profile, &[]).is_err());
+    }
+
+    #[test]
+    fn frozen_list02_scope_accepts_only_seed_bound_projects_profiles() {
+        for seed in 1..=5 {
+            for chinese in [false, true] {
+                let scope = list02_row_scope(seed, chinese);
+                let profile = list02_profile(seed);
+                assert_eq!(
+                    resolve_allowed_row_scope_app(
+                        &scope,
+                        &profile,
+                        &[AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap()],
+                    ),
+                    Ok(MVP_FIXTURE_BUNDLE.into()),
+                );
+            }
+        }
+
+        let scope = list02_row_scope(3, false);
+        let profile = list02_profile(3);
+        let mut wrong_app = scope.clone();
+        wrong_app.application = "Another app".into();
+        let mut wrong_parent = scope.clone();
+        wrong_parent.target.table_scope.scroll_path[0].label = "Other content".into();
+        let mut wrong_table = scope.clone();
+        wrong_table.target.table_scope.scroll_path[1].label = "Archive".into();
+        let mut missing_ancestor = scope.clone();
+        missing_ancestor.target.table_scope.scroll_path.remove(0);
+        let mut wrong_headers = scope.clone();
+        wrong_headers.target.table_scope.column_headers.swap(0, 1);
+        let mut wrong_name = scope.clone();
+        wrong_name.target.conditions[0].value = ExpectedValue::Text {
+            value: "Quarterly review 03".into(),
+        };
+        let mut wrong_owner = scope.clone();
+        wrong_owner.target.conditions[1].value = ExpectedValue::Text {
+            value: "Omar".into(),
+        };
+        let mut wrong_status = scope.clone();
+        wrong_status.target.conditions[2].value = ExpectedValue::Text {
+            value: "Draft".into(),
+        };
+        let mut unordered_conditions = scope.clone();
+        unordered_conditions.target.conditions.swap(0, 1);
+        let mut extra_condition = scope.clone();
+        extra_condition
+            .target
+            .conditions
+            .push(RowColumnConditionSpec {
+                column_name: "Name".into(),
+                value: ExpectedValue::Text {
+                    value: "Another row".into(),
+                },
+            });
+        let mut other_profile = profile.clone();
+        other_profile.task_id = "LIST-01".into();
+        for (candidate, candidate_profile) in [
+            (&wrong_app, &profile),
+            (&wrong_parent, &profile),
+            (&wrong_table, &profile),
+            (&missing_ancestor, &profile),
+            (&wrong_headers, &profile),
+            (&wrong_name, &profile),
+            (&wrong_owner, &profile),
+            (&wrong_status, &profile),
+            (&unordered_conditions, &profile),
+            (&extra_condition, &profile),
+            (&scope, &other_profile),
+        ] {
+            assert!(
+                resolve_allowed_row_scope_app(
+                    candidate,
+                    candidate_profile,
+                    &[AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap()],
+                )
+                .is_err()
+            );
+        }
+        assert!(resolve_allowed_row_scope_app(&scope, &profile, &[]).is_err());
+    }
+
+    #[test]
+    fn frozen_list03_scope_accepts_only_seed_bound_archive_rows() {
+        let pack = AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap();
+        for seed in 1..=5 {
+            for chinese in [false, true] {
+                let scope = list03_row_scope(seed, chinese);
+                let profile = list03_profile(seed);
+                assert_eq!(
+                    resolve_allowed_row_scope_app(&scope, &profile, std::slice::from_ref(&pack)),
+                    Ok(MVP_FIXTURE_BUNDLE.into()),
+                );
+            }
+        }
+
+        let scope = list03_row_scope(3, false);
+        let profile = list03_profile(3);
+        let mut wrong_app = scope.clone();
+        wrong_app.application = "Another app".into();
+        let mut wrong_parent = scope.clone();
+        wrong_parent.target.table_scope.scroll_path[0].label = "Other content".into();
+        let mut wrong_table = scope.clone();
+        wrong_table.target.table_scope.scroll_path[1].label = "Saved views".into();
+        let mut missing_ancestor = scope.clone();
+        missing_ancestor.target.table_scope.scroll_path.remove(0);
+        let mut wrong_header = scope.clone();
+        wrong_header.target.table_scope.column_headers[0] = "Name".into();
+        let mut wrong_label = scope.clone();
+        wrong_label.target.conditions[0].value = ExpectedValue::Text {
+            value: "Archived item 104".into(),
+        };
+        let mut wrong_condition_column = scope.clone();
+        wrong_condition_column.target.conditions[0].column_name = "Name".into();
+        let mut extra_condition = scope.clone();
+        extra_condition
+            .target
+            .conditions
+            .push(RowColumnConditionSpec {
+                column_name: "Archive item".into(),
+                value: ExpectedValue::Text {
+                    value: "another row".into(),
+                },
+            });
+        let mut allows_unrelated_rows = scope.clone();
+        allows_unrelated_rows.no_unrelated_rows = false;
+        let mut wrong_profile_task = profile.clone();
+        wrong_profile_task.task_id = "LIST-02".into();
+        let mut wrong_profile_seed = profile.clone();
+        wrong_profile_seed.seed = 2;
+        for (candidate, candidate_profile) in [
+            (&wrong_app, &profile),
+            (&wrong_parent, &profile),
+            (&wrong_table, &profile),
+            (&missing_ancestor, &profile),
+            (&wrong_header, &profile),
+            (&wrong_label, &profile),
+            (&wrong_condition_column, &profile),
+            (&extra_condition, &profile),
+            (&allows_unrelated_rows, &profile),
+            (&scope, &wrong_profile_task),
+            (&scope, &wrong_profile_seed),
+        ] {
+            assert!(
+                resolve_allowed_row_scope_app(
+                    candidate,
+                    candidate_profile,
+                    std::slice::from_ref(&pack)
+                )
+                .is_err(),
+                "noncanonical LIST-03 scope/profile must be refused"
+            );
+        }
+        assert!(resolve_allowed_row_scope_app(&scope, &profile, &[]).is_err());
+    }
+
+    #[test]
+    fn frozen_list01_goal_must_equal_host_row_scope_and_keep_native_revisit_limits() {
+        let scope = list01_row_scope(3, false);
+        let profile = list01_profile(3);
+        let draft = list01_draft(&scope);
+        let (goal, pack) =
+            compile_list01_row(&draft, &scope, &profile, ExecutionDomain::ForegroundNative)
+                .unwrap();
+        assert_eq!(goal.scope.app, MVP_FIXTURE_BUNDLE);
+        assert_eq!(goal.target, draft.target);
+        assert_eq!(goal.target.row.as_ref(), Some(&scope.target));
+        assert_eq!(goal.desired, ExpectedValue::Bool { value: true });
+        assert_eq!(goal.confirmation_scope, ConfirmationScope::UiRevisit);
+        assert_eq!(goal.max_effect_class, EffectClass::Navigation);
+        validate_plan(&goal, &row_plan(), &pack, &registered()).unwrap();
+
+        let mut wrong_row = draft.clone();
+        wrong_row.target.row.as_mut().unwrap().conditions[0].value = ExpectedValue::Text {
+            value: "Quarterly review 04".into(),
+        };
+        let mut wrong_label = draft.clone();
+        wrong_label.target.label = "Quarterly review 04".into();
+        let mut wrong_semantic = draft.clone();
+        wrong_semantic.target.semantic_target = SemanticTargetRef::new("other-row").unwrap();
+        let mut wrong_role = draft.clone();
+        wrong_role.target.role_hint = Some("AXCell".into());
+        let mut wrong_group = draft.clone();
+        wrong_group.target.group = Some("Other list".into());
+        let mut wrong_app = draft.clone();
+        wrong_app.app = "other.bundle".into();
+        let mut false_desired = draft.clone();
+        false_desired.desired = ExpectedValue::Bool { value: false };
+        let mut wrong_confirmation = draft.clone();
+        wrong_confirmation.confirmation_scope = ConfirmationScope::CurrentUi;
+        let mut widened_effect = draft.clone();
+        widened_effect.max_effect_class = EffectClass::Commit;
+        for invalid in [
+            wrong_row,
+            wrong_label,
+            wrong_semantic,
+            wrong_role,
+            wrong_group,
+            wrong_app,
+            false_desired,
+            wrong_confirmation,
+            widened_effect,
+        ] {
+            assert!(
+                compile_list01_row(
+                    &invalid,
+                    &scope,
+                    &profile,
+                    ExecutionDomain::ForegroundNative,
+                )
+                .is_err()
+            );
+        }
+        assert!(compile_list01_row(&draft, &scope, &profile, ExecutionDomain::Simulated).is_err());
+    }
+
+    #[test]
+    fn frozen_list02_goal_and_plan_keep_exact_projects_row_and_native_revisit_limits() {
+        let scope = list02_row_scope(3, false);
+        let profile = list02_profile(3);
+        let draft = list02_draft(&scope);
+        let (goal, pack) =
+            compile_list02_row(&draft, &scope, &profile, ExecutionDomain::ForegroundNative)
+                .unwrap();
+        assert_eq!(goal.scope.app, MVP_FIXTURE_BUNDLE);
+        assert_eq!(goal.target, draft.target);
+        assert_eq!(goal.target.semantic_target.as_str(), LIST02_ROW_SEMANTIC);
+        assert_eq!(goal.target.label, "Weekly report");
+        assert_eq!(goal.target.row.as_ref(), Some(&scope.target));
+        assert_eq!(goal.desired, ExpectedValue::Bool { value: true });
+        assert_eq!(goal.confirmation_scope, ConfirmationScope::UiRevisit);
+        assert_eq!(goal.max_effect_class, EffectClass::Navigation);
+        let valid = row_plan_for(LIST02_ROW_SEMANTIC);
+        validate_plan(&goal, &valid, &pack, &registered()).unwrap();
+        assert_eq!(validate_frozen_row_plan(&goal, &valid, &scope), Ok(()));
+
+        let mut wrong_semantic = draft.clone();
+        wrong_semantic.target.semantic_target =
+            SemanticTargetRef::new(LIST01_ROW_SEMANTIC).unwrap();
+        assert!(
+            compile_list02_row(
+                &wrong_semantic,
+                &scope,
+                &profile,
+                ExecutionDomain::ForegroundNative,
+            )
+            .is_err()
+        );
+
+        let mut wrong_label = draft.clone();
+        wrong_label.target.label = "Mina".into();
+        assert!(
+            compile_list02_row(
+                &wrong_label,
+                &scope,
+                &profile,
+                ExecutionDomain::ForegroundNative,
+            )
+            .is_err()
+        );
+
+        let mut wrong_plan = valid.clone();
+        wrong_plan.subgoals[1].target = Some(SemanticTargetRef::new(LIST01_ROW_SEMANTIC).unwrap());
+        assert!(matches!(
+            validate_frozen_row_plan(&goal, &wrong_plan, &scope),
+            Err(PlanRejection::Structure(_))
+        ));
+        assert!(compile_list02_row(&draft, &scope, &profile, ExecutionDomain::Simulated).is_err());
+    }
+
+    #[test]
+    fn frozen_list03_compiles_exact_archive_row_search_and_restore_chain() {
+        for chinese in [false, true] {
+            let scope = list03_row_scope(3, chinese);
+            let profile = list03_profile(3);
+            let draft = list03_draft(&scope);
+            let (goal, pack) =
+                compile_list03_row(&draft, &scope, &profile, ExecutionDomain::ForegroundNative)
+                    .unwrap();
+            assert_eq!(goal.scope.app, MVP_FIXTURE_BUNDLE);
+            assert_eq!(goal.target, draft.target);
+            assert_eq!(goal.target.semantic_target.as_str(), LIST03_ROW_SEMANTIC);
+            assert_eq!(goal.target.row.as_ref(), Some(&scope.target));
+            assert_eq!(goal.desired, ExpectedValue::Bool { value: true });
+            assert_eq!(goal.confirmation_scope, ConfirmationScope::UiRevisit);
+            assert_eq!(goal.max_effect_class, EffectClass::Navigation);
+            assert_eq!(goal.budget.max_attempts, 4);
+            assert_eq!(goal.budget.max_observations, 40);
+            assert_eq!(goal.budget.max_recoveries, 0);
+            assert_eq!(goal.budget.max_replans, 0);
+            assert_eq!(goal.budget.deadline_ms, budget().deadline_ms);
+
+            let valid = list03_plan(chinese);
+            validate_plan(&goal, &valid, &pack, &registered()).unwrap();
+            assert_eq!(validate_frozen_row_plan(&goal, &valid, &scope), Ok(()));
+            assert!(
+                compile_list03_row(&draft, &scope, &profile, ExecutionDomain::Simulated,).is_err()
+            );
+        }
+
+        let scope = list02_row_scope(3, false);
+        let profile = list02_profile(3);
+        let (goal, _) = compile_list02_row(
+            &list02_draft(&scope),
+            &scope,
+            &profile,
+            ExecutionDomain::ForegroundNative,
+        )
+        .unwrap();
+        assert_eq!(
+            goal.budget,
+            budget(),
+            "LIST-01/02 retain the normal root budget"
+        );
+    }
+
+    #[test]
+    fn frozen_list03_rejects_unbounded_or_misordered_archive_search_plans() {
+        let scope = list03_row_scope(4, false);
+        let profile = list03_profile(4);
+        let (goal, _) = compile_list03_row(
+            &list03_draft(&scope),
+            &scope,
+            &profile,
+            ExecutionDomain::ForegroundNative,
+        )
+        .unwrap();
+        let valid = list03_plan(false);
+        let rejected = |candidate: &PlanBundle| {
+            matches!(
+                validate_frozen_row_plan(&goal, candidate, &scope),
+                Err(PlanRejection::Structure(_))
+            )
+        };
+
+        let missing_search = row_plan_for(LIST03_ROW_SEMANTIC);
+        assert!(rejected(&missing_search));
+
+        let mut unrelated_container = valid.clone();
+        let container = &mut unrelated_container.subgoals[0]
+            .scroll
+            .as_mut()
+            .unwrap()
+            .container;
+        container.semantic_target = SemanticTargetRef::new("scroll-projects").unwrap();
+        container.label = "Projects".into();
+        assert!(rejected(&unrelated_container));
+
+        let mut mismatched_destination = valid.clone();
+        mismatched_destination.subgoals[0].target =
+            Some(SemanticTargetRef::new(LIST02_ROW_SEMANTIC).unwrap());
+        assert!(rejected(&mismatched_destination));
+
+        let mut wrong_direction = valid.clone();
+        wrong_direction.subgoals[0]
+            .scroll
+            .as_mut()
+            .unwrap()
+            .direction = ScrollDirection::Up;
+        assert!(rejected(&wrong_direction));
+
+        let mut wrong_pixels = valid.clone();
+        wrong_pixels.subgoals[0].scroll.as_mut().unwrap().pixels = 119;
+        assert!(rejected(&wrong_pixels));
+
+        let mut mismatched_restore_container = valid.clone();
+        mismatched_restore_container.subgoals[3]
+            .scroll
+            .as_mut()
+            .unwrap()
+            .container
+            .semantic_target = SemanticTargetRef::new("scroll-projects").unwrap();
+        assert!(rejected(&mismatched_restore_container));
+
+        let mut wrong_restore_target = valid.clone();
+        wrong_restore_target.subgoals[3].target =
+            Some(SemanticTargetRef::new(LIST02_ROW_SEMANTIC).unwrap());
+        assert!(rejected(&wrong_restore_target));
+
+        let mut wrong_restore_bound = valid.clone();
+        wrong_restore_bound.subgoals[3]
+            .scroll
+            .as_mut()
+            .unwrap()
+            .max_actions = 15;
+        assert!(rejected(&wrong_restore_bound));
+
+        let mut excessive_actions = valid.clone();
+        excessive_actions.subgoals[0]
+            .scroll
+            .as_mut()
+            .unwrap()
+            .max_actions = 17;
+        assert!(rejected(&excessive_actions));
+
+        let mut select_before_search = valid.clone();
+        select_before_search.dependencies = vec![
+            Dependency {
+                before: "select".into(),
+                after: "search".into(),
+            },
+            Dependency {
+                before: "select".into(),
+                after: "revisit".into(),
+            },
+            Dependency {
+                before: "revisit".into(),
+                after: "restore-view".into(),
+            },
+        ];
+        assert!(rejected(&select_before_search));
+
+        let mut search_skips_selection = valid.clone();
+        search_skips_selection.dependencies = vec![
+            Dependency {
+                before: "search".into(),
+                after: "revisit".into(),
+            },
+            Dependency {
+                before: "select".into(),
+                after: "revisit".into(),
+            },
+            Dependency {
+                before: "revisit".into(),
+                after: "restore-view".into(),
+            },
+        ];
+        assert!(rejected(&search_skips_selection));
+
+        let mut restore_before_revisit = valid.clone();
+        restore_before_revisit.dependencies[2] = Dependency {
+            before: "restore-view".into(),
+            after: "revisit".into(),
+        };
+        assert!(rejected(&restore_before_revisit));
+
+        let mut wrong_selection_target = valid.clone();
+        wrong_selection_target.subgoals[1].target =
+            Some(SemanticTargetRef::new(LIST02_ROW_SEMANTIC).unwrap());
+        assert!(rejected(&wrong_selection_target));
+
+        let mut wrong_revisit_target = valid.clone();
+        wrong_revisit_target.subgoals[2].target =
+            Some(SemanticTargetRef::new(LIST02_ROW_SEMANTIC).unwrap());
+        assert!(rejected(&wrong_revisit_target));
+
+        let mut extra_action = valid.clone();
+        extra_action
+            .subgoals
+            .push(step("inspect", "ui.read_value", LIST03_ROW_SEMANTIC));
+        assert!(rejected(&extra_action));
+
+        let mut missing_restore = valid.clone();
+        missing_restore.subgoals.pop();
+        missing_restore.dependencies.pop();
+        assert!(rejected(&missing_restore));
+
+        let mut another_row_scope = scope.clone();
+        another_row_scope.target.conditions[0].value = ExpectedValue::Text {
+            value: "Archived item 105".into(),
+        };
+        assert!(matches!(
+            validate_frozen_row_plan(&goal, &valid, &another_row_scope),
+            Err(PlanRejection::Structure(_))
+        ));
+    }
+
+    #[test]
+    fn frozen_list04_scope_is_seed_bound_and_pack_supplies_finite_status_choices() {
+        let pack = AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap();
+        for seed in 1..=5 {
+            for chinese in [false, true] {
+                let scope = list04_row_edit_scope(seed, chinese);
+                let profile = list04_profile(seed);
+                assert_eq!(
+                    resolve_allowed_row_edit_scope_app(
+                        &scope,
+                        &profile,
+                        std::slice::from_ref(&pack)
+                    ),
+                    Ok(MVP_FIXTURE_BUNDLE.into()),
+                );
+                let operation = pack
+                    .row_edit_operation(
+                        &SemanticTargetRef::new(LIST04_ROW_SEMANTIC).unwrap(),
+                        &scope.target,
+                        &expected_condition_value(&scope.target).unwrap(),
+                        &scope.editor,
+                        &scope.desired,
+                    )
+                    .unwrap();
+                assert_eq!(operation.editor_role, "AXPopUpButton");
+                assert_eq!(operation.value_column, scope.editor);
+                assert_eq!(operation.choices.len(), 2);
+                assert!(operation.choices.contains(&scope.desired));
+                assert!(!operation.choices.contains(&"Open".to_string()) || !chinese);
+            }
+        }
+
+        let scope = list04_row_edit_scope(3, false);
+        let profile = list04_profile(3);
+        let mut wrong_desired = scope.clone();
+        wrong_desired.desired = "Open".into();
+        let mut wrong_editor = scope.clone();
+        wrong_editor.editor = "Updated".into();
+        let mut wrong_row = scope.clone();
+        wrong_row.target.conditions[0].value = ExpectedValue::Text {
+            value: "North team record 04".into(),
+        };
+        let mut wrong_table = scope.clone();
+        wrong_table.target.table_scope.scroll_path[1].label = "Archive".into();
+        let mut private_selector = scope.clone();
+        private_selector
+            .target
+            .conditions
+            .push(FrozenRowColumnConditionSpec {
+                column_name: "Status".into(),
+                value: ExpectedValue::Text {
+                    value: "Open".into(),
+                },
+            });
+        let mut wrong_profile = profile.clone();
+        wrong_profile.task_id = "LIST-03".into();
+        for (scope, profile) in [
+            (&wrong_desired, &profile),
+            (&wrong_editor, &profile),
+            (&wrong_row, &profile),
+            (&wrong_table, &profile),
+            (&private_selector, &profile),
+            (&scope, &wrong_profile),
+        ] {
+            assert!(
+                resolve_allowed_row_edit_scope_app(scope, profile, std::slice::from_ref(&pack))
+                    .is_err()
+            );
+        }
+        assert!(resolve_allowed_row_edit_scope_app(&scope, &profile, &[]).is_err());
+    }
+
+    #[test]
+    fn frozen_modal_compilation_and_plan_preserve_the_typed_operation_boundary() {
+        let cases = [
+            (
+                AllowedModalScope::DismissNotice {
+                    application: MVP_FIXTURE_NAME.into(),
+                    modal: "Session notice".into(),
+                    control: "Continue".into(),
+                    background: ModalBackgroundPolicy::Unchanged,
+                    no_unrelated_controls: true,
+                },
+                modal_profile("MODAL-01", 2),
+            ),
+            (
+                AllowedModalScope::SetReminderCategory {
+                    application: MVP_FIXTURE_NAME.into(),
+                    modal: "Create reminder".into(),
+                    control: "Reminder category".into(),
+                    desired: "Personal".into(),
+                    no_unrelated_controls: true,
+                },
+                modal_profile("MODAL-02", 1),
+            ),
+        ];
+        let pack = AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap();
+        for (scope, profile) in cases {
+            let (goal, _) = compile_modal(&scope, &profile).unwrap();
+            assert_eq!(goal.allowed_modal_scope.as_ref(), Some(&scope));
+            assert_eq!(goal.confirmation_scope, ConfirmationScope::ModalCompletion);
+            assert_eq!(goal.budget.max_attempts, 2);
+            assert_eq!(goal.budget.max_recoveries, 0);
+            assert_eq!(goal.budget.max_replans, 0);
+            assert!(matches!(
+                &goal.required,
+                Predicate::And { of }
+                    if of.len() == 2 && matches!(of[1], Predicate::ModalCompleted { .. })
+            ));
+            let confirmation = confirmation_for(&goal);
+            let ConfirmationKind::Goal { goal: summary } = confirmation.kind else {
+                unreachable!("goal compilation creates goal confirmation")
+            };
+            assert!(summary.validate().is_ok());
+
+            let plan = PlanBundle {
+                subgoals: vec![Subgoal {
+                    id: "handle-modal".into(),
+                    description: "Handle the frozen modal operation".into(),
+                    skill: "ui.handle_modal".into(),
+                    target: Some(goal.target.semantic_target.clone()),
+                    expects: vec![],
+                    scroll: None,
+                    select: None,
+                }],
+                dependencies: vec![],
+                required_observations: vec![],
+                expected_effects: vec![],
+                recovery_branches: vec![],
+                termination: vec![],
+            };
+            assert_eq!(validate_plan(&goal, &plan, &pack, &registered()), Ok(()));
+
+            let mut generic_action = plan.clone();
+            generic_action.subgoals[0].skill = "ui.activate".into();
+            assert!(validate_plan(&goal, &generic_action, &pack, &registered()).is_err());
+
+            let mut extra_step = plan.clone();
+            extra_step
+                .subgoals
+                .push(step("other", "ui.read_value", "other-control"));
+            assert!(validate_plan(&goal, &extra_step, &pack, &registered()).is_err());
+
+            let mut wrong_goal = goal.clone();
+            wrong_goal.required = Predicate::And {
+                of: vec![
+                    Predicate::ContextMatches {
+                        app: MVP_FIXTURE_BUNDLE.into(),
+                    },
+                    Predicate::ReadValueEquals {
+                        target: wrong_goal.target.semantic_target.clone(),
+                        expected: wrong_goal.desired.clone(),
+                        observed_after_action: true,
+                    },
+                ],
+            };
+            assert!(wrong_goal.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn frozen_list04_goal_keeps_desired_status_and_fresh_cell_readback() {
+        for chinese in [false, true] {
+            let scope = list04_row_edit_scope(2, chinese);
+            let profile = list04_profile(2);
+            let draft = list04_draft(&scope);
+            let (goal, pack) = compile_list04_row_edit(
+                &draft,
+                &scope,
+                &profile,
+                ExecutionDomain::ForegroundNative,
+            )
+            .unwrap();
+            assert_eq!(goal.scope.app, MVP_FIXTURE_BUNDLE);
+            assert_eq!(goal.allowed_row_edit_scope.as_ref(), Some(&scope));
+            assert_eq!(goal.target.semantic_target.as_str(), LIST04_ROW_SEMANTIC);
+            assert_eq!(goal.target.row.as_ref(), Some(&scope.target));
+            assert_eq!(
+                goal.desired,
+                ExpectedValue::Text {
+                    value: scope.desired.clone()
+                }
+            );
+            assert_eq!(goal.confirmation_scope, ConfirmationScope::UiRevisit);
+            assert_eq!(goal.max_effect_class, EffectClass::ReversibleEdit);
+            assert!(goal.required.needs_post_action_evidence());
+            assert_eq!(
+                goal.scoped_revisit.as_ref().unwrap().home.label,
+                if chinese { "设置" } else { "Settings" }
+            );
+            assert!(
+                pack.row_edit_revisit_pages(
+                    pack.row_edit_operation(
+                        &goal.target.semantic_target,
+                        &scope.target,
+                        &goal.target.label,
+                        &scope.editor,
+                        &scope.desired,
+                    )
+                    .unwrap()
+                )
+                .is_some()
+            );
+
+            let plan = list04_plan(&scope);
+            assert_eq!(validate_frozen_row_edit_plan(&goal, &plan, &pack), Ok(()));
+            assert_eq!(validate_plan(&goal, &plan, &pack, &registered()), Ok(()));
+
+            let mut wrong_choice = plan.clone();
+            wrong_choice.subgoals[1]
+                .select
+                .as_mut()
+                .unwrap()
+                .choice_label = if chinese { "未处理" } else { "Open" }.into();
+            assert!(validate_frozen_row_edit_plan(&goal, &wrong_choice, &pack).is_err());
+
+            let mut wrong_popup = plan.clone();
+            wrong_popup.subgoals[1].target =
+                Some(SemanticTargetRef::new("form-reminder-cadence-en").unwrap());
+            assert!(validate_frozen_row_edit_plan(&goal, &wrong_popup, &pack).is_err());
+
+            let mut choice_before_selection = plan.clone();
+            choice_before_selection.dependencies = vec![
+                Dependency {
+                    before: "choose-status".into(),
+                    after: "select-row".into(),
+                },
+                Dependency {
+                    before: "choose-status".into(),
+                    after: "revisit".into(),
+                },
+            ];
+            assert!(validate_frozen_row_edit_plan(&goal, &choice_before_selection, &pack).is_err());
+
+            let mut extra_step = plan.clone();
+            extra_step
+                .subgoals
+                .push(step("other", "ui.activate", "page-settings"));
+            assert!(validate_frozen_row_edit_plan(&goal, &extra_step, &pack).is_err());
+
+            let mut changed_desired = draft.clone();
+            changed_desired.desired = ExpectedValue::Text {
+                value: if chinese { "未处理" } else { "Open" }.into(),
+            };
+            assert!(
+                compile_list04_row_edit(
+                    &changed_desired,
+                    &scope,
+                    &profile,
+                    ExecutionDomain::ForegroundNative,
+                )
+                .is_err()
+            );
+
+            let mut wrong_editor_target = draft.clone();
+            wrong_editor_target.target.semantic_target =
+                SemanticTargetRef::new("archive-row").unwrap();
+            assert!(
+                compile_list04_row_edit(
+                    &wrong_editor_target,
+                    &scope,
+                    &profile,
+                    ExecutionDomain::ForegroundNative,
+                )
+                .is_err()
+            );
+            assert!(
+                compile_list04_row_edit(&draft, &scope, &profile, ExecutionDomain::Simulated,)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_list01_plan_allows_only_exact_selection_then_same_target_revisit() {
+        let scope = list01_row_scope(3, false);
+        let profile = list01_profile(3);
+        let draft = list01_draft(&scope);
+        let (goal, pack) =
+            compile_list01_row(&draft, &scope, &profile, ExecutionDomain::ForegroundNative)
+                .unwrap();
+        let valid = row_plan();
+        assert_eq!(validate_frozen_row_plan(&goal, &valid, &scope), Ok(()));
+
+        let mut scroll = step("scroll", "ui.scroll_to", LIST01_ROW_SEMANTIC);
+        scroll.scroll = Some(interaction_contracts::desktop::planning::ScrollToSpec {
+            container: TargetSpec {
+                semantic_target: SemanticTargetRef::new("scroll-saved-views").unwrap(),
+                label: "Saved views".into(),
+                group: None,
+                role_hint: Some("AXScrollArea".into()),
+                row: None,
+            },
+            direction: interaction_contracts::desktop::planning::ScrollDirection::Down,
+            pixels: 20,
+            max_actions: 2,
+        });
+        let mut scroll_then_select = bundle(vec![
+            scroll,
+            step("select", "ui.select_row", LIST01_ROW_SEMANTIC),
+            step("revisit", "ui.revisit", LIST01_ROW_SEMANTIC),
+        ]);
+        scroll_then_select.dependencies = vec![
+            Dependency {
+                before: "scroll".into(),
+                after: "select".into(),
+            },
+            Dependency {
+                before: "select".into(),
+                after: "revisit".into(),
+            },
+        ];
+        assert_eq!(
+            validate_plan(&goal, &scroll_then_select, &pack, &registered()),
+            Ok(()),
+            "generic row-plan validation continues to support bounded scrolling"
+        );
+        assert!(matches!(
+            validate_frozen_row_plan(&goal, &scroll_then_select, &scope),
+            Err(PlanRejection::Structure(_))
+        ));
+
+        let extra_read = bundle(vec![
+            step("select", "ui.select_row", LIST01_ROW_SEMANTIC),
+            step("read", "ui.read_value", LIST01_ROW_SEMANTIC),
+            step("revisit", "ui.revisit", LIST01_ROW_SEMANTIC),
+        ]);
+        let extra_action = bundle(vec![
+            step("select", "ui.select_row", LIST01_ROW_SEMANTIC),
+            step("activate", "ui.activate", LIST01_ROW_SEMANTIC),
+            step("revisit", "ui.revisit", LIST01_ROW_SEMANTIC),
+        ]);
+        for invalid in [extra_read, extra_action] {
+            assert!(matches!(
+                validate_frozen_row_plan(&goal, &invalid, &scope),
+                Err(PlanRejection::Structure(_))
+            ));
+        }
+
+        let mut wrong_revisit_target = row_plan();
+        wrong_revisit_target.subgoals[1].target =
+            Some(SemanticTargetRef::new("archive-row").unwrap());
+        assert!(matches!(
+            validate_frozen_row_plan(&goal, &wrong_revisit_target, &scope),
+            Err(PlanRejection::Structure(_))
+        ));
+
+        let mut wrong_dependency = row_plan();
+        wrong_dependency.dependencies[0] = Dependency {
+            before: "revisit".into(),
+            after: "select".into(),
+        };
+        assert!(matches!(
+            validate_frozen_row_plan(&goal, &wrong_dependency, &scope),
+            Err(PlanRejection::Structure(_))
+        ));
+        let mut missing_dependency = row_plan();
+        missing_dependency.dependencies.clear();
+        assert!(matches!(
+            validate_frozen_row_plan(&goal, &missing_dependency, &scope),
+            Err(PlanRejection::Structure(_))
+        ));
+
+        let mut another_row_scope = scope.clone();
+        another_row_scope.target.conditions[0].value = ExpectedValue::Text {
+            value: "Quarterly review 04".into(),
+        };
+        assert!(matches!(
+            validate_frozen_row_plan(&goal, &valid, &another_row_scope),
+            Err(PlanRejection::Structure(_))
+        ));
+    }
+
+    #[test]
     fn row_goal_rejects_false_desired_or_an_unregistered_static_scope() {
         let pack = AppPack::registered_native("com.lingxi.computer-user.mvp-fixture").unwrap();
         let false_goal = saved_view_row_draft(
@@ -2879,7 +5854,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .table_scope
-            .scroll_path[0]
+            .scroll_path[1]
             .label = "Projects".into();
         assert!(matches!(
             compile_goal(
@@ -3012,7 +5987,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .table_scope
-            .scroll_path[0]
+            .scroll_path[1]
             .label = "Projects".into();
         assert!(matches!(
             validate_plan(&tampered_goal, &valid, &pack, &registered()),

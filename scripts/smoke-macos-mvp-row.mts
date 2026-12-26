@@ -244,6 +244,13 @@ delete (childEnv as Record<string, string | undefined>).ELECTRON_RENDERER_URL;
 let child: ChildProcess | undefined;
 let stdout = '';
 let stderr = '';
+let stderrLine = '';
+const rowEvidenceDiagnostics: string[] = [];
+const retainRowDiagnostic = (line: string) => {
+  if (rowEvidenceDiagnostics.length < 32 && /\[row-(?:evidence|refresh)\]/.test(line)) {
+    rowEvidenceDiagnostics.push(line.slice(0, 4096));
+  }
+};
 let exitCode: number | null = null;
 let driverResult: Record<string, any> | null = null;
 let failure: string | undefined;
@@ -253,12 +260,19 @@ try {
     cwd: root, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stdout?.on('data', chunk => { stdout = (stdout + chunk.toString('utf8')).slice(-16 * 1024); });
-  child.stderr?.on('data', chunk => { stderr = (stderr + chunk.toString('utf8')).slice(-16 * 1024); });
+  child.stderr?.on('data', chunk => {
+    const text = chunk.toString('utf8');
+    stderr = (stderr + text).slice(-16 * 1024);
+    const lines = (stderrLine + text).split('\n');
+    stderrLine = lines.pop()!.slice(-8192);
+    for (const line of lines) retainRowDiagnostic(line);
+  });
   const timeout = setTimeout(() => child?.kill('SIGTERM'), 110_000);
   exitCode = await new Promise<number | null>((resolveExit, reject) => {
     child!.once('error', reject);
     child!.once('close', resolveExit);
   }).finally(() => clearTimeout(timeout));
+  retainRowDiagnostic(stderrLine);
   if (statSync(outputFile, { throwIfNoEntry: false })?.isFile()) driverResult = JSON.parse(readStable(outputFile, 'manual result', 2 * 1024 * 1024).toString('utf8'));
   if (exitCode !== 0 || driverResult?.ok !== true) failure = driverResult?.error ?? `manual Electron driver exited ${exitCode}`;
 } catch (error) { failure = error instanceof Error ? error.stack : String(error); }
@@ -298,6 +312,7 @@ const record = {
   runtime_exit_code: exitCode,
   runtime_stdout_tail: stdout,
   runtime_stderr_tail: stderr,
+  row_evidence_diagnostics: rowEvidenceDiagnostics,
   driver: driverResult,
   limitations: [
     'This is one owned fixture diagnostic, not the frozen business denominator or MVP completion.',

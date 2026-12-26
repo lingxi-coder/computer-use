@@ -43,6 +43,14 @@ struct NativeCancelCaptureControl: Sendable, Equatable {
 enum NativeWatchControl: Sendable, Equatable {
     case capture(NativeCaptureNowControl)
     case cancel(NativeCancelCaptureControl)
+    case ownedFirstSave(OwnedFirstSaveWatchRequest)
+}
+
+struct OwnedFirstSaveWatchRequest: Sendable, Equatable {
+    let scope: OwnedFirstSaveScope
+    let stage: OwnedFirstSaveStage?
+
+    var controlID: String { stage?.rawValue ?? "saved_document" }
 }
 
 enum NativeWatchControlDecodeError: Error, Sendable {
@@ -52,6 +60,7 @@ enum NativeWatchControlDecodeError: Error, Sendable {
 
 enum WatchControlDelivery: Sendable, Equatable {
     case capture(NativeCaptureNowControl)
+    case ownedFirstSave(OwnedFirstSaveWatchRequest)
     case cancel(requestID: String)
     case rejected(control: NativeCaptureNowControl, code: NativeCaptureResultCode)
     case failed(NativeCaptureResultCode)
@@ -87,6 +96,19 @@ private struct CancelCaptureControlRecord: Decodable, Sendable {
     let surface: SurfaceRef
 }
 
+private struct OwnedFirstSaveStageControlRecord: Decodable, Sendable {
+    let protocol_version: Int
+    let command: String
+    let scope: OwnedFirstSaveScope
+    let stage: OwnedFirstSaveStage
+}
+
+private struct OwnedFirstSaveSavedDocumentControlRecord: Decodable, Sendable {
+    let protocol_version: Int
+    let command: String
+    let scope: OwnedFirstSaveScope
+}
+
 func safeJSONInteger(_ value: Any?) -> Bool {
     guard let number = value as? NSNumber,
           CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
@@ -108,7 +130,10 @@ func safeNativeWatchScope(_ scope: NativeWatchScope) -> Bool {
         && scope.surface.epoch <= maxNativeControlSafeInteger
 }
 
-func decodeNativeWatchControl(_ data: Data, expected: NativeWatchScope) throws -> NativeWatchControl {
+func decodeNativeWatchControl(_ data: Data, expected: NativeWatchScope,
+                              expectedFirstSaveScope: OwnedFirstSaveScope? = nil,
+                              allowFirstSaveInstall: Bool = false,
+                              firstSaveOnly: Bool = false) throws -> NativeWatchControl {
     guard !data.isEmpty, data.count < maxNativeWatchControlRecordBytes, safeNativeWatchScope(expected) else {
         throw NativeWatchControlDecodeError.invalidRecord
     }
@@ -120,7 +145,49 @@ func decodeNativeWatchControl(_ data: Data, expected: NativeWatchScope) throws -
     }
     let decoder = JSONDecoder()
     switch command {
+    case "observe_owned_first_save_stage":
+        let keys: Set<String> = ["protocol_version", "command", "scope", "stage"]
+        guard Set(fields.keys) == keys,
+              let rawScope = fields["scope"] as? [String: Any],
+              try JSONSerialization.data(withJSONObject: rawScope).count <= 4096,
+              let version = fields["protocol_version"], safeJSONInteger(version) else {
+            throw NativeWatchControlDecodeError.invalidRecord
+        }
+        let record: OwnedFirstSaveStageControlRecord
+        do { record = try decoder.decode(OwnedFirstSaveStageControlRecord.self, from: data) }
+        catch { throw NativeWatchControlDecodeError.invalidRecord }
+        guard record.protocol_version == 1, record.command == command, record.scope.valid else {
+            throw NativeWatchControlDecodeError.invalidRecord
+        }
+        let isInitialInstall = expectedFirstSaveScope == nil
+            && allowFirstSaveInstall && record.stage == .editReceiver
+        guard isInitialInstall || record.scope == expectedFirstSaveScope else {
+            throw NativeWatchControlDecodeError.scopeMismatch
+        }
+        return .ownedFirstSave(OwnedFirstSaveWatchRequest(scope: record.scope, stage: record.stage))
+    case "observe_owned_first_save_saved_document":
+        let keys: Set<String> = ["protocol_version", "command", "scope"]
+        guard !allowFirstSaveInstall, let expectedFirstSaveScope,
+              Set(fields.keys) == keys,
+              let rawScope = fields["scope"] as? [String: Any],
+              try JSONSerialization.data(withJSONObject: rawScope).count <= 4096,
+              let version = fields["protocol_version"], safeJSONInteger(version) else {
+            throw NativeWatchControlDecodeError.invalidRecord
+        }
+        let record: OwnedFirstSaveSavedDocumentControlRecord
+        do { record = try decoder.decode(OwnedFirstSaveSavedDocumentControlRecord.self, from: data) }
+        catch { throw NativeWatchControlDecodeError.invalidRecord }
+        guard record.protocol_version == 1, record.command == command, record.scope.valid else {
+            throw NativeWatchControlDecodeError.invalidRecord
+        }
+        guard record.scope == expectedFirstSaveScope else {
+            throw NativeWatchControlDecodeError.scopeMismatch
+        }
+        return .ownedFirstSave(OwnedFirstSaveWatchRequest(scope: record.scope, stage: nil))
     case "capture_now":
+        guard !firstSaveOnly, expectedFirstSaveScope == nil else {
+            throw NativeWatchControlDecodeError.invalidRecord
+        }
         let keys: Set<String> = ["protocol_version", "command", "request_id", "watch_id", "session_epoch",
                                  "surface", "after_ms", "deadline_ms"]
         guard Set(fields.keys) == keys,
@@ -147,6 +214,9 @@ func decodeNativeWatchControl(_ data: Data, expected: NativeWatchScope) throws -
             sessionEpoch: record.session_epoch, surface: record.surface, afterMS: record.after_ms,
             deadlineMS: record.deadline_ms))
     case "cancel_capture":
+        guard !firstSaveOnly, expectedFirstSaveScope == nil else {
+            throw NativeWatchControlDecodeError.invalidRecord
+        }
         let keys: Set<String> = ["protocol_version", "command", "request_id", "watch_id",
                                  "session_epoch", "surface"]
         guard Set(fields.keys) == keys,
@@ -180,8 +250,15 @@ func decodeNativeWatchControl(_ data: Data, expected: NativeWatchScope) throws -
 final class WatchControlMailbox: Sendable {
     private struct State: Sendable {
         let expected: NativeWatchScope
+        var expectedFirstSaveScope: OwnedFirstSaveScope?
+        var allowFirstSaveInstall: Bool
         var pending: NativeCaptureNowControl?
+        var pendingFirstSave: OwnedFirstSaveWatchRequest?
         var activeRequestID: String?
+        var activeFirstSaveControlID: String?
+        var activeFirstSaveRequest: OwnedFirstSaveWatchRequest?
+        var completedFirstSaveStage: OwnedFirstSaveStage?
+        var savedDocumentObserved = false
         var cancelPriorityID: String?
         var cancellationDelivered = false
         var rejectedCapture: NativeCaptureNowControl?
@@ -193,8 +270,15 @@ final class WatchControlMailbox: Sendable {
 
     private let state: OSAllocatedUnfairLock<State>
 
-    init(scope: NativeWatchScope) {
-        state = OSAllocatedUnfairLock(initialState: State(expected: scope))
+    func firstSaveDecodeState() -> (scope: OwnedFirstSaveScope?, allowInstall: Bool) {
+        state.withLock { ($0.expectedFirstSaveScope, $0.allowFirstSaveInstall) }
+    }
+
+    init(scope: NativeWatchScope, firstSaveScope: OwnedFirstSaveScope? = nil,
+         allowFirstSaveInstall: Bool = false) {
+        state = OSAllocatedUnfairLock(initialState: State(expected: scope,
+            expectedFirstSaveScope: firstSaveScope,
+            allowFirstSaveInstall: allowFirstSaveInstall))
     }
 
     func offer(_ control: NativeWatchControl) -> WatchControlOffer {
@@ -228,6 +312,45 @@ final class WatchControlMailbox: Sendable {
                 state.cancelPriorityID = request.requestID
                 state.cancellationDelivered = false
                 return .cancelled
+            case .ownedFirstSave(let request):
+                guard request.scope.valid else {
+                    state.failure = .scopeMismatch
+                    return .failed(.scopeMismatch)
+                }
+                if let expected = state.expectedFirstSaveScope {
+                    guard request.scope == expected else {
+                        state.failure = .scopeMismatch
+                        return .failed(.scopeMismatch)
+                    }
+                } else {
+                    guard state.allowFirstSaveInstall, request.stage == .editReceiver else {
+                        state.failure = .scopeMismatch
+                        return .failed(.scopeMismatch)
+                    }
+                    state.expectedFirstSaveScope = request.scope
+                    state.allowFirstSaveInstall = false
+                }
+                if let stage = request.stage {
+                    let expectedIndex = state.completedFirstSaveStage.map { completed in
+                        OwnedFirstSaveStage.allCases.firstIndex(of: completed).map { $0 + 1 } ?? Int.max
+                    } ?? 0
+                    guard OwnedFirstSaveStage.allCases.indices.contains(expectedIndex),
+                          OwnedFirstSaveStage.allCases[expectedIndex] == stage else {
+                        state.failure = .scopeMismatch
+                        return .failed(.scopeMismatch)
+                    }
+                } else if state.completedFirstSaveStage != .commitSave || state.savedDocumentObserved {
+                    state.failure = .scopeMismatch
+                    return .failed(.scopeMismatch)
+                }
+                guard state.pending == nil, state.pendingFirstSave == nil,
+                      state.activeRequestID == nil, state.activeFirstSaveControlID == nil,
+                      state.cancelPriorityID == nil else {
+                    state.failure = .internalError
+                    return .failed(.internalError)
+                }
+                state.pendingFirstSave = request
+                return .accepted
             }
         }
     }
@@ -247,6 +370,12 @@ final class WatchControlMailbox: Sendable {
                 state.pending = nil
                 state.activeRequestID = request.requestID
                 return .capture(request)
+            }
+            if let request = state.pendingFirstSave {
+                state.pendingFirstSave = nil
+                state.activeFirstSaveControlID = request.controlID
+                state.activeFirstSaveRequest = request
+                return .ownedFirstSave(request)
             }
             if state.inputClosed, !state.inputClosedDelivered {
                 state.inputClosedDelivered = true
@@ -272,6 +401,24 @@ final class WatchControlMailbox: Sendable {
                 state.cancelPriorityID = nil
                 state.cancellationDelivered = false
             }
+            if state.activeFirstSaveControlID == requestID {
+                if let request = state.activeFirstSaveRequest {
+                    if let stage = request.stage {
+                        state.completedFirstSaveStage = stage
+                    } else {
+                        state.savedDocumentObserved = true
+                    }
+                }
+                state.activeFirstSaveControlID = nil
+                state.activeFirstSaveRequest = nil
+            }
+        }
+    }
+
+    func isFirstSaveCancelled(_ request: OwnedFirstSaveWatchRequest) -> Bool {
+        state.withLock { state in
+            state.stopped || state.inputClosed || state.failure != nil
+                || state.activeFirstSaveControlID != request.controlID
         }
     }
 
@@ -280,12 +427,14 @@ final class WatchControlMailbox: Sendable {
             guard state.failure == nil else { return }
             state.failure = code
             state.pending = nil
+            state.pendingFirstSave = nil
         }
     }
 
     func closeInput() {
         state.withLock { state in
             state.inputClosed = true
+            state.pendingFirstSave = nil
             if let pending = state.pending {
                 state.pending = nil
                 state.cancelPriorityID = pending.requestID
@@ -301,6 +450,7 @@ final class WatchControlMailbox: Sendable {
         state.withLock { state in
             state.stopped = true
             state.pending = nil
+            state.pendingFirstSave = nil
             if let active = state.activeRequestID {
                 state.cancelPriorityID = active
                 state.cancellationDelivered = false
@@ -372,14 +522,18 @@ final class WatchControlReader {
     let mailbox: WatchControlMailbox
     private let source: DispatchSourceRead
 
-    init(fileDescriptor: Int32 = STDIN_FILENO, scope: NativeWatchScope) throws {
+    init(fileDescriptor: Int32 = STDIN_FILENO, scope: NativeWatchScope,
+         firstSaveScope: OwnedFirstSaveScope? = nil,
+         allowFirstSaveInstall: Bool = false,
+         firstSaveOnly: Bool = false) throws {
         guard safeNativeWatchScope(scope) else { throw NativeFailure("watch control scope invalid") }
         let originalFlags = fcntl(fileDescriptor, F_GETFL)
         guard originalFlags >= 0,
               fcntl(fileDescriptor, F_SETFL, originalFlags | O_NONBLOCK) == 0 else {
             throw NativeFailure("cannot initialize nonblocking watch control input")
         }
-        let mailbox = WatchControlMailbox(scope: scope)
+        let mailbox = WatchControlMailbox(scope: scope, firstSaveScope: firstSaveScope,
+            allowFirstSaveInstall: allowFirstSaveInstall)
         let lineBuffer = NativeWatchControlLineBuffer()
         let queue = DispatchQueue(label: "cu.source.watch-control", qos: .userInitiated)
         let source = DispatchSource.makeReadSource(fileDescriptor: fileDescriptor, queue: queue)
@@ -390,7 +544,7 @@ final class WatchControlReader {
         // MainActor isolation; only the locked mailbox crosses the boundary.
         source.setEventHandler { @Sendable [weak source] in
             let shouldStop = readWatchControl(fileDescriptor: fileDescriptor, expected: scope,
-                mailbox: mailbox, lineBuffer: lineBuffer)
+                mailbox: mailbox, lineBuffer: lineBuffer, firstSaveOnly: firstSaveOnly)
             if shouldStop { source?.cancel() }
         }
         source.setCancelHandler { @Sendable in
@@ -406,7 +560,8 @@ final class WatchControlReader {
 }
 
 private func readWatchControl(fileDescriptor: Int32, expected: NativeWatchScope,
-                              mailbox: WatchControlMailbox, lineBuffer: NativeWatchControlLineBuffer) -> Bool {
+                              mailbox: WatchControlMailbox, lineBuffer: NativeWatchControlLineBuffer,
+                              firstSaveOnly: Bool) -> Bool {
     guard !mailbox.isStopped else { return true }
     var bytes = [UInt8](repeating: 0, count: 4096)
     while true {
@@ -417,7 +572,11 @@ private func readWatchControl(fileDescriptor: Int32, expected: NativeWatchScope,
                 switch line {
                 case .record(let data):
                     do {
-                        let control = try decodeNativeWatchControl(data, expected: expected)
+                        let firstSaveState = mailbox.firstSaveDecodeState()
+                        let control = try decodeNativeWatchControl(data, expected: expected,
+                            expectedFirstSaveScope: firstSaveState.scope,
+                            allowFirstSaveInstall: firstSaveState.allowInstall,
+                            firstSaveOnly: firstSaveOnly)
                         if case .failed(let code) = mailbox.offer(control) {
                             mailbox.failInput(code)
                             return true

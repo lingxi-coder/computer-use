@@ -333,7 +333,12 @@ fn snapshot_with_ax_enabled(
             columns_complete: true,
             columns,
         }],
+        modal_context: None,
+        modal_completion_context: None,
+        modal_parent_activation_context: None,
+        row_revisit: None,
         owned_document_evidence: None,
+        owned_untitled_document_evidence: None,
     }
 }
 
@@ -377,6 +382,7 @@ fn scoped_snapshot(sequence: u64, observed_ms: u64, selected: Option<bool>) -> S
         })
         .collect();
     read.table_scope_search = Some(TableScopeSearch {
+        row_popup_edit: None,
         requested_scope: scope.clone(),
         process_id: read.app.pid,
         window_id: read
@@ -594,6 +600,9 @@ fn row_goal() -> GoalSpec {
             account: None,
         },
         allowed_scope: None,
+        allowed_row_edit_scope: None,
+        allowed_modal_scope: None,
+        allowed_owned_document_scope: None,
         scoped_revisit: None,
         scoped_commit: None,
         target: target.clone(),

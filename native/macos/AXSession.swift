@@ -10,6 +10,7 @@ struct AXSessionRead: Sendable {
     let tree_revision: UInt64
     let observer_revision: UInt64
     let observer_root_available: Bool
+    let clock_pair_valid: Bool
     var observer_available: Bool { observer_root_available }
     let observer_reason: String?
     let started_unix_ms: UInt64
@@ -17,6 +18,7 @@ struct AXSessionRead: Sendable {
     let identity_boundary: SourceIdentityBoundary?
     let owned_document_identity_boundary: SourceIdentityBoundary?
     let owned_document_evidence: OwnedDocumentReceiverEvidence?
+    let owned_untitled_document_evidence: OwnedUntitledDocumentReceiverEvidence?
     let backgroundWindowContext: BackgroundAXWindowContext?
     /// Reader-local actual-CF continuity for the first capture baseline only.
     /// This is never serialized and does not grant input or general authority.
@@ -27,18 +29,22 @@ struct AXSessionRead: Sendable {
          finished_unix_ms: UInt64, identity_boundary: SourceIdentityBoundary? = nil,
          owned_document_identity_boundary: SourceIdentityBoundary? = nil,
          owned_document_evidence: OwnedDocumentReceiverEvidence? = nil,
+         owned_untitled_document_evidence: OwnedUntitledDocumentReceiverEvidence? = nil,
          captureRootContinuous: Bool? = nil,
-         backgroundWindowContext: BackgroundAXWindowContext? = nil) {
+         backgroundWindowContext: BackgroundAXWindowContext? = nil,
+         clock_pair_valid: Bool = true) {
         self.read = read
         self.tree_revision = tree_revision
         self.observer_revision = observer_revision
         self.observer_root_available = observer_available
         self.observer_reason = observer_reason
+        self.clock_pair_valid = clock_pair_valid
         self.started_unix_ms = started_unix_ms
         self.finished_unix_ms = finished_unix_ms
         self.identity_boundary = identity_boundary
         self.owned_document_identity_boundary = owned_document_identity_boundary
         self.owned_document_evidence = owned_document_evidence
+        self.owned_untitled_document_evidence = owned_untitled_document_evidence
         self.backgroundWindowContext = backgroundWindowContext
         self.captureRootContinuous = captureRootContinuous
     }
@@ -58,17 +64,36 @@ func validBackgroundAXActionNames(_ names: [String]) -> Bool {
 private func closedRead(app: AppIdentity, reason: String) -> AXSessionRead {
     var structure = Structure(app: app)
     structure.incomplete_reason = reason
-    let now = uptimeNs()
-    let wall = unixMilliseconds()
+    let clock = boundedNativeClockPair()
+    let now = clock?.uptimeNs ?? 0
+    let wall = clock?.unixMs ?? 0
     return AXSessionRead(read: StructureRead(structure: structure, started: now, finished: now, secureFrames: [],
                                             privacyRejection: .readUnavailable),
                          tree_revision: 0, observer_revision: 0, observer_available: false,
-                         observer_reason: reason, started_unix_ms: wall, finished_unix_ms: wall)
+                         observer_reason: reason, started_unix_ms: wall, finished_unix_ms: wall,
+                         clock_pair_valid: clock != nil)
+}
+
+// AXVisiblePrivacy walks a bounded tree recursively (request.depthLimit <= 12).
+// In debug builds its captured local state is large enough that the platform's
+// default ~512 KiB NSThread stack can exhaust during an AX RPC. Keep the worker
+// reserve fixed and bounded without reducing the census or privacy limits.
+let axSessionWorkerStackSize = 2 * 1024 * 1024
+
+func configureAXSessionWorkerStack(_ thread: Thread) {
+    thread.stackSize = axSessionWorkerStackSize
 }
 
 private struct AXReadCommand: Sendable {
     let frontmostPID: UInt32?
     let ownedDocumentScope: OwnedDocumentReadScope?
+    let ownedUntitledDocumentScope: OwnedUntitledDocumentReadScope?
+    let ownedFirstSaveScope: OwnedFirstSaveScope?
+    let ownedFirstSaveStage: OwnedFirstSaveStage?
+    let ownedFirstSaveSourceSessionID: String?
+    let ownedFirstSaveAdmissionWindowID: String?
+    let ownedFirstSaveAdmissionIdentityBoundary: SourceIdentityBoundary?
+    let ownedFirstSaveSavedDocument: Bool
     let backgroundAXOnly: Bool
     let reply: CheckedContinuation<AXSessionRead, Never>
 }
@@ -144,20 +169,29 @@ actor AXSession {
     private var closeWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(app: AppIdentity, request: NativeRequest,
-         ownedDocumentRegistration: OwnedDocumentReceiverRegistration? = nil) {
+         ownedDocumentRegistration: OwnedDocumentReceiverRegistration? = nil,
+         ownedUntitledLaunchScope: OwnedDocumentUntitledLaunchScope? = nil) {
         self.app = app
         let mailbox = AXMailbox(app: app)
         self.mailbox = mailbox
         let expectedProcess = ProcessStamp.read(pid: app.pid)
         let thread = Thread {
             let worker = AXSessionWorker(app: app, request: request, expectedProcess: expectedProcess,
-                ownedDocumentRegistration: ownedDocumentRegistration)
+                ownedDocumentRegistration: ownedDocumentRegistration,
+                ownedUntitledLaunchScope: ownedUntitledLaunchScope)
             while true {
                 switch mailbox.next() {
                 case .read(let command):
                     let result = autoreleasepool {
                         worker.read(frontmostPID: command.frontmostPID,
                             ownedDocumentScope: command.ownedDocumentScope,
+                            ownedUntitledDocumentScope: command.ownedUntitledDocumentScope,
+                            ownedFirstSaveScope: command.ownedFirstSaveScope,
+                            ownedFirstSaveStage: command.ownedFirstSaveStage,
+                            ownedFirstSaveSourceSessionID: command.ownedFirstSaveSourceSessionID,
+                            ownedFirstSaveAdmissionWindowID: command.ownedFirstSaveAdmissionWindowID,
+                            ownedFirstSaveAdmissionIdentityBoundary: command.ownedFirstSaveAdmissionIdentityBoundary,
+                            ownedFirstSaveSavedDocument: command.ownedFirstSaveSavedDocument,
                             backgroundAXOnly: command.backgroundAXOnly)
                     }
                     command.reply.resume(returning: result)
@@ -172,14 +206,29 @@ actor AXSession {
         }
         thread.name = "cu.source.ax-session"
         thread.qualityOfService = .userInitiated
+        configureAXSessionWorkerStack(thread)
         thread.start()
     }
 
-    func read(frontmostPID: UInt32?, ownedDocumentScope: OwnedDocumentReadScope? = nil) async -> AXSessionRead {
+    func read(frontmostPID: UInt32?, ownedDocumentScope: OwnedDocumentReadScope? = nil,
+              ownedUntitledDocumentScope: OwnedUntitledDocumentReadScope? = nil,
+              ownedFirstSaveScope: OwnedFirstSaveScope? = nil,
+              ownedFirstSaveStage: OwnedFirstSaveStage? = nil,
+              ownedFirstSaveSourceSessionID: String? = nil,
+              ownedFirstSaveAdmissionWindowID: String? = nil,
+              ownedFirstSaveAdmissionIdentityBoundary: SourceIdentityBoundary? = nil,
+              ownedFirstSaveSavedDocument: Bool = false) async -> AXSessionRead {
         guard !closing else { return closedRead(app: app, reason: "AX session closed") }
         return await withCheckedContinuation { reply in
             if !mailbox.enqueue(AXReadCommand(frontmostPID: frontmostPID,
                                                ownedDocumentScope: ownedDocumentScope,
+                                               ownedUntitledDocumentScope: ownedUntitledDocumentScope,
+                                               ownedFirstSaveScope: ownedFirstSaveScope,
+                                               ownedFirstSaveStage: ownedFirstSaveStage,
+                                               ownedFirstSaveSourceSessionID: ownedFirstSaveSourceSessionID,
+                                               ownedFirstSaveAdmissionWindowID: ownedFirstSaveAdmissionWindowID,
+                                               ownedFirstSaveAdmissionIdentityBoundary: ownedFirstSaveAdmissionIdentityBoundary,
+                                               ownedFirstSaveSavedDocument: ownedFirstSaveSavedDocument,
                                                backgroundAXOnly: false, reply: reply)) {
                 reply.resume(returning: closedRead(app: app, reason: "AX session request queue full or closed"))
             }
@@ -190,6 +239,12 @@ actor AXSession {
         guard !closing else { return closedRead(app: app, reason: "AX session closed") }
         return await withCheckedContinuation { reply in
             if !mailbox.enqueue(AXReadCommand(frontmostPID: nil, ownedDocumentScope: nil,
+                                               ownedUntitledDocumentScope: nil,
+                                               ownedFirstSaveScope: nil, ownedFirstSaveStage: nil,
+                                               ownedFirstSaveSourceSessionID: nil,
+                                               ownedFirstSaveAdmissionWindowID: nil,
+                                               ownedFirstSaveAdmissionIdentityBoundary: nil,
+                                               ownedFirstSaveSavedDocument: false,
                                                backgroundAXOnly: true, reply: reply)) {
                 reply.resume(returning: closedRead(app: app, reason: "AX session request queue full or closed"))
             }
@@ -540,7 +595,8 @@ struct ProcessStamp: Equatable, Sendable {
 func finishAXSessionStructureRead(_ read: StructureRead, finishedNs: UInt64) -> StructureRead {
     StructureRead(structure: read.structure, started: read.started, finished: finishedNs,
                   secureFrames: read.secureFrames, visiblePrivacy: read.visiblePrivacy,
-                  privacyRejection: read.privacyRejection)
+                  privacyRejection: read.privacyRejection,
+                  modalScopedReadEligible: read.modalScopedReadEligible)
 }
 
 struct AXWindowContext: Equatable, Sendable {
@@ -555,6 +611,81 @@ struct AXWindowContext: Equatable, Sendable {
 func axPostReadContextMatches(expectedProcess: ProcessStamp, actualProcess: ProcessStamp?,
                               before: [AXWindowContext], after: [AXWindowContext]) -> Bool {
     actualProcess == expectedProcess && before == after
+}
+
+struct ScopedWindowCreatedRetryBaseline {
+    let selectedRoot: MenuRetainedToken
+    let rootProof: AXRootWindowProof
+}
+
+func scopedWindowCreatedRetryBaseline(hasScopedTableRequest: Bool,
+                                      selectedRoot: MenuRetainedToken?,
+                                      rootProof: AXRootWindowProof?) -> ScopedWindowCreatedRetryBaseline? {
+    guard hasScopedTableRequest, let selectedRoot, let rootProof else { return nil }
+    return ScopedWindowCreatedRetryBaseline(selectedRoot: selectedRoot, rootProof: rootProof)
+}
+
+func isScopedWindowCreatedAuxiliaryCandidate(hasScopedTableRequest: Bool,
+                                             isRowPopupRequest: Bool,
+                                             selectedRoot: MenuRetainedToken?,
+                                             callbackElement: CFTypeRef) -> Bool {
+    guard hasScopedTableRequest, !isRowPopupRequest, let selectedRoot else { return false }
+    return !selectedRoot.matches(callbackElement)
+}
+
+func shouldRetryScopedWindowCreatedRead(hasScopedTableRequest: Bool,
+                                        hasRetainedSelectedRoot: Bool,
+                                        windowCreatedPending: Bool,
+                                        alreadyRetried: Bool,
+                                        rejection: ReadPrivacyRejection?) -> Bool {
+    guard hasScopedTableRequest, hasRetainedSelectedRoot,
+          windowCreatedPending, !alreadyRetried else { return false }
+    switch rejection {
+    case .some(.scopeBoundaryChanged), .some(.rootContinuityChanged), .some(.notificationDuringRead):
+        return true
+    default:
+        return false
+    }
+}
+
+func scopedWindowCreatedRootRevalidationAccepts(previous: ScopedWindowCreatedRetryBaseline?,
+                                                currentRoot: MenuRetainedToken?,
+                                                currentContext: WindowContext?,
+                                                sameReadScopedPrivacyEligible: Bool) -> Bool {
+    guard sameReadScopedPrivacyEligible, let previous, let currentRoot,
+          let currentProof = AXRootWindowProof(currentContext),
+          previous.rootProof == currentProof else { return false }
+    return previous.selectedRoot.matches(currentRoot.element)
+}
+
+func scopedNativeWindowInventoryMatchesAuditedAuxiliaries(
+    selectedWindowID: String,
+    selectedWindowFrame: Rect,
+    processID: UInt32,
+    nativeWindows: [AXWindowContext],
+    auditedAuxiliaries: [VisiblePrivacyAuxiliaryFingerprint]
+) -> Bool {
+    guard selectedWindowID.hasPrefix("window-"),
+          let selectedID = UInt32(selectedWindowID.dropFirst("window-".count)), selectedID > 0,
+          processID > 0,
+          !nativeWindows.isEmpty, nativeWindows.count <= 32,
+          auditedAuxiliaries.count <= 1,
+          Set(nativeWindows.map(\.id)).count == nativeWindows.count,
+          let selected = nativeWindows.filter({ $0.id == selectedID }).first,
+          selected.frame == selectedWindowFrame else { return false }
+    let extras = nativeWindows.filter { $0.id != selectedID }
+    guard extras.count == auditedAuxiliaries.count else { return false }
+    for auxiliary in auditedAuxiliaries {
+        guard auxiliary.processID == processID,
+              auxiliary.cgWindowID > 0,
+              auxiliary.windowID == "window-\(auxiliary.cgWindowID)",
+              auxiliary.role == kAXWindowRole,
+              auxiliary.subrole == "AXDialog",
+              !auxiliary.modal, !auxiliary.focused,
+              let match = extras.filter({ $0.id == auxiliary.cgWindowID }).first,
+              match.frame == auxiliary.frame else { return false }
+    }
+    return true
 }
 
 struct TreeContext: Equatable {
@@ -923,6 +1054,17 @@ private struct OwnedDocumentScopeAXNode {
     let children: OwnedDocumentAXElementArrayRead
 }
 
+private struct OwnedFirstSavePanelAXNode {
+    let element: MenuRetainedToken
+    let parent: MenuRetainedToken?
+    let children: [MenuRetainedToken]
+    let role: String
+    let subrole: String?
+    let identifier: String?
+    let label: String?
+    let frame: Rect
+}
+
 private func canonicalOwnedDocumentPath(_ path: String) -> String? {
     var buffer = [CChar](repeating: 0, count: 4 * 1024)
     let resolved = path.withCString { realpath($0, &buffer) }
@@ -964,6 +1106,8 @@ private final class AXSessionWorker {
     let request: NativeRequest
     let registry: AXIdentityRegistry
     let menuRegistry = MenuAnchorRegistry()
+    private let rowPopupRegistry: RowPopupAnchorRegistry?
+    private let modalRegistry: ModalScopeRegistry?
     private lazy var focusReader = FocusContextReader(sessionID: menuRegistry.sessionID)
     private lazy var windowReader = WindowContextReader(sessionID: menuRegistry.sessionID)
     let application: AXUIElement
@@ -979,6 +1123,8 @@ private final class AXSessionWorker {
     var previousProcess: ProcessStamp?
     let boundProcess: ProcessStamp?
     let ownedDocumentRegistration: OwnedDocumentReceiverRegistration?
+    let ownedUntitledLaunchScope: OwnedDocumentUntitledLaunchScope?
+    private var activeOwnedFirstSaveScope: OwnedFirstSaveScope?
     private var ownedObserverRegistrations: [OwnedDocumentObserverRegistrationRead] = []
     var previousWindows: [AXWindowContext]?
     var previousFrontmost: UInt32?
@@ -989,6 +1135,12 @@ private final class AXSessionWorker {
     var previousSelectedRoot: MenuRetainedToken?
     private var captureRootBaseline: MenuRetainedToken?
     private var captureRootReplacementLatched = false
+    private var scopedWindowCreatedRetryRequested = false
+    private var scopedWindowCreatedRevalidationInProgress = false
+    // Kept only across the single fresh reread after a scoped WindowCreated
+    // race. This is a private CF-root comparison token, not a restored AX
+    // registry, observer generation, or execution authority.
+    private var scopedWindowCreatedExpectedBaseline: ScopedWindowCreatedRetryBaseline?
     private lazy var backgroundWindowReader: BackgroundWindowContextReader? = {
         guard let target = request.background_target, let process = boundProcess,
               let watchScope = request.watchScope else { return nil }
@@ -1005,6 +1157,9 @@ private final class AXSessionWorker {
     private var traversalActive = false
     private var localNotificationDuringRead = false
     private var globalNotificationDuringRead = false
+    private var rowPopupExpectedNotificationsDuringRead: UInt64 = 0
+    private var rowPopupSafeTransitionDuringRead = false
+    private var readInProgress = false
     var registrationFailed = false
     var continuityVerified = false
     private var hasWrittenRequiredRegistrationFailureDiagnostic = false
@@ -1016,10 +1171,17 @@ private final class AXSessionWorker {
     }
 
     init(app: AppIdentity, request: NativeRequest, expectedProcess: ProcessStamp?,
-         ownedDocumentRegistration: OwnedDocumentReceiverRegistration?) {
+         ownedDocumentRegistration: OwnedDocumentReceiverRegistration?,
+         ownedUntitledLaunchScope: OwnedDocumentUntitledLaunchScope?) {
         self.app = app; self.request = request
         boundProcess = expectedProcess
         self.ownedDocumentRegistration = ownedDocumentRegistration
+        self.ownedUntitledLaunchScope = ownedUntitledLaunchScope
+        self.activeOwnedFirstSaveScope = request.owned_first_save_scope
+        rowPopupRegistry = request.row_popup_scope == nil ? nil
+            : request.watch_id.map { RowPopupAnchorRegistry(sessionID: $0) }
+        modalRegistry = request.modal_scope == nil ? nil
+            : request.watchScope.map { ModalScopeRegistry(sessionID: $0.watchID, sessionEpoch: $0.sessionEpoch) }
         registry = AXIdentityRegistry(capacity: request.nodeLimit)
         application = AXUIElementCreateApplication(pid_t(app.pid))
         let globalTimeout = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.04)
@@ -1038,16 +1200,56 @@ private final class AXSessionWorker {
         }
         observerRevision += 1
         menuRegistry.notified(element: element, name: notification)
+        rowPopupRegistry?.notified(element: element, name: notification)
+        modalRegistry?.notified(element: element, name: notification, application: application)
+        if request.modal_scope != nil, CFEqual(application, element),
+           [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification,
+            kAXLayoutChangedNotification, kAXMenuOpenedNotification,
+            kAXMenuClosedNotification, kAXSheetCreatedNotification].contains(notification) {
+            if readInProgress { localNotificationDuringRead = true }
+            return
+        }
+        if request.row_popup_scope != nil, CFEqual(application, element),
+           [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification,
+            kAXLayoutChangedNotification, kAXMenuOpenedNotification,
+            kAXMenuClosedNotification].contains(notification) {
+            // These app-root notifications can accompany opening/closing the
+            // one fixed LIST-04 popup. They carry no authority; the following
+            // read must still rebind the exact table, popup, menu and window.
+            if readInProgress {
+                rowPopupExpectedNotificationsDuringRead += 1
+                rowPopupSafeTransitionDuringRead = true
+                localNotificationDuringRead = true
+            }
+            return
+        }
         if notification == kAXWindowCreatedNotification {
-            // This is an application-root event. Keep the modal/window
-            // diagnostic, then fail closed at global scope.
+            // A table-scoped read may observe ScreenCaptureKit's auxiliary
+            // window while this exact main AX root is already pinned by a
+            // same-read visible-privacy certificate. Keep the event pending
+            // for one fresh scoped reread; that reread must re-prove the same
+            // main CF root and fully audit every current auxiliary window.
+            let selectedRootBaseline = scopedWindowCreatedExpectedBaseline
+                ?? scopedWindowCreatedRetryBaseline(
+                    hasScopedTableRequest: request.table_scope != nil && request.row_popup_scope == nil,
+                    selectedRoot: previousSelectedRoot, rootProof: previousRootProof)
+            let callbackIsAuxiliaryCandidate = isScopedWindowCreatedAuxiliaryCandidate(
+                hasScopedTableRequest: request.table_scope != nil,
+                isRowPopupRequest: request.row_popup_scope != nil,
+                selectedRoot: selectedRootBaseline?.selectedRoot,
+                callbackElement: element)
             if privateAXDiagnosticCount < 8, pendingWindowCreatedDiagnostics.count < 8 {
                 privateAXDiagnosticCount += 1
                 pendingWindowCreatedDiagnostics.append(PendingWindowCreatedDiagnostic(
                     callbackElement: MenuRetainedToken(element),
-                    previousSelectedRoot: previousSelectedRoot,
+                    previousSelectedRoot: selectedRootBaseline?.selectedRoot,
                     registryGeneration: registry.generation,
                     observerRevision: observerRevision))
+            }
+            if callbackIsAuxiliaryCandidate, selectedRootBaseline != nil {
+                scopedWindowCreatedRetryRequested = true
+                if traversalActive { localNotificationDuringRead = true }
+                return
             }
             markGlobalUncertainty("application window inventory notification")
             return
@@ -1118,6 +1320,8 @@ private final class AXSessionWorker {
 
     func invalidate() {
         registry.invalidate()
+        rowPopupRegistry?.invalidate()
+        modalRegistry?.invalidate()
         treeRevision += 1
         previousTree = nil; previousContent = nil; previousLayer = nil
         previousRootProof = nil; previousSelectedRoot = nil
@@ -1351,6 +1555,1606 @@ private final class AXSessionWorker {
         }
     }
 
+    private func readOwnedUntitledDocumentScopeOnly(
+        scope: OwnedUntitledDocumentReadScope,
+        launchScope: OwnedDocumentUntitledLaunchScope,
+        frontmostPID: UInt32?,
+        firstSaveScope: OwnedFirstSaveScope?,
+        firstSaveStage: OwnedFirstSaveStage?,
+        firstSaveSourceSessionID: String?,
+        firstSaveAdmissionWindowID: String?,
+        firstSaveAdmissionIdentityBoundary: SourceIdentityBoundary?,
+        wallStarted: UInt64,
+        start: UInt64
+    ) -> AXSessionRead {
+        func finish(evidence: OwnedUntitledDocumentReceiverEvidence?, observerAvailable: Bool,
+                    observerReason: String?, firstSaveProof: OwnedFirstSaveSourceProof? = nil) -> AXSessionRead {
+            continuityVerified = false
+            let clock = boundedNativeClockPair().flatMap {
+                $0.uptimeNs >= start && $0.unixMs >= wallStarted ? $0 : nil
+            }
+            let finishedMS = clock?.unixMs ?? wallStarted
+            var finalEvidence = evidence
+            if let evidence {
+                let actualBoundary = registry.ownedScopeIdentityBoundary(complete: evidence.scope_complete)
+                let expectedProvenance = scope.provenance(identityBoundary: actualBoundary,
+                    readStartedMS: wallStarted, readFinishedMS: finishedMS)
+                if actualBoundary != evidence.provenance.identityBoundary
+                    || expectedProvenance != evidence.provenance
+                    || finishedMS >= evidence.provenance.validUntilMS
+                    || (try? launchScope.verifyCurrentIdentityAndAbsence()) == nil {
+                    registry.invalidateCurrentReadObjects()
+                    finalEvidence = nil
+                }
+            }
+            if clock == nil {
+                finalEvidence = nil
+            }
+            var structure = Structure(app: app)
+            structure.complete = false
+            let firstSaveMode = firstSaveScope != nil
+            structure.incomplete_reason = firstSaveMode
+                ? ownedFirstSaveNoGenericStructureReason
+                : "generic AX Structure was not observed in untitled-document mode"
+            structure.owned_document_evidence = nil
+            structure.owned_untitled_document_evidence = firstSaveMode ? nil : finalEvidence
+            structure.owned_first_save_source_proof = finalEvidence == nil ? nil : firstSaveProof
+            let finishedNs = clock?.uptimeNs ?? start
+            return AXSessionRead(read: StructureRead(structure: structure, started: start,
+                finished: finishedNs, secureFrames: [], privacyRejection: .readUnavailable),
+                tree_revision: treeRevision, observer_revision: observerRevision,
+                observer_available: observerAvailable, observer_reason: observerReason,
+                started_unix_ms: wallStarted, finished_unix_ms: finishedMS,
+                identity_boundary: nil, owned_document_identity_boundary: nil,
+                owned_document_evidence: nil,
+                owned_untitled_document_evidence: firstSaveMode ? nil : finalEvidence,
+                clock_pair_valid: clock != nil)
+        }
+
+        func fail(_ reason: String, resetGlobal: Bool = false) -> AXSessionRead {
+            let globalReset = resetGlobal || dirty || registrationFailed || !observerRootAvailable
+            if globalReset { invalidate() }
+            else { registry.invalidateCurrentReadObjects() }
+            return finish(evidence: nil, observerAvailable: !globalReset && observerRootAvailable,
+                          observerReason: reason)
+        }
+
+        let (twoSecondBound, twoSecondBoundOverflow) = scope.observedMS.addingReportingOverflow(2_000)
+        let firstSaveRouteIsValid: Bool
+        if let firstSaveScope {
+            if let activeOwnedFirstSaveScope {
+                firstSaveRouteIsValid = activeOwnedFirstSaveScope == firstSaveScope
+                    && firstSaveStage != nil
+                    && validOpaqueNativeID(firstSaveSourceSessionID ?? "")
+                    && firstSaveAdmissionWindowID == nil
+                    && firstSaveAdmissionIdentityBoundary == nil
+            } else {
+                let currentBoundary = registry.ownedScopeIdentityBoundary(complete: true)
+                firstSaveRouteIsValid = request.owned_first_save_scope == nil
+                    && firstSaveStage == .editReceiver
+                    && firstSaveSourceSessionID.map(validOpaqueNativeID) == true
+                    && firstSaveAdmissionWindowID == firstSaveScope.owner_window_id
+                    && firstSaveAdmissionIdentityBoundary != nil
+                    && currentBoundary == firstSaveAdmissionIdentityBoundary
+                    && firstSaveScope.valid
+                    && firstSaveScope.owner_process.matches(OwnedDocumentProcessIdentity(
+                        pid: launchScope.pid, startSeconds: launchScope.process.seconds,
+                        startMicros: launchScope.process.micros))
+                    && firstSaveScope.task_id == launchScope.taskID
+                    && firstSaveScope.untitled_registration_id == launchScope.registrationID
+                    && firstSaveScope.session_epoch == request.session_epoch
+            }
+        } else {
+            firstSaveRouteIsValid = firstSaveStage == nil && firstSaveSourceSessionID == nil
+                && firstSaveAdmissionWindowID == nil && firstSaveAdmissionIdentityBoundary == nil
+                && (request.owned_first_save_scope != nil || activeOwnedFirstSaveScope == nil)
+        }
+        guard request.command == "observe" || request.command == "watch",
+              request.bundle_id == launchScope.bundleID, request.pid == launchScope.pid,
+              app.bundle_id == launchScope.bundleID, app.pid == launchScope.pid,
+              launchScope.targetFileAbsent, ownedDocumentRegistration == nil,
+              request.text_policy == nil, request.table_scope == nil,
+              request.row_popup_scope == nil, request.row_revisit_scope == nil,
+              request.modal_scope == nil, request.modal_parent_window_id == nil,
+              request.background_target == nil, frontmostPID == app.pid,
+              firstSaveRouteIsValid,
+              boundProcess == launchScope.process,
+              scope.sourceSequence > 0, scope.observedMS > 0,
+              scope.observedMS <= wallStarted,
+              scope.validUntilMS > scope.observedMS,
+              !twoSecondBoundOverflow, scope.validUntilMS <= twoSecondBound,
+              scope.clockDomain == "native_unix_ms",
+              ownedUntitledValidReference(scope.snapshotID) else {
+            return fail("private untitled Source request or launch scope mismatch", resetGlobal: true)
+        }
+
+        if let firstSaveScope, activeOwnedFirstSaveScope == nil {
+            activeOwnedFirstSaveScope = firstSaveScope
+        }
+
+        do { try launchScope.verifyCurrentIdentityAndAbsence() }
+        catch { return fail("private untitled process or destination changed before AX read", resetGlobal: true) }
+        guard ProcessStamp.read(pid: app.pid) == launchScope.process else {
+            return fail("private untitled TextEdit process identity changed", resetGlobal: true)
+        }
+
+        let previousReadInProgress = readInProgress
+        let previousTraversalActive = traversalActive
+        let previousLocalNotification = localNotificationDuringRead
+        let previousGlobalNotification = globalNotificationDuringRead
+        readInProgress = true
+        traversalActive = true
+        localNotificationDuringRead = false
+        globalNotificationDuringRead = false
+        defer {
+            readInProgress = previousReadInProgress
+            traversalActive = previousTraversalActive
+            localNotificationDuringRead = previousLocalNotification
+            globalNotificationDuringRead = previousGlobalNotification
+        }
+
+        _ = CFRunLoopRunInMode(.defaultMode, 0, true)
+        if dirty { invalidate() }
+        observerReason = nil
+        registrationFailed = false
+        registry.beginRead()
+        ensureObserver()
+        let generationBefore = registry.generation
+        let revisionBefore = observerRevision
+        let watchGenerationBefore = observerWatchGeneration
+        let observerAvailableBefore = observerRootAvailable
+        guard observerAvailableBefore else {
+            return fail("untitled observer application coverage unavailable", resetGlobal: true)
+        }
+
+        func pid(_ token: MenuRetainedToken?) -> UInt32? {
+            guard let token else { return nil }
+            var value: pid_t = 0
+            guard AXUIElementGetPid(unsafeDowncast(token.element, to: AXUIElement.self), &value) == .success,
+                  value > 0 else { return nil }
+            return UInt32(value)
+        }
+
+        func executablePath(_ pid: UInt32) -> String? {
+            guard pid > 0, pid <= UInt32(Int32.max) else { return nil }
+            var buffer = [CChar](repeating: 0, count: 4 * 1024)
+            let count = buffer.withUnsafeMutableBufferPointer {
+                proc_pidpath(pid_t(pid), $0.baseAddress, UInt32($0.count))
+            }
+            guard count > 0 else { return nil }
+            let end = buffer.firstIndex(of: 0) ?? buffer.endIndex
+            return String(bytes: buffer[..<end].map { UInt8(bitPattern: $0) }, encoding: .utf8)
+        }
+
+        func sameRead<Value: Equatable>(_ before: OwnedDocumentAXRead<Value>,
+                                       _ after: OwnedDocumentAXRead<Value>) -> Bool {
+            before.timely && after.timely
+                && before.value == after.value
+                && before.observation.status == after.observation.status
+                && before.observation.code == after.observation.code
+                && before.cfTypeID == after.cfTypeID
+        }
+
+        func noChildren(_ read: OwnedDocumentAXElementArrayRead) -> Bool {
+            read.observation.status == .noValue
+                && read.observation.code == AXError.noValue.rawValue
+                && read.elements.isEmpty && !read.returnedLate
+        }
+
+        func actionTargetForReceiver(
+            receiver: MenuRetainedToken,
+            receiverRef: String,
+            receiverFrame: Rect,
+            windowID: String,
+            windowRoot: MenuRetainedToken
+        ) -> OwnedFirstSaveActionTargetEvidence? {
+            guard let index = censusIndex(receiver),
+                  censusNodes.indices.contains(index),
+                  let parent = censusNodes[index].parent,
+                  let parentIndex = censusIndex(parent),
+                  censusNodes.indices.contains(parentIndex) else { return nil }
+            let parentNode = censusNodes[parentIndex]
+            guard parentNode.children.complete, !parentNode.children.truncated,
+                  !parentNode.children.elements.isEmpty,
+                  parentNode.children.elements.count <= 128,
+                  let parentRole = parentNode.role.value,
+                  let parentPID = pid(parent), parentPID == launchScope.pid else { return nil }
+            let parentAX = unsafeDowncast(parent.element, to: AXUIElement.self)
+            let parentFrameRead = ax.frame(parentAX)
+            guard parentFrameRead.timely, let parentFrame = parentFrameRead.value,
+                  let parentRef = identity(parentAX, role: parentRole, subrole: parentNode.subrole.value,
+                      frame: parentFrame, window: windowID, ownerWindowRoot: windowRoot) else { return nil }
+
+            var children: [OwnedFirstSaveTargetChild] = []
+            var targetIndex: Int?
+            for (childIndex, child) in parentNode.children.elements.enumerated() {
+                guard let childCensusIndex = censusIndex(child),
+                      censusNodes.indices.contains(childCensusIndex),
+                      censusNodes[childCensusIndex].parent?.matches(parent.element) == true,
+                      let role = censusNodes[childCensusIndex].role.value else { return nil }
+                let childFrame: Rect
+                if child.matches(receiver.element) {
+                    childFrame = receiverFrame
+                    targetIndex = childIndex
+                } else {
+                    let frameRead = ax.frame(unsafeDowncast(child.element, to: AXUIElement.self))
+                    guard frameRead.timely, let frame = frameRead.value else { return nil }
+                    childFrame = frame
+                }
+                let childRef = identity(unsafeDowncast(child.element, to: AXUIElement.self),
+                    role: role, subrole: censusNodes[childCensusIndex].subrole.value, frame: childFrame,
+                    window: windowID, ownerWindowRoot: windowRoot)
+                guard let childRef, ownedUntitledValidReference(childRef) else { return nil }
+                children.append(OwnedFirstSaveTargetChild(object_ref: childRef, role: role,
+                    identifier: nil, label: nil, frame: childFrame))
+            }
+            guard let targetIndex, children.indices.contains(targetIndex),
+                  children[targetIndex].object_ref == receiverRef,
+                  children.filter({ $0.role == kAXTextAreaRole && $0.frame == receiverFrame }).count == 1,
+                  targetIndex <= Int(UInt8.max), ownedUntitledValidReference(parentRef) else { return nil }
+            return OwnedFirstSaveActionTargetEvidence(object_ref: receiverRef,
+                parent_object_ref: parentRef, containing_window_id: windowID,
+                parent_role: parentRole, role: .textReceiver, identifier: nil, label: nil,
+                frame: receiverFrame, parent_children: children,
+                target_child_index: UInt8(targetIndex), parent_census_complete: true,
+                enabled: true, secure: false, value_settable: true, press_action: false)
+        }
+
+        func currentMenuActionTarget(labelCandidates: Set<String>,
+                                     windowID: String,
+                                     windowRoot: MenuRetainedToken,
+                                     stage: OwnedFirstSaveStage) -> OwnedFirstSaveActionTargetEvidence? {
+            guard stage == .openSavePanel else { return nil }
+            let menuBarRead = ax.axElement(application, attribute: kAXMenuBarAttribute)
+            guard menuBarRead.timely, let menuBarToken = menuBarRead.value else { return nil }
+            let menuBar = unsafeDowncast(menuBarToken.element, to: AXUIElement.self)
+            let barRole = ax.string(menuBar, attribute: kAXRoleAttribute)
+            let topItems = ax.elements(menuBar, attribute: kAXChildrenAttribute, maximum: 64)
+            guard barRole.timely, barRole.value == kAXMenuBarRole, topItems.complete,
+                  let fileItem = topItems.elements.first(where: { token in
+                      let item = unsafeDowncast(token.element, to: AXUIElement.self)
+                      let role = ax.string(item, attribute: kAXRoleAttribute)
+                      let title = ax.string(item, attribute: kAXTitleAttribute)
+                      return role.timely && role.value == kAXMenuItemRole
+                          && title.timely && title.value == "File"
+                  }) else { return nil }
+            let fileItemAX = unsafeDowncast(fileItem.element, to: AXUIElement.self)
+            let fileMenuRead = ax.elements(fileItemAX, attribute: kAXChildrenAttribute, maximum: 4)
+            guard fileMenuRead.complete, fileMenuRead.elements.count == 1,
+                  let fileMenuToken = fileMenuRead.elements.first else { return nil }
+            let fileMenu = unsafeDowncast(fileMenuToken.element, to: AXUIElement.self)
+            let menuRole = ax.string(fileMenu, attribute: kAXRoleAttribute)
+            let menuFrame = ax.frame(fileMenu)
+            guard menuRole.timely, menuRole.value == kAXMenuRole,
+                  menuFrame.timely, let menuFrameValue = menuFrame.value else { return nil }
+            let childrenRead = ax.elements(fileMenu, attribute: kAXChildrenAttribute, maximum: 64)
+            guard childrenRead.complete, !childrenRead.elements.isEmpty,
+                  childrenRead.elements.count <= 64 else { return nil }
+            var childFacts: [OwnedFirstSaveTargetChild] = []
+            var targetIndex: Int?
+            for (index, child) in childrenRead.elements.enumerated() {
+                let element = unsafeDowncast(child.element, to: AXUIElement.self)
+                let role = ax.string(element, attribute: kAXRoleAttribute)
+                let frame = ax.frame(element)
+                let title = ax.string(element, attribute: kAXTitleAttribute)
+                guard role.timely, let roleValue = role.value,
+                      frame.timely, let frameValue = frame.value,
+                      title.timely else { return nil }
+                let isTarget = roleValue == kAXMenuItemRole
+                    && title.value.map(labelCandidates.contains) == true
+                let childRef = identity(element, role: roleValue, subrole: nil, frame: frameValue,
+                    window: windowID, ownerWindowRoot: windowRoot)
+                guard let childRef, ownedUntitledValidReference(childRef) else { return nil }
+                if isTarget {
+                    guard targetIndex == nil, index <= Int(UInt8.max) else { return nil }
+                    targetIndex = index
+                }
+                childFacts.append(OwnedFirstSaveTargetChild(object_ref: childRef, role: roleValue,
+                    identifier: nil, label: isTarget ? title.value : nil, frame: frameValue))
+            }
+            guard let targetIndex, childFacts.indices.contains(targetIndex),
+                  childrenRead.elements.count == childFacts.count,
+                  childFacts.filter({ $0.role == kAXMenuItemRole
+                      && labelCandidates.contains($0.label ?? "") }).count == 1 else { return nil }
+            let targetToken = childrenRead.elements[targetIndex]
+            let targetAX = unsafeDowncast(targetToken.element, to: AXUIElement.self)
+            let enabled = ax.boolean(targetAX, attribute: kAXEnabledAttribute)
+            let childrenAfter = ax.elements(fileMenu, attribute: kAXChildrenAttribute, maximum: 64)
+            var rawActions: CFArray?
+            let actionsError = AXUIElementCopyActionNames(targetAX, &rawActions)
+            guard enabled.timely, enabled.value == true, actionsError == .success,
+                  let actions = rawActions as? [String], actions.count <= 32,
+                  Set(actions).count == actions.count,
+                  childrenAfter.complete, childrenAfter.elements.count == childrenRead.elements.count,
+                  zip(childrenAfter.elements, childrenRead.elements).allSatisfy({ $0.matches($1.element) }) else { return nil }
+            let parentRef = identity(fileMenu, role: kAXMenuRole, subrole: nil,
+                frame: menuFrameValue, window: windowID, ownerWindowRoot: windowRoot)
+            guard let parentRef else { return nil }
+            return OwnedFirstSaveActionTargetEvidence(object_ref: childFacts[targetIndex].object_ref,
+                parent_object_ref: parentRef, containing_window_id: windowID,
+                parent_role: kAXMenuRole, role: .saveAsMenuItem,
+                identifier: nil, label: childFacts[targetIndex].label,
+                frame: childFacts[targetIndex].frame, parent_children: childFacts,
+                target_child_index: UInt8(targetIndex), parent_census_complete: true,
+                enabled: true, secure: false, value_settable: false,
+                press_action: actions.contains(kAXPressAction as String))
+        }
+
+        let ax = OwnedDocumentAXReader(deadline: readDeadline, maximumArrayElements: request.nodeLimit)
+        let firstSaveFormatBefore = firstSaveScope == nil ? nil : currentPlainTextFormat()
+
+        let firstSaveValueStable: (OwnedDocumentAXRead<String>?, OwnedDocumentAXRead<String>?) -> Bool = { before, after in
+            guard firstSaveStage == .openSavePanel else { return true }
+            guard let before, let after else { return false }
+            return sameRead(before, after)
+        }
+
+        func currentPlainTextFormat() -> OwnedFirstSaveDocumentFormatEvidence? {
+            ownedFirstSaveFormatEvidenceFromAX(ax, application: application)
+        }
+
+        guard let processBefore = ProcessStamp.read(pid: app.pid),
+              processBefore == launchScope.process,
+              NSRunningApplication(processIdentifier: pid_t(app.pid))?.bundleIdentifier == launchScope.bundleID,
+              executablePath(app.pid) == launchScope.executablePath,
+              let cgWindowsBefore = ownedDocumentTargetWindows(pid: app.pid),
+              cgWindowsBefore.count == 1 else {
+            return fail("untitled process or complete native window inventory unavailable", resetGlobal: true)
+        }
+
+        let applicationToken = MenuRetainedToken(application)
+        let system = AXUIElementCreateSystemWide()
+        let focusedApplicationBefore = ax.axElement(system, attribute: kAXFocusedApplicationAttribute)
+        let focusedApplicationBeforePID = pid(focusedApplicationBefore.value)
+        let applicationPID = pid(applicationToken)
+        let windowsBefore = ax.elements(application, attribute: kAXWindowsAttribute,
+            maximum: request.nodeLimit)
+        let focusedWindowBefore = ax.axElement(application, attribute: kAXFocusedWindowAttribute)
+        let systemReceiverBefore = ax.axElement(system, attribute: kAXFocusedUIElementAttribute)
+        let applicationReceiverBefore = ax.axElement(application, attribute: kAXFocusedUIElementAttribute)
+        guard windowsBefore.complete, windowsBefore.elements.count == 1,
+              focusedApplicationBefore.timely,
+              focusedApplicationBefore.value?.matches(applicationToken.element) == true,
+              focusedApplicationBeforePID == launchScope.pid,
+              applicationPID == launchScope.pid,
+              focusedWindowBefore.timely,
+              focusedWindowBefore.value?.matches(windowsBefore.elements[0].element) == true,
+              let receiverBeforeToken = systemReceiverBefore.value,
+              systemReceiverBefore.timely,
+              applicationReceiverBefore.timely,
+              applicationReceiverBefore.value?.matches(receiverBeforeToken.element) == true else {
+            return fail("untitled application, window, or current focus is unavailable", resetGlobal: true)
+        }
+
+        let windowToken = windowsBefore.elements[0]
+        let windowAX = unsafeDowncast(windowToken.element, to: AXUIElement.self)
+        let windowRoleBefore = ax.string(windowAX, attribute: kAXRoleAttribute)
+        let windowSubroleBefore = ax.string(windowAX, attribute: kAXSubroleAttribute)
+        let windowModalBefore = ax.boolean(windowAX, attribute: kAXModalAttribute)
+        let windowFrameBefore = ax.frame(windowAX)
+        guard windowRoleBefore.timely, windowRoleBefore.value == kAXWindowRole,
+              windowSubroleBefore.timely, windowSubroleBefore.value == kAXStandardWindowSubrole,
+              windowModalBefore.timely, windowModalBefore.value == false,
+              windowFrameBefore.timely, let windowFrame = windowFrameBefore.value,
+              ownedUntitledBoundedFrame(windowFrame),
+              let identifiedWindowBefore = matchAXWindow(windowFrame, windows: cgWindowsBefore),
+              identifiedWindowBefore.id > 0,
+              identifiedWindowBefore.pid == launchScope.pid else {
+            return fail("untitled source requires one verified normal window")
+        }
+        let windowID = identifiedWindowBefore.ref
+        let rootRef = identity(windowAX, role: kAXWindowRole,
+            subrole: kAXStandardWindowSubrole, frame: windowFrame,
+            window: windowID, ownerWindowRoot: windowToken)
+        guard let rootRef, ownedUntitledValidReference(rootRef),
+              registry.uniqueObjectRef(for: windowToken.element) == rootRef,
+              register(windowAX, kAXLayoutChangedNotification, required: true,
+                context: AXElementContext(role: kAXWindowRole, subrole: kAXStandardWindowSubrole,
+                    frame: windowFrame, window: windowID), instanceRef: rootRef) else {
+            return fail("untitled normal window observer identity unavailable")
+        }
+
+        let nodeLimit = max(1, min(request.nodeLimit, 512))
+        let depthLimit = max(0, min(request.depthLimit, 64))
+        var censusNodes: [OwnedUntitledDocumentCensusNode] = []
+        var censusComplete = true
+        var transientNodeFound = false
+        var candidateCount = 0
+
+        func censusIndex(_ token: MenuRetainedToken) -> Int? {
+            let matching = censusNodes.indices.filter { censusNodes[$0].element.matches(token.element) }
+            return matching.count == 1 ? matching[0] : nil
+        }
+
+        func visit(_ token: MenuRetainedToken, parent: MenuRetainedToken?, depth: Int) {
+            guard censusComplete else { return }
+            guard depth <= depthLimit, censusNodes.count < nodeLimit,
+                  !censusNodes.contains(where: { $0.element.matches(token.element) }),
+                  let nodePID = pid(token), nodePID == launchScope.pid else {
+                censusComplete = false
+                return
+            }
+            let element = unsafeDowncast(token.element, to: AXUIElement.self)
+            let role = ax.string(element, attribute: kAXRoleAttribute)
+            let subrole = ax.string(element, attribute: kAXSubroleAttribute)
+            let modal = ax.boolean(element, attribute: kAXModalAttribute)
+            guard role.timely, let roleValue = role.value, !roleValue.isEmpty,
+                  subrole.timely, modal.timely else {
+                censusComplete = false
+                return
+            }
+            if modal.value == true
+                || [kAXSheetRole, "AXDialog", "AXPopover", kAXMenuRole].contains(roleValue) {
+                transientNodeFound = true
+            }
+            var enabled: OwnedDocumentAXRead<Bool>?
+            var valueSettable: OwnedDocumentAXRead<Bool>?
+            if roleValue == kAXTextAreaRole {
+                let enabledRead = ax.boolean(element, attribute: kAXEnabledAttribute)
+                let settableRead = ax.valueIsSettable(element)
+                guard enabledRead.timely, settableRead.timely,
+                      let candidate = ownedUntitledReceiverCandidate(role: role,
+                        subrole: subrole, enabled: enabledRead, valueSettable: settableRead) else {
+                    censusComplete = false
+                    return
+                }
+                enabled = enabledRead
+                valueSettable = settableRead
+                if candidate { candidateCount += 1 }
+            }
+            let remaining = nodeLimit - censusNodes.count
+            let children = ax.elements(element, attribute: kAXChildrenAttribute,
+                maximum: max(1, remaining))
+            let childTokens: [MenuRetainedToken]
+            if children.complete {
+                childTokens = children.elements
+            } else if noChildren(children) {
+                childTokens = []
+            } else {
+                censusComplete = false
+                return
+            }
+            censusNodes.append(OwnedUntitledDocumentCensusNode(element: token, parent: parent,
+                role: role, subrole: subrole, modal: modal, pid: nodePID,
+                children: children, enabled: enabled, valueSettable: valueSettable))
+            if depth >= depthLimit, !childTokens.isEmpty {
+                censusComplete = false
+                return
+            }
+            for child in childTokens { visit(child, parent: token, depth: depth + 1) }
+        }
+        visit(windowToken, parent: nil, depth: 0)
+        guard censusComplete, !transientNodeFound,
+              censusNodes.first?.element.matches(windowToken.element) == true,
+              censusNodes.first?.children.complete == true,
+              candidateCount == 1,
+              let receiverIndex = censusIndex(receiverBeforeToken),
+              censusNodes.indices.contains(receiverIndex) else {
+            return fail("untitled complete window census or unique receiver unavailable")
+        }
+        let receiverNode = censusNodes[receiverIndex]
+        guard let enabledBefore = receiverNode.enabled,
+              let settableBefore = receiverNode.valueSettable,
+              ownedUntitledReceiverCandidate(role: receiverNode.role,
+                subrole: receiverNode.subrole, enabled: enabledBefore,
+                valueSettable: settableBefore) == true,
+              receiverNode.pid == launchScope.pid else {
+            return fail("untitled complete window census or unique receiver unavailable")
+        }
+        let receiverAX = unsafeDowncast(receiverBeforeToken.element, to: AXUIElement.self)
+        let firstSaveValueBefore = firstSaveStage == .openSavePanel
+            ? ax.boundedValue(receiverAX) : nil
+        let receiverRoleBefore = receiverNode.role
+        let receiverSubroleBefore = receiverNode.subrole
+        let receiverFocusedBefore = ax.boolean(receiverAX, attribute: kAXFocusedAttribute)
+        let receiverFrameBefore = ax.frame(receiverAX)
+        let markedRangeReadBefore = ax.markedRange(receiverAX)
+        let markedRangeBefore = OwnedDocumentMarkedRangeRead(receiver: receiverBeforeToken,
+            observedMS: unixMilliseconds(), read: markedRangeReadBefore)
+        let axDocumentReadBefore = ax.documentAttributeAbsenceOnly(windowAX)
+        let axDocumentBefore = ownedUntitledAXDocumentRead(axDocumentReadBefore,
+            observedMS: unixMilliseconds())
+        guard receiverFocusedBefore.timely, receiverFocusedBefore.value == true,
+              receiverFrameBefore.timely, let receiverFrame = receiverFrameBefore.value,
+              ownedUntitledBoundedFrame(receiverFrame),
+              windowFrame.cgRect.contains(receiverFrame.cgRect),
+              let axDocumentBefore else {
+            return fail("untitled focused receiver, frame, or explicit AXDocument absence unavailable")
+        }
+
+        var ancestorNodes: [MenuRetainedToken] = []
+        var ancestorEvidence: [OwnedDocumentReceiverAncestryNode] = []
+        var seenAncestorTokens: [MenuRetainedToken] = [receiverBeforeToken]
+        var seenAncestorRefs = Set<String>()
+        var expectedChild = receiverBeforeToken
+        var ancestryComplete = false
+        for _ in 0..<8 {
+            guard let childIndex = censusIndex(expectedChild),
+                  let childParent = censusNodes[childIndex].parent else { break }
+            let childAX = unsafeDowncast(expectedChild.element, to: AXUIElement.self)
+            let parentAX = unsafeDowncast(childParent.element, to: AXUIElement.self)
+            let parentAttribute = ax.axElement(childAX, attribute: kAXParentAttribute)
+            let parentChildren = ax.elements(parentAX, attribute: kAXChildrenAttribute,
+                maximum: nodeLimit)
+            let parentPID = pid(childParent)
+            let parentRole = ax.string(parentAX, attribute: kAXRoleAttribute)
+            guard parentAttribute.timely,
+                  parentAttribute.value?.matches(childParent.element) == true,
+                  parentChildren.complete,
+                  parentChildren.membershipCount(of: expectedChild.element) == 1,
+                  let parentIndex = censusIndex(childParent),
+                  censusNodes.indices.contains(parentIndex) else {
+                return fail("untitled receiver ancestry or parent-child membership changed")
+            }
+            let parentNode = censusNodes[parentIndex]
+            guard parentNode.children.complete,
+                  parentNode.children.elements.count == parentChildren.elements.count,
+                  zip(parentNode.children.elements, parentChildren.elements).allSatisfy({ $0.matches($1.element) }),
+                  parentPID == launchScope.pid,
+                  parentRole.timely, parentRole.value == parentNode.role.value,
+                  let parentRoleValue = parentRole.value else {
+                return fail("untitled receiver ancestry or parent-child membership changed")
+            }
+            let parentFrameRead = childParent.matches(windowToken.element)
+                ? windowFrameBefore : ax.frame(parentAX)
+            guard parentFrameRead.timely, let parentFrame = parentFrameRead.value else {
+                return fail("untitled receiver ancestry frame unavailable")
+            }
+            let parentRef = identity(parentAX, role: parentRoleValue,
+                subrole: parentNode.subrole.value, frame: parentFrame,
+                window: windowID, ownerWindowRoot: windowToken)
+            guard let parentRef, ownedUntitledValidReference(parentRef),
+                  parentRoleValue.utf8.count <= 128,
+                  !isSensitiveField(role: parentRoleValue, subrole: parentNode.subrole.value,
+                    registeredEditor: true),
+                  seenAncestorRefs.insert(parentRef).inserted,
+                  !seenAncestorTokens.contains(where: { $0.matches(childParent.element) }) else {
+                return fail("untitled receiver ancestry identity is ambiguous")
+            }
+            ancestorNodes.append(childParent)
+            ancestorEvidence.append(OwnedDocumentReceiverAncestryNode(object_ref: parentRef,
+                role: parentRoleValue))
+            seenAncestorTokens.append(childParent)
+            if childParent.matches(windowToken.element) {
+                ancestryComplete = parentRoleValue == kAXWindowRole && parentRef == rootRef
+                break
+            }
+            if parentRoleValue == kAXWindowRole { break }
+            expectedChild = childParent
+        }
+        guard ancestryComplete, !ancestorNodes.isEmpty,
+              ancestorNodes.count <= 8,
+              ancestorEvidence.last?.object_ref == rootRef,
+              ancestorEvidence.last?.role == kAXWindowRole else {
+            return fail("untitled receiver ancestry does not terminate at its AXWindow")
+        }
+
+        let receiverSubroleValue: String? = receiverSubroleBefore.observation.status == .value
+            ? receiverSubroleBefore.value : nil
+        let receiverRef = identity(receiverAX, role: kAXTextAreaRole,
+            subrole: receiverSubroleValue, frame: receiverFrame,
+            window: windowID, ownerWindowRoot: windowToken)
+        guard let receiverRef, ownedUntitledValidReference(receiverRef),
+              ownedUntitledValidReference(windowID),
+              receiverRef != rootRef,
+              registry.uniqueObjectRef(for: receiverBeforeToken.element) == receiverRef else {
+            return fail("untitled actual receiver identity unavailable")
+        }
+
+        let roleAfter = ax.string(receiverAX, attribute: kAXRoleAttribute)
+        let subroleAfter = ax.string(receiverAX, attribute: kAXSubroleAttribute)
+        let enabledAfter = ax.boolean(receiverAX, attribute: kAXEnabledAttribute)
+        let focusedAfter = ax.boolean(receiverAX, attribute: kAXFocusedAttribute)
+        let valueSettableAfter = ax.valueIsSettable(receiverAX)
+        let receiverFrameAfter = ax.frame(receiverAX)
+        let firstSaveValueAfter = firstSaveStage == .openSavePanel
+            ? ax.boundedValue(receiverAX) : nil
+        let firstSaveValueAfterMS = firstSaveStage == .openSavePanel ? unixMilliseconds() : nil
+        let markedRangeReadAfter = ax.markedRange(receiverAX)
+        let markedRangeAfter = OwnedDocumentMarkedRangeRead(receiver: receiverBeforeToken,
+            observedMS: unixMilliseconds(), read: markedRangeReadAfter)
+        let axDocumentReadAfter = ax.documentAttributeAbsenceOnly(windowAX)
+        let axDocumentAfter = ownedUntitledAXDocumentRead(axDocumentReadAfter,
+            observedMS: unixMilliseconds())
+        let windowRoleAfter = ax.string(windowAX, attribute: kAXRoleAttribute)
+        let windowSubroleAfter = ax.string(windowAX, attribute: kAXSubroleAttribute)
+        let windowModalAfter = ax.boolean(windowAX, attribute: kAXModalAttribute)
+        let windowFrameAfter = ax.frame(windowAX)
+        let focusedApplicationAfter = ax.axElement(system, attribute: kAXFocusedApplicationAttribute)
+        let focusedWindowAfter = ax.axElement(application, attribute: kAXFocusedWindowAttribute)
+        let systemReceiverAfter = ax.axElement(system, attribute: kAXFocusedUIElementAttribute)
+        let applicationReceiverAfter = ax.axElement(application, attribute: kAXFocusedUIElementAttribute)
+        let windowsAfter = ax.elements(application, attribute: kAXWindowsAttribute,
+            maximum: request.nodeLimit)
+        let cgWindowsAfter = ownedDocumentTargetWindows(pid: app.pid)
+        _ = CFRunLoopRunInMode(.defaultMode, 0, true)
+        let processAfter = ProcessStamp.read(pid: app.pid)
+        let observedBundleAfter = NSRunningApplication(processIdentifier: pid_t(app.pid))?.bundleIdentifier
+        let observedExecutableAfter = executablePath(app.pid)
+        let revisionAfter = observerRevision
+        let generationAfter = registry.generation
+        let watchGenerationAfter = observerWatchGeneration
+        let observerAvailableAfter = observerRootAvailable
+
+        do { try launchScope.verifyCurrentIdentityAndAbsence() }
+        catch { return fail("private untitled process or destination changed during AX read", resetGlobal: true) }
+        let identifiedWindowAfter: NativeWindow? = {
+            guard let cgWindowsAfter, let frame = windowFrameAfter.value else { return nil }
+            return matchAXWindow(frame, windows: cgWindowsAfter)
+        }()
+        guard processBefore == launchScope.process, processAfter == launchScope.process,
+              observedBundleAfter == launchScope.bundleID,
+              observedExecutableAfter == launchScope.executablePath,
+              focusedApplicationAfter.timely,
+              focusedApplicationAfter.value?.matches(applicationToken.element) == true,
+              focusedWindowAfter.timely,
+              focusedWindowAfter.value?.matches(windowToken.element) == true,
+              systemReceiverAfter.timely,
+              systemReceiverAfter.value?.matches(receiverBeforeToken.element) == true,
+              applicationReceiverAfter.timely,
+              applicationReceiverAfter.value?.matches(receiverBeforeToken.element) == true,
+              windowsAfter.complete, windowsAfter.elements.count == 1,
+              windowsAfter.elements[0].matches(windowToken.element),
+              sameRead(windowRoleBefore, windowRoleAfter),
+              sameRead(windowSubroleBefore, windowSubroleAfter),
+              sameRead(windowModalBefore, windowModalAfter),
+              sameRead(windowFrameBefore, windowFrameAfter),
+              windowFrameAfter.value == windowFrame,
+              cgWindowsAfter?.count == 1,
+              identifiedWindowAfter?.id == identifiedWindowBefore.id,
+              identifiedWindowAfter?.pid == identifiedWindowBefore.pid,
+              identifiedWindowAfter?.frame == identifiedWindowBefore.frame,
+              sameRead(receiverRoleBefore, roleAfter),
+              sameRead(receiverSubroleBefore, subroleAfter),
+              sameRead(enabledBefore, enabledAfter),
+              sameRead(settableBefore, valueSettableAfter),
+              focusedAfter.timely, focusedAfter.value == true,
+              sameRead(receiverFrameBefore, receiverFrameAfter),
+              firstSaveValueStable(firstSaveValueBefore, firstSaveValueAfter),
+              receiverFrameAfter.value == receiverFrame,
+              windowFrame.cgRect.contains(receiverFrame.cgRect),
+              markedRangeReadBefore.timely, markedRangeReadAfter.timely,
+              let rangeBefore = markedRangeReadBefore.value, rangeBefore.valid,
+              let rangeAfter = markedRangeReadAfter.value, rangeAfter.valid,
+              rangeBefore.length == 0, rangeAfter.length == 0, rangeBefore == rangeAfter,
+              let axDocumentAfter,
+              markedRangeBefore.observedMS >= scope.observedMS,
+              markedRangeAfter.observedMS >= markedRangeBefore.observedMS,
+              markedRangeAfter.observedMS < scope.validUntilMS,
+              axDocumentBefore.observed_ms >= scope.observedMS,
+              axDocumentAfter.observed_ms >= axDocumentBefore.observed_ms,
+              axDocumentAfter.observed_ms < scope.validUntilMS,
+              axDocumentBefore.observed_ms <= axDocumentAfter.observed_ms,
+              revisionBefore == revisionAfter, generationBefore == generationAfter,
+              watchGenerationBefore == watchGenerationAfter,
+              observerAvailableBefore && observerAvailableAfter, !registrationFailed, !dirty,
+              let identityBoundary = registry.ownedScopeIdentityBoundary(complete: censusComplete),
+              let provenance = scope.provenance(identityBoundary: identityBoundary,
+                readStartedMS: wallStarted, readFinishedMS: unixMilliseconds()) else {
+            return fail("untitled process, window, receiver, focus, or two-pass facts changed")
+        }
+
+        let observerRead = OwnedDocumentObserverScopeRead(sameWatch: watchGenerationBefore == watchGenerationAfter,
+            observerAvailableBefore: observerAvailableBefore, observerAvailableAfter: observerAvailableAfter,
+            generationBefore: generationBefore, generationAfter: generationAfter,
+            revisionBefore: revisionBefore, revisionAfter: revisionAfter,
+            registrations: ownedObserverRegistrations)
+        let observerState = observerRead.state(application: applicationToken, window: windowToken,
+            receiver: receiverBeforeToken, ancestors: Array(ancestorNodes.dropLast()))
+        guard observerState == .continuous,
+              candidateCount == 1,
+              ownedUntitledReceiverCandidate(role: roleAfter, subrole: subroleAfter,
+                enabled: enabledAfter, valueSettable: valueSettableAfter) == true,
+              focusedAfter.value == true,
+              valueSettableAfter.value == true,
+              let receiverFrameValue = receiverFrameAfter.value,
+              let windowFrameValue = windowFrameAfter.value,
+              let receiverPID = pid(receiverBeforeToken), receiverPID == launchScope.pid else {
+            return fail("untitled receiver profile or continuous observer check failed")
+        }
+
+        let markedBeforeEvidence = OwnedDocumentMarkedRangeEvidence(
+            receiver_object_ref: receiverRef,
+            receiver_same_cf_as_actual_object_ref: markedRangeBefore.receiver.matches(receiverBeforeToken.element),
+            observed_ms: markedRangeBefore.observedMS,
+            observation: ownedDocumentProperty(markedRangeBefore.read))
+        let markedAfterEvidence = OwnedDocumentMarkedRangeEvidence(
+            receiver_object_ref: receiverRef,
+            receiver_same_cf_as_actual_object_ref: markedRangeAfter.receiver.matches(receiverBeforeToken.element),
+            observed_ms: markedRangeAfter.observedMS,
+            observation: ownedDocumentProperty(markedRangeAfter.read))
+        guard markedBeforeEvidence.receiver_same_cf_as_actual_object_ref,
+              markedAfterEvidence.receiver_same_cf_as_actual_object_ref else {
+            return fail("untitled marked-range receiver identity changed")
+        }
+        let evidence = OwnedUntitledDocumentReceiverEvidence(
+            registration_id: launchScope.registrationID, task_id: launchScope.taskID,
+            profile: .ownedUntitledTextEditReceiverV1, provenance: provenance,
+            process: OwnedDocumentProcessIdentity(pid: receiverPID,
+                startSeconds: launchScope.process.seconds, startMicros: launchScope.process.micros),
+            window_id: windowID, window_object_ref: rootRef, window_frame: windowFrameValue,
+            actual_object_ref: receiverRef, receiver_frame: receiverFrameValue,
+            application_focused_object_ref: receiverRef, system_focused_object_ref: receiverRef,
+            ancestry: ancestorEvidence, owned_window_count: UInt32(windowsBefore.elements.count),
+            eligible_receiver_count: UInt32(candidateCount), scope_complete: true,
+            profile_eligible: true,
+            marked_range_stable_unmarked: rangeBefore == rangeAfter && rangeBefore.length == 0,
+            observer_state: observerState, secure: false,
+            ax_document: OwnedUntitledDocumentAXDocumentEvidence(before: axDocumentBefore,
+                after: axDocumentAfter),
+            role: ownedDocumentProperty(roleAfter), subrole: ownedDocumentProperty(subroleAfter),
+            enabled: ownedDocumentProperty(enabledAfter), focused: ownedDocumentProperty(focusedAfter),
+            value_settable: ownedDocumentProperty(valueSettableAfter),
+            marked_range_before: markedBeforeEvidence, marked_range_after: markedAfterEvidence)
+        var firstSaveProof: OwnedFirstSaveSourceProof?
+        if let firstSaveScope, let firstSaveStage, let firstSaveSourceSessionID,
+           firstSaveScope.owner_process.matches(evidence.process),
+           firstSaveScope.owner_window_id == evidence.window_id,
+           let identityBoundary = evidence.provenance.identityBoundary,
+           let formatBefore = firstSaveFormatBefore,
+           let formatAfter = currentPlainTextFormat(),
+           formatBefore == formatAfter, formatAfter.provesPlainText {
+            let actionTarget: OwnedFirstSaveActionTargetEvidence?
+            let fact: OwnedFirstSaveSourceFact?
+            switch firstSaveStage {
+            case .editReceiver:
+                actionTarget = actionTargetForReceiver(receiver: receiverBeforeToken,
+                    receiverRef: receiverRef, receiverFrame: receiverFrameValue,
+                    windowID: windowID, windowRoot: windowToken)
+                fact = .untitledReceiver(receiver: evidence, plainText: true)
+            case .openSavePanel:
+                actionTarget = currentMenuActionTarget(
+                    labelCandidates: ["Save As…", "Save As..."], windowID: windowID,
+                    windowRoot: windowToken, stage: firstSaveStage)
+                if let before = firstSaveValueBefore, let after = firstSaveValueAfter,
+                   before.timely, after.timely, let beforeValue = before.value,
+                   let afterValue = after.value, beforeValue == afterValue,
+                   let valueObservedMS = firstSaveValueAfterMS,
+                   let valueReadback = ownedFirstSaveValueReadback(text: afterValue,
+                       receiverObjectRef: receiverRef, actualObjectRef: receiverRef,
+                       observedMS: valueObservedMS) {
+                    fact = .editedReceiver(receiver: evidence,
+                        valueReadback: valueReadback, plainText: true)
+                } else {
+                    fact = nil
+                }
+            default:
+                actionTarget = nil
+                fact = nil
+            }
+            if let actionTarget, let fact {
+                let readIdentity = OwnedFirstSaveReadIdentity(
+                    source_session_id: firstSaveSourceSessionID,
+                    session_epoch: firstSaveScope.session_epoch,
+                    snapshot_id: scope.snapshotID,
+                    clock_domain: scope.clockDomain,
+                    identity_boundary: identityBoundary,
+                    source_sequence: scope.sourceSequence,
+                    observed_ms: scope.observedMS,
+                    valid_until_ms: scope.validUntilMS)
+                firstSaveProof = OwnedFirstSaveSourceProof(scope: firstSaveScope,
+                    stage: firstSaveStage, read: readIdentity,
+                    target_ref: firstSaveStage.targetRef,
+                    document_format: formatAfter, action_target: actionTarget, fact: fact)
+            }
+        }
+        return finish(evidence: evidence, observerAvailable: observerAvailableAfter,
+            observerReason: nil, firstSaveProof: firstSaveProof)
+    }
+
+    private func readOwnedFirstSaveSavedDocumentOnly(
+        scope: OwnedUntitledDocumentReadScope,
+        launchScope: OwnedDocumentUntitledLaunchScope,
+        firstSaveScope: OwnedFirstSaveScope,
+        sourceSessionID: String,
+        wallStarted: UInt64,
+        start: UInt64
+    ) -> AXSessionRead {
+        func sameRead<Value: Equatable>(_ before: OwnedDocumentAXRead<Value>,
+                                       _ after: OwnedDocumentAXRead<Value>) -> Bool {
+            before.timely && after.timely
+                && before.value == after.value
+                && before.observation.status == after.observation.status
+                && before.observation.code == after.observation.code
+                && before.cfTypeID == after.cfTypeID
+        }
+
+        func finish(_ proof: OwnedFirstSaveSavedDocumentProof?, reason: String) -> AXSessionRead {
+            _ = reason
+            continuityVerified = false
+            let clock = boundedNativeClockPair().flatMap {
+                $0.uptimeNs >= start && $0.unixMs >= wallStarted ? $0 : nil
+            }
+            var structure = Structure(app: app)
+            structure.complete = false
+            structure.incomplete_reason = ownedFirstSaveNoGenericStructureReason
+            structure.owned_document_evidence = nil
+            structure.owned_untitled_document_evidence = nil
+            structure.owned_first_save_source_proof = nil
+            structure.owned_first_save_saved_document_proof = clock == nil ? nil : proof
+            let finishedNS = clock?.uptimeNs ?? start
+            let finishedMS = clock?.unixMs ?? wallStarted
+            return AXSessionRead(read: StructureRead(structure: structure, started: start,
+                finished: finishedNS, secureFrames: [], privacyRejection: .readUnavailable),
+                tree_revision: treeRevision, observer_revision: observerRevision,
+                observer_available: observerRootAvailable,
+                observer_reason: observerRootAvailable ? nil : "first-save observer continuity unavailable",
+                started_unix_ms: wallStarted, finished_unix_ms: finishedMS,
+                clock_pair_valid: clock != nil)
+        }
+
+        func fail(_ reason: String, reset: Bool = false) -> AXSessionRead {
+            if reset || dirty || registrationFailed || !observerRootAvailable { invalidate() }
+            else { registry.invalidateCurrentReadObjects() }
+            return finish(nil, reason: reason)
+        }
+
+        guard request.command == "watch", activeOwnedFirstSaveScope == firstSaveScope,
+              firstSaveScope.valid, firstSaveScope.owner_process.pid == launchScope.pid,
+              firstSaveScope.task_id == launchScope.taskID,
+              firstSaveScope.untitled_registration_id == launchScope.registrationID,
+              firstSaveScope.session_epoch == request.session_epoch,
+              request.owned_first_save_scope == nil || request.owned_first_save_scope == firstSaveScope,
+              validOpaqueNativeID(sourceSessionID),
+              scope.sourceSequence > 0, scope.observedMS > 0,
+              scope.clockDomain == "native_unix_ms",
+              boundProcess == launchScope.process else {
+            return fail("saved first-save Source scope or process differs", reset: true)
+        }
+        do { try launchScope.verifyCurrentDirectoryAndProcess() }
+        catch { return fail("saved first-save destination directory identity changed", reset: true) }
+
+        let previousReadInProgress = readInProgress
+        let previousTraversalActive = traversalActive
+        let previousLocalNotification = localNotificationDuringRead
+        let previousGlobalNotification = globalNotificationDuringRead
+        readInProgress = true
+        traversalActive = true
+        localNotificationDuringRead = false
+        globalNotificationDuringRead = false
+        defer {
+            readInProgress = previousReadInProgress
+            traversalActive = previousTraversalActive
+            localNotificationDuringRead = previousLocalNotification
+            globalNotificationDuringRead = previousGlobalNotification
+        }
+        _ = CFRunLoopRunInMode(.defaultMode, 0, true)
+        if dirty { invalidate() }
+        observerReason = nil
+        registrationFailed = false
+        registry.beginRead()
+        ensureObserver()
+        let generationBefore = registry.generation
+        let revisionBefore = observerRevision
+        let watchGenerationBefore = observerWatchGeneration
+        let observerAvailableBefore = observerRootAvailable
+        guard observerAvailableBefore else { return fail("saved first-save observer unavailable", reset: true) }
+
+        let ax = OwnedDocumentAXReader(deadline: readDeadline, maximumArrayElements: request.nodeLimit)
+        let applicationToken = MenuRetainedToken(application)
+        let system = AXUIElementCreateSystemWide()
+        let processBefore = ProcessStamp.read(pid: app.pid)
+        let appBundleBefore = NSRunningApplication(processIdentifier: pid_t(app.pid))?.bundleIdentifier
+        guard processBefore == launchScope.process, appBundleBefore == launchScope.bundleID,
+              ownedDocumentBootstrapExecutable(pid: app.pid) == launchScope.executablePath,
+              let windowsNativeBefore = ownedDocumentTargetWindows(pid: app.pid),
+              windowsNativeBefore.count == 1 else {
+            return fail("saved TextEdit process or native window inventory unavailable", reset: true)
+        }
+        let focusedApplicationBefore = ax.axElement(system, attribute: kAXFocusedApplicationAttribute)
+        let focusedApplicationPIDBefore: UInt32? = {
+            guard let value = focusedApplicationBefore.value else { return nil }
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(unsafeDowncast(value.element, to: AXUIElement.self), &pid) == .success,
+                  pid > 0 else { return nil }
+            return UInt32(pid)
+        }()
+        let windowsBefore = ax.elements(application, attribute: kAXWindowsAttribute, maximum: 64)
+        let focusedWindowBefore = ax.axElement(application, attribute: kAXFocusedWindowAttribute)
+        let systemReceiverBefore = ax.axElement(system, attribute: kAXFocusedUIElementAttribute)
+        let applicationReceiverBefore = ax.axElement(application, attribute: kAXFocusedUIElementAttribute)
+        guard windowsBefore.complete, windowsBefore.elements.count == 1,
+              focusedApplicationBefore.timely,
+              focusedApplicationBefore.value?.matches(applicationToken.element) == true,
+              focusedApplicationPIDBefore == launchScope.pid,
+              let windowToken = windowsBefore.elements.first,
+              focusedWindowBefore.timely,
+              focusedWindowBefore.value?.matches(windowToken.element) == true,
+              let receiverToken = systemReceiverBefore.value,
+              systemReceiverBefore.timely, applicationReceiverBefore.timely,
+              applicationReceiverBefore.value?.matches(receiverToken.element) == true else {
+            return fail("saved TextEdit window or receiver focus is unavailable", reset: true)
+        }
+
+        let windowAX = unsafeDowncast(windowToken.element, to: AXUIElement.self)
+        let windowRoleBefore = ax.string(windowAX, attribute: kAXRoleAttribute)
+        let windowSubroleBefore = ax.string(windowAX, attribute: kAXSubroleAttribute)
+        let windowModalBefore = ax.boolean(windowAX, attribute: kAXModalAttribute)
+        let windowFrameBefore = ax.frame(windowAX)
+        guard windowRoleBefore.timely, windowRoleBefore.value == kAXWindowRole,
+              windowSubroleBefore.timely, windowSubroleBefore.value == kAXStandardWindowSubrole,
+              windowModalBefore.timely, windowModalBefore.value == false,
+              windowFrameBefore.timely, let windowFrame = windowFrameBefore.value,
+              ownedUntitledBoundedFrame(windowFrame),
+              let nativeWindow = matchAXWindow(windowFrame, windows: windowsNativeBefore),
+              nativeWindow.pid == launchScope.pid,
+              nativeWindow.ref == firstSaveScope.owner_window_id else {
+            return fail("saved TextEdit window differs from the initial owner window")
+        }
+        let windowID = nativeWindow.ref
+        let windowRef = identity(windowAX, role: kAXWindowRole,
+            subrole: kAXStandardWindowSubrole, frame: windowFrame,
+            window: windowID, ownerWindowRoot: windowToken)
+        guard let windowRef, registry.uniqueObjectRef(for: windowToken.element) == windowRef,
+              register(windowAX, kAXLayoutChangedNotification, required: true,
+                context: AXElementContext(role: kAXWindowRole, subrole: kAXStandardWindowSubrole,
+                    frame: windowFrame, window: windowID), instanceRef: windowRef) else {
+            return fail("saved TextEdit owner window identity unavailable")
+        }
+
+        let receiverAX = unsafeDowncast(receiverToken.element, to: AXUIElement.self)
+        let roleBefore = ax.string(receiverAX, attribute: kAXRoleAttribute)
+        let subroleBefore = ax.string(receiverAX, attribute: kAXSubroleAttribute)
+        let enabledBefore = ax.boolean(receiverAX, attribute: kAXEnabledAttribute)
+        let focusedBefore = ax.boolean(receiverAX, attribute: kAXFocusedAttribute)
+        let settableBefore = ax.valueIsSettable(receiverAX)
+        let frameBefore = ax.frame(receiverAX)
+        let documentBefore = ax.documentURL(windowAX)
+        let documentBeforeMS = unixMilliseconds()
+        let valueBefore = ax.boundedValue(receiverAX)
+        guard roleBefore.timely, roleBefore.value == kAXTextAreaRole,
+              subroleBefore.timely,
+              enabledBefore.timely, focusedBefore.timely, focusedBefore.value == true,
+              settableBefore.timely, settableBefore.value == true,
+              frameBefore.timely, let receiverFrame = frameBefore.value,
+              ownedUntitledBoundedFrame(receiverFrame), windowFrame.cgRect.contains(receiverFrame.cgRect),
+              documentBefore.timely, let documentURLBefore = documentBefore.value,
+              documentURLBefore.isFileURL,
+              documentURLBefore.path == URL(fileURLWithPath: launchScope.outputDirectory)
+                .appendingPathComponent(launchScope.documentName).path,
+              ownedFirstSaveTargetPathCommitment(documentURLBefore.path) == firstSaveScope.target_path_sha256,
+              valueBefore.timely, let contentBefore = valueBefore.value else {
+            return fail("saved TextEdit receiver, AXDocument, or AXValue is unavailable")
+        }
+
+        let receiverSubrole = subroleBefore.observation.status == .value ? subroleBefore.value : nil
+        let receiverRef = identity(receiverAX, role: kAXTextAreaRole,
+            subrole: receiverSubrole, frame: receiverFrame, window: windowID,
+            ownerWindowRoot: windowToken)
+        guard let receiverRef, receiverRef == registry.uniqueObjectRef(for: receiverToken.element),
+              register(receiverAX, kAXValueChangedNotification, required: true,
+                context: AXElementContext(role: kAXTextAreaRole, subrole: receiverSubrole,
+                    frame: receiverFrame, window: windowID), instanceRef: receiverRef) else {
+            return fail("saved TextEdit receiver identity or observer registration unavailable")
+        }
+        let formatBefore = ownedFirstSaveFormatEvidenceFromAX(ax, application: application)
+        guard formatBefore?.provesPlainText == true else {
+            return fail("saved TextEdit plain-text Format menu proof unavailable")
+        }
+        func confirmsNoAttachedSheets(_ read: OwnedDocumentAXElementArrayRead) -> Bool {
+            if read.complete { return read.elements.isEmpty }
+            return read.observation.status == .noValue
+                && read.observation.code == AXError.noValue.rawValue
+                && read.elements.isEmpty && read.rawElementCount == nil
+                && !read.returnedLate
+        }
+        let attachedSheetsBefore = ax.elements(windowAX, attribute: "AXSheets", maximum: 16)
+        let windowChildrenBefore = ax.elements(windowAX, attribute: kAXChildrenAttribute, maximum: 128)
+        guard confirmsNoAttachedSheets(attachedSheetsBefore),
+              windowChildrenBefore.complete,
+              !windowChildrenBefore.elements.contains(where: { token in
+                  let child = unsafeDowncast(token.element, to: AXUIElement.self)
+                  let role = ax.string(child, attribute: kAXRoleAttribute)
+                  let modal = ax.boolean(child, attribute: kAXModalAttribute)
+                  return role.timely && (role.value == kAXSheetRole || role.value == "AXDialog")
+                      || modal.timely && modal.value == true
+              }) else {
+            return fail("saved TextEdit still has an active modal sheet")
+        }
+
+        let boundaryBefore = registry.generation
+        let revisionAtValues = observerRevision
+        let attachedSheetsAfter = ax.elements(windowAX, attribute: "AXSheets", maximum: 16)
+        let valueReadAfter = ax.boundedValue(receiverAX)
+        let valueObservedMS = unixMilliseconds()
+        let documentReadAfter = ax.documentURL(windowAX)
+        let documentAfterMS = unixMilliseconds()
+        let formatAfter = ownedFirstSaveFormatEvidenceFromAX(ax, application: application)
+        let focusedApplicationAfter = ax.axElement(system, attribute: kAXFocusedApplicationAttribute)
+        let focusedWindowAfter = ax.axElement(application, attribute: kAXFocusedWindowAttribute)
+        let systemReceiverAfter = ax.axElement(system, attribute: kAXFocusedUIElementAttribute)
+        let applicationReceiverAfter = ax.axElement(application, attribute: kAXFocusedUIElementAttribute)
+        let windowsAfter = ax.elements(application, attribute: kAXWindowsAttribute, maximum: 64)
+        let windowRoleAfter = ax.string(windowAX, attribute: kAXRoleAttribute)
+        let windowSubroleAfter = ax.string(windowAX, attribute: kAXSubroleAttribute)
+        let windowModalAfter = ax.boolean(windowAX, attribute: kAXModalAttribute)
+        let windowFrameAfter = ax.frame(windowAX)
+        let receiverRoleAfter = ax.string(receiverAX, attribute: kAXRoleAttribute)
+        let receiverSubroleAfter = ax.string(receiverAX, attribute: kAXSubroleAttribute)
+        let receiverEnabledAfter = ax.boolean(receiverAX, attribute: kAXEnabledAttribute)
+        let receiverFocusedAfter = ax.boolean(receiverAX, attribute: kAXFocusedAttribute)
+        let receiverSettableAfter = ax.valueIsSettable(receiverAX)
+        let receiverFrameAfter = ax.frame(receiverAX)
+        _ = CFRunLoopRunInMode(.defaultMode, 0, true)
+        let processAfter = ProcessStamp.read(pid: app.pid)
+        let bundleAfter = NSRunningApplication(processIdentifier: pid_t(app.pid))?.bundleIdentifier
+        let windowsNativeAfter = ownedDocumentTargetWindows(pid: app.pid)
+        do { try launchScope.verifyCurrentDirectoryAndProcess() }
+        catch { return fail("saved TextEdit process or private directory changed during read", reset: true) }
+
+        guard let documentURLAfter = documentReadAfter.value,
+              documentReadAfter.timely,
+              documentURLAfter.isFileURL,
+              documentURLAfter.path == documentURLBefore.path,
+              ownedFirstSaveTargetPathCommitment(documentURLAfter.path) == firstSaveScope.target_path_sha256,
+              valueReadAfter.timely, let contentAfter = valueReadAfter.value,
+              contentAfter == contentBefore,
+              focusedApplicationAfter.timely,
+              focusedApplicationAfter.value?.matches(applicationToken.element) == true,
+              focusedWindowAfter.timely, focusedWindowAfter.value?.matches(windowToken.element) == true,
+              systemReceiverAfter.timely, systemReceiverAfter.value?.matches(receiverToken.element) == true,
+              applicationReceiverAfter.timely, applicationReceiverAfter.value?.matches(receiverToken.element) == true,
+              windowsAfter.complete, windowsAfter.elements.count == 1,
+              windowsAfter.elements[0].matches(windowToken.element),
+              sameRead(windowRoleBefore, windowRoleAfter),
+              sameRead(windowSubroleBefore, windowSubroleAfter),
+              sameRead(windowModalBefore, windowModalAfter),
+              sameRead(windowFrameBefore, windowFrameAfter), windowFrameAfter.value == windowFrame,
+              sameRead(roleBefore, receiverRoleAfter), sameRead(subroleBefore, receiverSubroleAfter),
+              sameRead(enabledBefore, receiverEnabledAfter), sameRead(focusedBefore, receiverFocusedAfter),
+              sameRead(settableBefore, receiverSettableAfter), sameRead(frameBefore, receiverFrameAfter),
+              receiverFrameAfter.value == receiverFrame,
+              confirmsNoAttachedSheets(attachedSheetsAfter),
+              formatAfter == formatBefore, let verifiedFormat = formatAfter,
+              verifiedFormat.provesPlainText,
+              windowsNativeAfter?.count == 1,
+              windowsNativeAfter?.first?.ref == nativeWindow.ref,
+              processAfter == launchScope.process, bundleAfter == launchScope.bundleID,
+              boundaryBefore == registry.generation, revisionAtValues == observerRevision,
+              watchGenerationBefore == observerWatchGeneration,
+              observerRootAvailable, !registrationFailed, !dirty,
+              let identityBoundary = registry.ownedScopeIdentityBoundary(complete: true),
+              scope.provenance(identityBoundary: identityBoundary,
+                  readStartedMS: wallStarted, readFinishedMS: unixMilliseconds()) != nil else {
+            return fail("saved TextEdit identity, AXDocument, AXValue or focus changed")
+        }
+
+        let observerRead = OwnedDocumentObserverScopeRead(sameWatch: watchGenerationBefore == observerWatchGeneration,
+            observerAvailableBefore: observerAvailableBefore, observerAvailableAfter: observerRootAvailable,
+            generationBefore: generationBefore, generationAfter: registry.generation,
+            revisionBefore: revisionBefore, revisionAfter: observerRevision,
+            registrations: ownedObserverRegistrations)
+        let observerState = observerRead.state(application: applicationToken,
+            window: windowToken, receiver: receiverToken, ancestors: [])
+        guard observerState == .continuous,
+              let contentReadback = ownedFirstSaveValueReadback(text: contentAfter,
+                  receiverObjectRef: receiverRef, actualObjectRef: receiverRef,
+                  observedMS: valueObservedMS),
+              let documentBeforeCommitment = ownedFirstSaveTargetPathCommitment(documentURLBefore.path),
+              let documentAfterCommitment = ownedFirstSaveTargetPathCommitment(documentURLAfter.path),
+              let finished = boundedNativeClockPair(), finished.unixMs >= wallStarted else {
+            return fail("saved TextEdit continuous observer or commitment evidence unavailable")
+        }
+        let proof = OwnedFirstSaveSavedDocumentProof(scope: firstSaveScope,
+            source_session_id: sourceSessionID, session_epoch: firstSaveScope.session_epoch,
+            snapshot_id: scope.snapshotID, clock_domain: scope.clockDomain,
+            identity_boundary: identityBoundary, source_sequence: scope.sourceSequence,
+            observed_ms: scope.observedMS, valid_until_ms: scope.validUntilMS,
+            owner_process: OwnedFirstSaveProcessIdentity(pid: launchScope.pid,
+                start_seconds: launchScope.process.seconds, start_micros: launchScope.process.micros),
+            owner_window_id: windowID, document_format: verifiedFormat, no_active_save_panel: true,
+            receiver_object_ref: receiverRef,
+            ax_document_path_sha256_before: documentBeforeCommitment,
+            ax_document_path_sha256_after: documentAfterCommitment,
+            ax_document_read_before_ms: documentBeforeMS,
+            ax_document_read_after_ms: documentAfterMS,
+            value_sha256: contentReadback.value_sha256,
+            value_byte_count: contentReadback.value_byte_count,
+            value_observed_ms: contentReadback.observed_ms,
+            application_focused_object_ref: receiverRef,
+            system_focused_object_ref: receiverRef,
+            scope_complete: true, observer_state: observerState, secure: false)
+        return finish(proof, reason: "")
+    }
+
+    private func readOwnedFirstSavePanelStageOnly(
+        scope: OwnedUntitledDocumentReadScope,
+        launchScope: OwnedDocumentUntitledLaunchScope,
+        firstSaveScope: OwnedFirstSaveScope,
+        stage: OwnedFirstSaveStage,
+        sourceSessionID: String,
+        frontmostPID: UInt32?,
+        wallStarted: UInt64,
+        start: UInt64
+    ) -> AXSessionRead {
+        func finish(_ proof: OwnedFirstSaveSourceProof?) -> AXSessionRead {
+            continuityVerified = false
+            let clock = boundedNativeClockPair().flatMap {
+                $0.uptimeNs >= start && $0.unixMs >= wallStarted ? $0 : nil
+            }
+            var structure = ownedFirstSavePartialStructure(app: app)
+            structure.owned_first_save_source_proof = clock == nil ? nil : proof
+            structure.owned_first_save_saved_document_proof = nil
+            let finishedNS = clock?.uptimeNs ?? start
+            let finishedMS = clock?.unixMs ?? wallStarted
+            return AXSessionRead(read: StructureRead(structure: structure, started: start,
+                finished: finishedNS, secureFrames: [], privacyRejection: .readUnavailable),
+                tree_revision: treeRevision, observer_revision: observerRevision,
+                observer_available: observerRootAvailable,
+                observer_reason: observerRootAvailable ? nil : "first-save observer continuity unavailable",
+                started_unix_ms: wallStarted, finished_unix_ms: finishedMS,
+                clock_pair_valid: clock != nil)
+        }
+
+        func fail(_ reset: Bool = false) -> AXSessionRead {
+            if reset || dirty || registrationFailed || !observerRootAvailable { invalidate() }
+            else { registry.invalidateCurrentReadObjects() }
+            return finish(nil)
+        }
+
+        func noChildren(_ read: OwnedDocumentAXElementArrayRead) -> Bool {
+            read.observation.status == .noValue
+                && read.observation.code == AXError.noValue.rawValue
+                && read.elements.isEmpty && read.rawElementCount == nil && !read.returnedLate
+        }
+
+        func optionalString(_ read: OwnedDocumentAXRead<String>) -> (valid: Bool, value: String?) {
+            guard read.timely else { return (false, nil) }
+            switch read.observation.status {
+            case .value:
+                guard let value = read.value, !value.isEmpty, value.utf8.count <= 256,
+                      !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                    return (false, nil)
+                }
+                return (true, value)
+            case .noValue where read.observation.code == AXError.noValue.rawValue,
+                 .unsupported where read.observation.code == AXError.attributeUnsupported.rawValue:
+                return (true, nil)
+            default:
+                return (false, nil)
+            }
+        }
+
+        let (twoSecondBound, twoSecondOverflow) = scope.observedMS.addingReportingOverflow(2_000)
+        guard stage == .setDirectory || stage == .setFilename || stage == .commitSave,
+              request.command == "watch", activeOwnedFirstSaveScope == firstSaveScope,
+              firstSaveScope.valid, firstSaveScope.owner_process.pid == launchScope.pid,
+              firstSaveScope.task_id == launchScope.taskID,
+              firstSaveScope.untitled_registration_id == launchScope.registrationID,
+              firstSaveScope.session_epoch == request.session_epoch,
+              request.owned_first_save_scope == nil || request.owned_first_save_scope == firstSaveScope,
+              request.bundle_id == launchScope.bundleID, request.pid == launchScope.pid,
+              validOpaqueNativeID(sourceSessionID), scope.sourceSequence > 0,
+              scope.observedMS > 0, scope.observedMS <= wallStarted,
+              scope.validUntilMS > scope.observedMS,
+              !twoSecondOverflow, scope.validUntilMS <= twoSecondBound,
+              scope.clockDomain == "native_unix_ms",
+              frontmostPID == launchScope.pid, boundProcess == launchScope.process,
+              ownedUntitledValidReference(scope.snapshotID) else {
+            return fail(true)
+        }
+        do { try launchScope.verifyCurrentIdentityAndAbsence() }
+        catch { return fail(true) }
+
+        let previousReadInProgress = readInProgress
+        let previousTraversalActive = traversalActive
+        let previousLocalNotification = localNotificationDuringRead
+        let previousGlobalNotification = globalNotificationDuringRead
+        readInProgress = true
+        traversalActive = true
+        localNotificationDuringRead = false
+        globalNotificationDuringRead = false
+        defer {
+            readInProgress = previousReadInProgress
+            traversalActive = previousTraversalActive
+            localNotificationDuringRead = previousLocalNotification
+            globalNotificationDuringRead = previousGlobalNotification
+        }
+        _ = CFRunLoopRunInMode(.defaultMode, 0, true)
+        if dirty { invalidate() }
+        observerReason = nil
+        registrationFailed = false
+        registry.beginRead()
+        ensureObserver()
+        let generationBefore = registry.generation
+        let revisionBefore = observerRevision
+        let watchGenerationBefore = observerWatchGeneration
+        let observerAvailableBefore = observerRootAvailable
+        guard observerAvailableBefore else { return fail(true) }
+
+        let ax = OwnedDocumentAXReader(deadline: readDeadline, maximumArrayElements: request.nodeLimit)
+        let applicationToken = MenuRetainedToken(application)
+        let system = AXUIElementCreateSystemWide()
+        guard ProcessStamp.read(pid: app.pid) == launchScope.process,
+              NSRunningApplication(processIdentifier: pid_t(app.pid))?.bundleIdentifier == launchScope.bundleID,
+              ownedDocumentBootstrapExecutable(pid: app.pid) == launchScope.executablePath,
+              let nativeWindowsBefore = ownedDocumentTargetWindows(pid: app.pid),
+              nativeWindowsBefore.count == 2 else { return fail(true) }
+
+        let appWindowsBefore = ax.elements(application, attribute: kAXWindowsAttribute, maximum: 64)
+        guard appWindowsBefore.complete, appWindowsBefore.elements.count == 1,
+              let ownerToken = appWindowsBefore.elements.first else { return fail(true) }
+        let ownerAX = unsafeDowncast(ownerToken.element, to: AXUIElement.self)
+        let ownerRoleBefore = ax.string(ownerAX, attribute: kAXRoleAttribute)
+        let ownerSubroleBefore = ax.string(ownerAX, attribute: kAXSubroleAttribute)
+        let ownerModalBefore = ax.boolean(ownerAX, attribute: kAXModalAttribute)
+        let ownerFrameBefore = ax.frame(ownerAX)
+        guard ownerRoleBefore.timely, ownerRoleBefore.value == kAXWindowRole,
+              ownerSubroleBefore.timely, ownerSubroleBefore.value == kAXStandardWindowSubrole,
+              ownerModalBefore.timely, ownerModalBefore.value == false,
+              ownerFrameBefore.timely, let ownerFrame = ownerFrameBefore.value,
+              ownedUntitledBoundedFrame(ownerFrame),
+              let ownerNative = matchAXWindow(ownerFrame, windows: nativeWindowsBefore),
+              ownerNative.pid == launchScope.pid,
+              ownerNative.ref == firstSaveScope.owner_window_id else { return fail(true) }
+        let ownerWindowID = ownerNative.ref
+        let ownerRef = identity(ownerAX, role: kAXWindowRole,
+            subrole: kAXStandardWindowSubrole, frame: ownerFrame,
+            window: ownerWindowID, ownerWindowRoot: ownerToken)
+        guard let ownerRef, registry.uniqueObjectRef(for: ownerToken.element) == ownerRef,
+              register(ownerAX, kAXLayoutChangedNotification, required: true,
+                context: AXElementContext(role: kAXWindowRole, subrole: kAXStandardWindowSubrole,
+                    frame: ownerFrame, window: ownerWindowID), instanceRef: ownerRef) else { return fail() }
+
+        let sheetsBefore = ax.elements(ownerAX, attribute: "AXSheets", maximum: 16)
+        let ownerChildrenBefore = ax.elements(ownerAX, attribute: kAXChildrenAttribute, maximum: 128)
+        guard sheetsBefore.complete, sheetsBefore.elements.count == 1,
+              ownerChildrenBefore.complete,
+              ownerChildrenBefore.membershipCount(of: sheetsBefore.elements[0].element) == 1,
+              let panelToken = sheetsBefore.elements.first else { return fail() }
+        let panelAX = unsafeDowncast(panelToken.element, to: AXUIElement.self)
+        var panelPID: pid_t = 0
+        guard AXUIElementGetPid(panelAX, &panelPID) == .success,
+              panelPID > 0, UInt32(panelPID) == launchScope.pid,
+              let panelProcess = ProcessStamp.read(pid: UInt32(panelPID)),
+              panelProcess == launchScope.process else { return fail(true) }
+
+        let panelRoleBefore = ax.string(panelAX, attribute: kAXRoleAttribute)
+        let panelSubroleBefore = ax.string(panelAX, attribute: kAXSubroleAttribute)
+        let panelFrameBefore = ax.frame(panelAX)
+        let panelParentBefore = ax.axElement(panelAX, attribute: kAXParentAttribute)
+        guard panelRoleBefore.timely, panelRoleBefore.value == kAXSheetRole,
+              panelSubroleBefore.timely,
+              panelFrameBefore.timely, let panelFrame = panelFrameBefore.value,
+              ownedUntitledBoundedFrame(panelFrame),
+              panelParentBefore.timely, panelParentBefore.value?.matches(ownerToken.element) == true,
+              let panelNative = matchAXSheetWindow(panelFrame, attachedTo: ownerNative,
+                  windows: nativeWindowsBefore),
+              panelNative.ref != ownerWindowID else { return fail() }
+        let panelWindowID = panelNative.ref
+        let panelSubrole = panelSubroleBefore.observation.status == .value ? panelSubroleBefore.value : nil
+        let panelRef = identity(panelAX, role: kAXSheetRole, subrole: panelSubrole,
+            frame: panelFrame, window: panelWindowID, ownerWindowRoot: ownerToken)
+        guard let panelRef,
+              register(panelAX, kAXLayoutChangedNotification, required: true,
+                context: AXElementContext(role: kAXSheetRole, subrole: panelSubrole,
+                    frame: panelFrame, window: panelWindowID), instanceRef: panelRef) else { return fail() }
+
+        let focusedApplicationBefore = ax.axElement(system, attribute: kAXFocusedApplicationAttribute)
+        let focusedWindowBefore = ax.axElement(application, attribute: kAXFocusedWindowAttribute)
+        let focusedElementBefore = ax.axElement(system, attribute: kAXFocusedUIElementAttribute)
+        let systemWindowBeforeRead = focusedElementBefore.value.map {
+            ax.axElement(unsafeDowncast($0.element, to: AXUIElement.self), attribute: kAXWindowAttribute)
+        }
+        let systemWindowBefore = systemWindowBeforeRead?.value
+        var focusedApplicationPID: pid_t = 0
+        guard let focusedApplication = focusedApplicationBefore.value,
+              focusedApplicationBefore.timely,
+              AXUIElementGetPid(unsafeDowncast(focusedApplication.element, to: AXUIElement.self),
+                  &focusedApplicationPID) == .success,
+              UInt32(focusedApplicationPID) == launchScope.pid,
+              focusedApplication.matches(applicationToken.element),
+              focusedWindowBefore.timely,
+              focusedWindowBefore.value?.matches(panelToken.element) == true,
+              focusedElementBefore.timely, focusedElementBefore.value != nil,
+              systemWindowBeforeRead?.timely == true,
+              systemWindowBefore?.matches(panelToken.element) == true else { return fail() }
+
+        let ownerDocumentBeforeRead = ax.documentAttributeAbsenceOnly(ownerAX)
+        guard ownedUntitledAXDocumentRead(ownerDocumentBeforeRead, observedMS: unixMilliseconds()) != nil else {
+            return fail()
+        }
+        guard let formatBefore = ownedFirstSaveFormatEvidenceFromAX(ax, application: application),
+              formatBefore.provesPlainText else { return fail() }
+
+        func optionalAttribute(_ element: AXUIElement, _ attribute: String) -> (Bool, String?) {
+            let result = optionalString(ax.string(element, attribute: attribute))
+            return (result.valid, result.value)
+        }
+
+        func collectPanelTree() -> [OwnedFirstSavePanelAXNode]? {
+            var nodes: [OwnedFirstSavePanelAXNode] = []
+            var complete = true
+            let nodeLimit = max(1, min(request.nodeLimit, 512))
+            func visit(_ token: MenuRetainedToken, parent: MenuRetainedToken?, depth: Int) {
+                guard complete, depth <= 16, nodes.count < nodeLimit,
+                      !nodes.contains(where: { $0.element.matches(token.element) }) else {
+                    complete = false
+                    return
+                }
+                let element = unsafeDowncast(token.element, to: AXUIElement.self)
+                var pid: pid_t = 0
+                let roleRead = ax.string(element, attribute: kAXRoleAttribute)
+                let subroleRead = ax.string(element, attribute: kAXSubroleAttribute)
+                let frameRead = ax.frame(element)
+                let identifierRead = optionalAttribute(element, kAXIdentifierAttribute)
+                let descriptionRead = optionalAttribute(element, kAXDescriptionAttribute)
+                let titleRead = optionalAttribute(element, kAXTitleAttribute)
+                let childrenRead = ax.elements(element, attribute: kAXChildrenAttribute, maximum: 128)
+                guard AXUIElementGetPid(element, &pid) == .success, UInt32(pid) == launchScope.pid,
+                      roleRead.timely, let role = roleRead.value, !role.isEmpty, role.utf8.count <= 128,
+                      subroleRead.timely, frameRead.timely, let frame = frameRead.value,
+                      ownedUntitledBoundedFrame(frame), identifierRead.0, descriptionRead.0, titleRead.0,
+                      childrenRead.complete || noChildren(childrenRead) else {
+                    complete = false
+                    return
+                }
+                let subrole = subroleRead.observation.status == .value ? subroleRead.value : nil
+                if role == "AXSecureTextField" || subrole == kAXSecureTextFieldSubrole
+                    || [kAXMenuRole, "AXDialog", "AXPopover"].contains(role) {
+                    complete = false
+                    return
+                }
+                let childTokens = childrenRead.complete ? childrenRead.elements : []
+                guard childTokens.count <= 128 else { complete = false; return }
+                nodes.append(OwnedFirstSavePanelAXNode(element: token, parent: parent,
+                    children: childTokens, role: role, subrole: subrole,
+                    identifier: identifierRead.1,
+                    label: descriptionRead.1 ?? titleRead.1, frame: frame))
+                for child in childTokens { visit(child, parent: token, depth: depth + 1) }
+            }
+            visit(panelToken, parent: ownerToken, depth: 0)
+            return complete && nodes.first?.element.matches(panelToken.element) == true ? nodes : nil
+        }
+
+        func nodeIndex(_ nodes: [OwnedFirstSavePanelAXNode], token: MenuRetainedToken) -> Int? {
+            let matches = nodes.indices.filter { nodes[$0].element.matches(token.element) }
+            return matches.count == 1 ? matches.first : nil
+        }
+
+        func treesMatch(_ before: [OwnedFirstSavePanelAXNode], _ after: [OwnedFirstSavePanelAXNode]) -> Bool {
+            guard before.count == after.count else { return false }
+            return before.indices.allSatisfy { index in
+                let lhs = before[index], rhs = after[index]
+                let parentMatches: Bool
+                switch (lhs.parent, rhs.parent) {
+                case (nil, nil): parentMatches = true
+                case (let left?, let right?): parentMatches = left.matches(right.element)
+                default: parentMatches = false
+                }
+                return lhs.element.matches(rhs.element) && parentMatches && lhs.role == rhs.role
+                    && lhs.subrole == rhs.subrole && lhs.identifier == rhs.identifier
+                    && lhs.label == rhs.label && lhs.frame == rhs.frame
+                    && lhs.children.count == rhs.children.count
+                    && zip(lhs.children, rhs.children).allSatisfy { $0.matches($1.element) }
+            }
+        }
+
+        func selectedTargetIndex(_ nodes: [OwnedFirstSavePanelAXNode], targetStage: OwnedFirstSaveStage) -> Int? {
+            let candidates = nodes.indices.filter { index in
+                let node = nodes[index]
+                let selector = ((node.identifier ?? "") + " " + (node.label ?? "")).lowercased()
+                switch targetStage {
+                case .setDirectory:
+                    return node.role == kAXTextFieldRole
+                        && ["where", "location", "directory", "save in"].contains(where: { selector.contains($0) })
+                case .setFilename:
+                    return node.role == kAXTextFieldRole
+                        && ["filename", "file name", "save as", "name"].contains(where: { selector.contains($0) })
+                case .commitSave:
+                    return node.role == kAXButtonRole
+                        && (node.label?.lowercased() == "save"
+                            || ["savebutton", "save-button"].contains(where: { selector.contains($0) }))
+                default:
+                    return false
+                }
+            }
+            return candidates.count == 1 ? candidates.first : nil
+        }
+
+        func actionTarget(_ nodes: [OwnedFirstSavePanelAXNode]) -> OwnedFirstSaveActionTargetEvidence? {
+            guard let targetIndex = selectedTargetIndex(nodes, targetStage: stage),
+                  nodes.indices.contains(targetIndex), let parentToken = nodes[targetIndex].parent,
+                  let parentIndex = nodeIndex(nodes, token: parentToken) else { return nil }
+            let target = nodes[targetIndex]
+            let parent = nodes[parentIndex]
+            guard !parent.children.isEmpty, parent.children.count <= 128 else { return nil }
+            let parentRole = parent.role
+            let parentAX = unsafeDowncast(parent.element.element, to: AXUIElement.self)
+            let parentRef = identity(parentAX, role: parentRole, subrole: parent.subrole,
+                frame: parent.frame, window: panelWindowID, ownerWindowRoot: ownerToken)
+            guard let parentRef else { return nil }
+            var children: [OwnedFirstSaveTargetChild] = []
+            var targetChildIndex: Int?
+            for (index, childToken) in parent.children.enumerated() {
+                guard let childIndex = nodeIndex(nodes, token: childToken),
+                      nodes.indices.contains(childIndex) else { return nil }
+                let child = nodes[childIndex]
+                let childAX = unsafeDowncast(child.element.element, to: AXUIElement.self)
+                guard let childRef = identity(childAX, role: child.role, subrole: child.subrole,
+                    frame: child.frame, window: panelWindowID, ownerWindowRoot: ownerToken),
+                    ownedUntitledValidReference(childRef) else { return nil }
+                if child.element.matches(target.element.element) { targetChildIndex = index }
+                children.append(OwnedFirstSaveTargetChild(object_ref: childRef, role: child.role,
+                    identifier: child.identifier, label: child.label, frame: child.frame))
+            }
+            guard let targetChildIndex, children.indices.contains(targetChildIndex),
+                  targetChildIndex <= Int(UInt8.max),
+                  children.filter({ $0.role == target.role && $0.identifier == target.identifier
+                      && $0.label == target.label && $0.frame == target.frame }).count == 1 else { return nil }
+            let targetAX = unsafeDowncast(target.element.element, to: AXUIElement.self)
+            let enabled = ax.boolean(targetAX, attribute: kAXEnabledAttribute)
+            let settable = ax.valueIsSettable(targetAX)
+            var rawActions: CFArray?
+            let actionError = AXUIElementCopyActionNames(targetAX, &rawActions)
+            guard enabled.timely, enabled.value == true, settable.timely,
+                  actionError == .success, let actionNames = rawActions as? [String],
+                  actionNames.count <= 32, Set(actionNames).count == actionNames.count else { return nil }
+            let textField = stage == .setDirectory || stage == .setFilename
+            if textField {
+                guard target.role == kAXTextFieldRole,
+                      target.subrole != nil, target.subrole != kAXSecureTextFieldSubrole,
+                      settable.value == true, !actionNames.contains(kAXPressAction as String) else { return nil }
+            } else {
+                guard target.role == kAXButtonRole, settable.value == false,
+                      actionNames.contains(kAXPressAction as String) else { return nil }
+            }
+            let targetRole: OwnedFirstSaveActionTargetRole
+            switch stage {
+            case .setDirectory: targetRole = .savePanelDirectoryField
+            case .setFilename: targetRole = .savePanelFilenameField
+            case .commitSave: targetRole = .savePanelSaveButton
+            default: return nil
+            }
+            return OwnedFirstSaveActionTargetEvidence(object_ref: children[targetChildIndex].object_ref,
+                parent_object_ref: parentRef, containing_window_id: panelWindowID,
+                parent_role: parentRole, role: targetRole, identifier: target.identifier,
+                label: target.label, frame: target.frame, parent_children: children,
+                target_child_index: UInt8(targetChildIndex), parent_census_complete: true,
+                enabled: true, secure: false, value_settable: settable.value == true,
+                press_action: actionNames.contains(kAXPressAction as String))
+        }
+
+        func fieldValue(_ nodes: [OwnedFirstSavePanelAXNode], stage targetStage: OwnedFirstSaveStage) -> String? {
+            guard let index = selectedTargetIndex(nodes, targetStage: targetStage), nodes.indices.contains(index) else {
+                return nil
+            }
+            let element = unsafeDowncast(nodes[index].element.element, to: AXUIElement.self)
+            let read = ax.boundedValue(element)
+            guard read.timely, read.observation.status == .value,
+                  let value = read.value, !value.isEmpty, value.utf8.count <= 4_096,
+                  !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                return nil
+            }
+            return value
+        }
+
+        guard let panelTreeBefore = collectPanelTree(), panelTreeBefore.count <= 512 else { return fail() }
+        let documentBeforeRead = ax.documentAttributeAbsenceOnly(ownerAX)
+        guard ownedUntitledAXDocumentRead(documentBeforeRead, observedMS: unixMilliseconds()) != nil else {
+            return fail()
+        }
+
+        let panelEvidence = OwnedFirstSaveLinkedPanelEvidence(
+            owner_process: firstSaveScope.owner_process, owner_window_id: ownerWindowID,
+            panel_process: OwnedFirstSaveProcessIdentity(pid: launchScope.pid,
+                start_seconds: launchScope.process.seconds, start_micros: launchScope.process.micros),
+            panel_window_id: panelWindowID, panel_parent_window_id: ownerWindowID,
+            owner_sheet_window_ids: [panelWindowID], application_focused_window_id: panelWindowID,
+            system_focused_window_id: panelWindowID, census_complete: true, plain_text: true)
+        let fact: OwnedFirstSaveSourceFact
+        var observedDirectoryValue: String?
+        var observedFilenameValue: String?
+        switch stage {
+        case .setDirectory:
+            fact = .savePanel(panel: panelEvidence)
+        case .setFilename:
+            guard let directory = fieldValue(panelTreeBefore, stage: .setDirectory),
+                  directory == launchScope.outputDirectory,
+                  let digest = ownedFirstSaveDirectoryCommitment(directory),
+                  digest == firstSaveScope.target_directory_sha256 else { return fail() }
+            observedDirectoryValue = directory
+            fact = .directorySelected(panel: panelEvidence,
+                observedDirectorySHA256: digest, plainText: true)
+        case .commitSave:
+            guard let directory = fieldValue(panelTreeBefore, stage: .setDirectory),
+                  directory == launchScope.outputDirectory,
+                  let directoryDigest = ownedFirstSaveDirectoryCommitment(directory),
+                  directoryDigest == firstSaveScope.target_directory_sha256,
+                  let filename = fieldValue(panelTreeBefore, stage: .setFilename),
+                  filename == launchScope.documentName,
+                  let targetPath = ownedFirstSaveTargetPath(directory: directory, filename: filename),
+                  let digest = ownedFirstSaveTargetPathCommitment(targetPath),
+                  digest == firstSaveScope.target_path_sha256 else { return fail() }
+            observedDirectoryValue = directory
+            observedFilenameValue = filename
+            fact = .targetSelected(panel: panelEvidence,
+                observedTargetPathSHA256: digest, plainText: true)
+        default:
+            return fail()
+        }
+
+        let action = actionTarget(panelTreeBefore)
+        guard let action else { return fail() }
+
+        let appWindowsAfter = ax.elements(application, attribute: kAXWindowsAttribute, maximum: 64)
+        let sheetsAfter = ax.elements(ownerAX, attribute: "AXSheets", maximum: 16)
+        let ownerChildrenAfter = ax.elements(ownerAX, attribute: kAXChildrenAttribute, maximum: 128)
+        let ownerRoleAfter = ax.string(ownerAX, attribute: kAXRoleAttribute)
+        let ownerSubroleAfter = ax.string(ownerAX, attribute: kAXSubroleAttribute)
+        let ownerModalAfter = ax.boolean(ownerAX, attribute: kAXModalAttribute)
+        let ownerFrameAfter = ax.frame(ownerAX)
+        let panelRoleAfter = ax.string(panelAX, attribute: kAXRoleAttribute)
+        let panelSubroleAfter = ax.string(panelAX, attribute: kAXSubroleAttribute)
+        let panelFrameAfter = ax.frame(panelAX)
+        let panelParentAfter = ax.axElement(panelAX, attribute: kAXParentAttribute)
+        let focusedApplicationAfter = ax.axElement(system, attribute: kAXFocusedApplicationAttribute)
+        let focusedWindowAfter = ax.axElement(application, attribute: kAXFocusedWindowAttribute)
+        let focusedElementAfter = ax.axElement(system, attribute: kAXFocusedUIElementAttribute)
+        let systemWindowAfterRead = focusedElementAfter.value.map {
+            ax.axElement(unsafeDowncast($0.element, to: AXUIElement.self), attribute: kAXWindowAttribute)
+        }
+        let systemWindowAfter = systemWindowAfterRead?.value
+        let ownerDocumentAfterRead = ax.documentAttributeAbsenceOnly(ownerAX)
+        guard appWindowsAfter.complete, appWindowsAfter.elements.count == 1,
+              appWindowsAfter.elements[0].matches(ownerToken.element),
+              sheetsAfter.complete, sheetsAfter.elements.count == 1,
+              sheetsAfter.elements[0].matches(panelToken.element), ownerChildrenAfter.complete,
+              ownerChildrenAfter.membershipCount(of: panelToken.element) == 1,
+              ownerRoleAfter.timely, ownerRoleAfter.value == kAXWindowRole,
+              ownerSubroleAfter.timely, ownerSubroleAfter.value == kAXStandardWindowSubrole,
+              ownerModalAfter.timely, ownerModalAfter.value == false,
+              ownerFrameAfter.timely, ownerFrameAfter.value == ownerFrame,
+              panelRoleAfter.timely, panelRoleAfter.value == kAXSheetRole,
+              panelSubroleAfter.timely, panelSubroleAfter.value == panelSubroleBefore.value,
+              panelFrameAfter.timely, panelFrameAfter.value == panelFrame,
+              panelParentAfter.timely, panelParentAfter.value?.matches(ownerToken.element) == true,
+              focusedApplicationAfter.timely,
+              focusedApplicationAfter.value?.matches(applicationToken.element) == true,
+              focusedWindowAfter.timely,
+              focusedWindowAfter.value?.matches(panelToken.element) == true,
+              focusedElementAfter.timely, focusedElementAfter.value != nil,
+              systemWindowAfterRead?.timely == true,
+              systemWindowAfter?.matches(panelToken.element) == true,
+              let panelTreeAfter = collectPanelTree(), treesMatch(panelTreeBefore, panelTreeAfter),
+              ownedUntitledAXDocumentRead(ownerDocumentAfterRead, observedMS: unixMilliseconds()) != nil,
+              let formatAfter = ownedFirstSaveFormatEvidenceFromAX(ax, application: application),
+              formatAfter == formatBefore, formatAfter.provesPlainText else { return fail() }
+
+        if let observedDirectoryValue {
+            guard fieldValue(panelTreeAfter, stage: .setDirectory) == observedDirectoryValue else { return fail() }
+        }
+        if let observedFilenameValue {
+            guard fieldValue(panelTreeAfter, stage: .setFilename) == observedFilenameValue else { return fail() }
+        }
+
+        let windowsNativeAfter = ownedDocumentTargetWindows(pid: app.pid)
+        do { try launchScope.verifyCurrentIdentityAndAbsence() }
+        catch { return fail(true) }
+        guard windowsNativeAfter?.count == 2,
+              windowsNativeAfter?.contains(where: { $0.ref == ownerWindowID && $0.frame == ownerFrame }) == true,
+              windowsNativeAfter?.contains(where: { $0.ref == panelWindowID && $0.frame == panelFrame }) == true,
+              ProcessStamp.read(pid: app.pid) == launchScope.process,
+              registry.generation == generationBefore, observerRevision == revisionBefore,
+              observerWatchGeneration == watchGenerationBefore,
+              observerRootAvailable, !registrationFailed, !dirty,
+              let identityBoundary = registry.ownedScopeIdentityBoundary(complete: true),
+              scope.provenance(identityBoundary: identityBoundary,
+                  readStartedMS: wallStarted, readFinishedMS: unixMilliseconds()) != nil,
+              let finished = boundedNativeClockPair(), finished.unixMs >= wallStarted,
+              finished.unixMs < scope.validUntilMS else { return fail() }
+
+        let readIdentity = OwnedFirstSaveReadIdentity(source_session_id: sourceSessionID,
+            session_epoch: firstSaveScope.session_epoch, snapshot_id: scope.snapshotID,
+            clock_domain: scope.clockDomain, identity_boundary: identityBoundary,
+            source_sequence: scope.sourceSequence, observed_ms: scope.observedMS,
+            valid_until_ms: scope.validUntilMS)
+        let proof = OwnedFirstSaveSourceProof(scope: firstSaveScope, stage: stage,
+            read: readIdentity, target_ref: stage.targetRef, document_format: formatAfter,
+            action_target: action, fact: fact)
+        return finish(proof)
+    }
+
     private func readOwnedDocumentScopeOnly(scope: OwnedDocumentReadScope,
                                             registration: OwnedDocumentReceiverRegistration,
                                             frontmostPID: UInt32?,
@@ -1363,7 +3167,10 @@ private final class AXSessionWorker {
             var finalObserverAvailable = observerAvailable
             var finalObserverReason = observerReason
             var finalOwnedBoundary: SourceIdentityBoundary?
-            let finishedMS = unixMilliseconds()
+            let clock = boundedNativeClockPair().flatMap {
+                $0.uptimeNs >= start && $0.unixMs >= wallStarted ? $0 : nil
+            }
+            let finishedMS = clock?.unixMs ?? wallStarted
             if let evidence {
                 let registryBoundary = registry.ownedScopeIdentityBoundary(complete: evidence.scope_complete)
                 let finalProvenance = registryBoundary.flatMap {
@@ -1381,18 +3188,24 @@ private final class AXSessionWorker {
                     finalObserverReason = "owned scope provenance expired before return"
                 }
             }
+            if clock == nil {
+                finalEvidence = nil
+                finalOwnedBoundary = nil
+                finalObserverAvailable = false
+                finalObserverReason = "native Source clock pair could not be bounded"
+            }
             var structure = Structure(app: app)
             structure.complete = false
             structure.incomplete_reason = "generic AX Structure was not observed in owned-scope mode"
             structure.owned_document_evidence = finalEvidence
-            let finishedNs = uptimeNs()
+            let finishedNs = clock?.uptimeNs ?? start
             return AXSessionRead(read: StructureRead(structure: structure, started: start,
                 finished: finishedNs, secureFrames: [], privacyRejection: .readUnavailable), tree_revision: treeRevision,
                 observer_revision: observerRevision, observer_available: finalObserverAvailable,
                 observer_reason: finalObserverReason, started_unix_ms: wallStarted,
                 finished_unix_ms: finishedMS, identity_boundary: nil,
                 owned_document_identity_boundary: finalOwnedBoundary,
-                owned_document_evidence: finalEvidence)
+                owned_document_evidence: finalEvidence, clock_pair_valid: clock != nil)
         }
 
         func fail(_ reason: String, resetGlobal: Bool = false) -> AXSessionRead {
@@ -1903,12 +3716,111 @@ private final class AXSessionWorker {
 
 
     func read(frontmostPID: UInt32?, ownedDocumentScope: OwnedDocumentReadScope? = nil,
+              ownedUntitledDocumentScope: OwnedUntitledDocumentReadScope? = nil,
+              ownedFirstSaveScope: OwnedFirstSaveScope? = nil,
+              ownedFirstSaveStage: OwnedFirstSaveStage? = nil,
+              ownedFirstSaveSourceSessionID: String? = nil,
+              ownedFirstSaveAdmissionWindowID: String? = nil,
+              ownedFirstSaveAdmissionIdentityBoundary: SourceIdentityBoundary? = nil,
+              ownedFirstSaveSavedDocument: Bool = false,
               backgroundAXOnly: Bool = false) -> AXSessionRead {
-        let wallStarted = unixMilliseconds()
-        let start = uptimeNs()
+        let retryBaseline = scopedWindowCreatedRetryBaseline(
+            hasScopedTableRequest: request.table_scope != nil && request.row_popup_scope == nil,
+            selectedRoot: previousSelectedRoot, rootProof: previousRootProof)
+        let first = readOnce(frontmostPID: frontmostPID, ownedDocumentScope: ownedDocumentScope,
+                             ownedUntitledDocumentScope: ownedUntitledDocumentScope,
+                             ownedFirstSaveScope: ownedFirstSaveScope,
+                             ownedFirstSaveStage: ownedFirstSaveStage,
+                             ownedFirstSaveSourceSessionID: ownedFirstSaveSourceSessionID,
+                             ownedFirstSaveAdmissionWindowID: ownedFirstSaveAdmissionWindowID,
+                             ownedFirstSaveAdmissionIdentityBoundary: ownedFirstSaveAdmissionIdentityBoundary,
+                             ownedFirstSaveSavedDocument: ownedFirstSaveSavedDocument,
+                             backgroundAXOnly: backgroundAXOnly)
+        let retry = shouldRetryScopedWindowCreatedRead(
+            hasScopedTableRequest: request.table_scope != nil && request.row_popup_scope == nil,
+            hasRetainedSelectedRoot: retryBaseline != nil,
+            windowCreatedPending: scopedWindowCreatedRetryRequested,
+            alreadyRetried: false,
+            rejection: first.read.privacyRejection)
+        scopedWindowCreatedRetryRequested = false
+        guard retry, let retryBaseline else { return first }
+        scopedWindowCreatedExpectedBaseline = retryBaseline
+        scopedWindowCreatedRevalidationInProgress = true
+        defer {
+            scopedWindowCreatedExpectedBaseline = nil
+            scopedWindowCreatedRevalidationInProgress = false
+            scopedWindowCreatedRetryRequested = false
+        }
+        let fresh = readOnce(frontmostPID: frontmostPID, ownedDocumentScope: ownedDocumentScope,
+                             ownedUntitledDocumentScope: ownedUntitledDocumentScope,
+                             ownedFirstSaveScope: ownedFirstSaveScope,
+                             ownedFirstSaveStage: ownedFirstSaveStage,
+                             ownedFirstSaveSourceSessionID: ownedFirstSaveSourceSessionID,
+                             ownedFirstSaveAdmissionWindowID: ownedFirstSaveAdmissionWindowID,
+                             ownedFirstSaveAdmissionIdentityBoundary: ownedFirstSaveAdmissionIdentityBoundary,
+                             ownedFirstSaveSavedDocument: ownedFirstSaveSavedDocument,
+                             backgroundAXOnly: backgroundAXOnly)
+        return fresh
+    }
+
+    private func readOnce(frontmostPID: UInt32?, ownedDocumentScope: OwnedDocumentReadScope?,
+                          ownedUntitledDocumentScope: OwnedUntitledDocumentReadScope?,
+                          ownedFirstSaveScope: OwnedFirstSaveScope?,
+                          ownedFirstSaveStage: OwnedFirstSaveStage?,
+                          ownedFirstSaveSourceSessionID: String?,
+                          ownedFirstSaveAdmissionWindowID: String?,
+                          ownedFirstSaveAdmissionIdentityBoundary: SourceIdentityBoundary?,
+                          ownedFirstSaveSavedDocument: Bool,
+                          backgroundAXOnly: Bool) -> AXSessionRead {
+        guard let startClock = boundedNativeClockPair() else {
+            return closedRead(app: app, reason: "native Source clock pair could not be bounded before AX read")
+        }
+        let wallStarted = startClock.unixMs
+        let start = startClock.uptimeNs
         readDeadline = start + UInt64(min(request.timeout / 2, 750)) * 1_000_000
         if backgroundAXOnly {
             return readBackgroundAXOnly(wallStarted: wallStarted, start: start)
+        }
+        if ownedFirstSaveSavedDocument {
+            guard let ownedUntitledLaunchScope, ownedDocumentRegistration == nil,
+                  let ownedUntitledDocumentScope, let ownedFirstSaveScope,
+                  ownedFirstSaveStage == nil, let ownedFirstSaveSourceSessionID,
+                  activeOwnedFirstSaveScope == ownedFirstSaveScope else {
+                return unavailable(reason: "private first-save saved-document Source scope unavailable",
+                    privacyRejection: .readUnavailable, wallStarted: wallStarted, start: start)
+            }
+            return readOwnedFirstSaveSavedDocumentOnly(scope: ownedUntitledDocumentScope,
+                launchScope: ownedUntitledLaunchScope, firstSaveScope: ownedFirstSaveScope,
+                sourceSessionID: ownedFirstSaveSourceSessionID,
+                wallStarted: wallStarted, start: start)
+        }
+        if let ownedUntitledLaunchScope {
+            guard ownedDocumentRegistration == nil, let ownedUntitledDocumentScope else {
+                return unavailable(reason: "private untitled Source read scope unavailable",
+                    privacyRejection: .readUnavailable, wallStarted: wallStarted, start: start)
+            }
+            if let stage = ownedFirstSaveStage,
+               stage == .setDirectory || stage == .setFilename || stage == .commitSave {
+                guard let ownedFirstSaveScope, let ownedFirstSaveSourceSessionID else {
+                    return unavailable(reason: "private first-save panel stage Source scope unavailable",
+                        privacyRejection: .readUnavailable, wallStarted: wallStarted, start: start)
+                }
+                return readOwnedFirstSavePanelStageOnly(scope: ownedUntitledDocumentScope,
+                    launchScope: ownedUntitledLaunchScope, firstSaveScope: ownedFirstSaveScope,
+                    stage: stage, sourceSessionID: ownedFirstSaveSourceSessionID,
+                    frontmostPID: frontmostPID, wallStarted: wallStarted, start: start)
+            }
+            return readOwnedUntitledDocumentScopeOnly(scope: ownedUntitledDocumentScope,
+                launchScope: ownedUntitledLaunchScope, frontmostPID: frontmostPID,
+                firstSaveScope: ownedFirstSaveScope, firstSaveStage: ownedFirstSaveStage,
+                firstSaveSourceSessionID: ownedFirstSaveSourceSessionID,
+                firstSaveAdmissionWindowID: ownedFirstSaveAdmissionWindowID,
+                firstSaveAdmissionIdentityBoundary: ownedFirstSaveAdmissionIdentityBoundary,
+                wallStarted: wallStarted, start: start)
+        }
+        if ownedUntitledDocumentScope != nil {
+            return unavailable(reason: "private untitled Source registration unavailable",
+                privacyRejection: .readUnavailable, wallStarted: wallStarted, start: start)
         }
         if let ownedDocumentScope, let ownedDocumentRegistration {
             return readOwnedDocumentScopeOnly(scope: ownedDocumentScope,
@@ -1924,6 +3836,8 @@ private final class AXSessionWorker {
             return unavailable(reason: "AX target process changed; a new session is required", menuReason: .processChanged,
                 privacyRejection: .processUnavailable, wallStarted: wallStarted, start: start)
         }
+        readInProgress = true
+        defer { readInProgress = false }
         let windows = targetWindows(pid: app.pid).map { AXWindowContext(id: $0.id, frame: $0.frame, zIndex: $0.zIndex) }
         let windowInventoryChanged = previousWindows != nil && windows != previousWindows
         let frontmostChanged = previousWindows != nil && previousFrontmost != frontmostPID
@@ -1947,30 +3861,87 @@ private final class AXSessionWorker {
         let createdEventsForTraversal = takePendingWindowCreatedDiagnostics(through: beforeNotifications)
         localNotificationDuringRead = false
         globalNotificationDuringRead = false
+        rowPopupExpectedNotificationsDuringRead = 0
+        rowPopupSafeTransitionDuringRead = false
         traversalActive = true
         let windowBefore = windowReader.begin(app: app, request: request, process: process, deadline: readDeadline)
         let focusBefore = focusReader.begin(app: app, request: request, process: process, deadline: readDeadline)
         let reader = AXReader(app: app, request: request, identityProvider: { [self] in
             self.identityAssignment($0, role: $1, subrole: $2, frame: $3, window: $4,
                 ownerWindowRoot: $5)
-        }, deadline: readDeadline, menuRegistry: menuRegistry)
+        }, deadline: readDeadline, menuRegistry: menuRegistry,
+            rowPopupRegistry: rowPopupRegistry, modalRegistry: modalRegistry)
         var read = reader.read(frontmostPID: frontmostPID)
         let rawTraversalComplete = read.structure.complete
         // The initial focus sample is earlier than AXReader construction.
         read = StructureRead(structure: read.structure, started: start, finished: read.finished,
                              secureFrames: read.secureFrames, visiblePrivacy: read.visiblePrivacy,
-                             privacyRejection: read.privacyRejection)
+                             privacyRejection: read.privacyRejection,
+                             modalScopedReadEligible: read.modalScopedReadEligible)
         let otherWindowProofs = menuRegistry.prepareOtherWindowProofs(reader: reader, structure: read.structure, process: process)
         let focusContext = focusReader.project(before: focusBefore, reader: reader, structure: read.structure, process: process)
         let windowProjection = windowReader.project(before: windowBefore, reader: reader,
                                                      read: read, process: process)
         let windowContext = windowProjection?.context
+        if var rowRevisit = read.structure.row_revisit {
+            if let windowContext {
+                // The dedicated row census is emitted only with this exact
+                // read's independently verified normal-window/process stamp.
+                rowRevisit.window = windowContext
+                read.structure.row_revisit = rowRevisit
+            } else {
+                read.structure.row_revisit = nil
+            }
+        }
         _ = CFRunLoopRunInMode(.defaultMode, 0, true)
         let finalProcess = ProcessStamp.read(pid: app.pid)
         let finalWindows = targetWindows(pid: app.pid).map {
             AXWindowContext(id: $0.id, frame: $0.frame, zIndex: $0.zIndex)
         }
         traversalActive = false
+        if (scopedWindowCreatedRetryRequested || scopedWindowCreatedRevalidationInProgress),
+           finalProcess == boundProcess {
+            let selectedWindow: WindowInfo? = windowContext.flatMap { context in
+                let matches = read.structure.windows.filter { $0.window_id == context.origin_window_id }
+                return matches.count == 1 ? matches.first : nil
+            }
+            let scopedNativeInventoryAudited: Bool
+            if let selectedWindow, let coverage = read.visiblePrivacy {
+                scopedNativeInventoryAudited = coverage.processID == read.structure.app.pid
+                    && coverage.windowID == selectedWindow.window_id
+                    && coverage.windowFrame == selectedWindow.frame
+                    && scopedNativeWindowInventoryMatchesAuditedAuxiliaries(
+                        selectedWindowID: selectedWindow.window_id,
+                        selectedWindowFrame: selectedWindow.frame,
+                        processID: coverage.processID,
+                        nativeWindows: finalWindows,
+                        auditedAuxiliaries: coverage.auxiliaryWindows)
+            } else {
+                scopedNativeInventoryAudited = false
+            }
+            let sameReadScopedPrivacyEligible = request.table_scope != nil
+                && request.row_popup_scope == nil
+                && !read.structure.complete
+                && read.structure.incomplete_reason == scopedTableRowsOmittedReason
+                && localNotificationDuringRead == false
+                && globalNotificationDuringRead == false
+                && !dirty && observerRootAvailable && reader.rootIdentityVerified
+                && observerRevision == beforeNotifications
+                && selectedWindow.map({ captureReadPrivacyEligible(read, window: $0) }) == true
+                && scopedNativeInventoryAudited
+            let retryBaseline = scopedWindowCreatedExpectedBaseline
+                ?? scopedWindowCreatedRetryBaseline(
+                    hasScopedTableRequest: request.table_scope != nil && request.row_popup_scope == nil,
+                    selectedRoot: previousSelectedRoot, rootProof: previousRootProof)
+            guard scopedWindowCreatedRootRevalidationAccepts(
+                      previous: retryBaseline,
+                      currentRoot: windowProjection?.selectedRoot,
+                      currentContext: windowContext,
+                      sameReadScopedPrivacyEligible: sameReadScopedPrivacyEligible) else {
+                return unavailable(reason: "AX target root inventory continuity could not be established",
+                    privacyRejection: .rootContinuityChanged, wallStarted: wallStarted, start: start)
+            }
+        }
         guard axPostReadContextMatches(expectedProcess: boundProcess, actualProcess: finalProcess,
                                        before: windows, after: finalWindows) else {
             menuRegistry.rejectOtherWindowProofPostcheck(otherWindowProofs)
@@ -1994,7 +3965,10 @@ private final class AXSessionWorker {
                 privacyRejection: rejection, wallStarted: wallStarted, start: start)
         }
         let observerAvailable = observerRootAvailable
-        let observerStableDuringRead = beforeNotifications == observerRevision
+        let expectedObserverRevision = beforeNotifications.addingReportingOverflow(
+            rowPopupExpectedNotificationsDuringRead)
+        let observerStableDuringRead = !expectedObserverRevision.overflow
+            && expectedObserverRevision.partialValue == observerRevision
         guard observerAvailable, reader.rootIdentityVerified, !dirty,
               !globalNotificationDuringRead else {
             menuRegistry.rejectOtherWindowProofPostcheck(otherWindowProofs)
@@ -2031,17 +4005,139 @@ private final class AXSessionWorker {
                 ?? "a mapped AX object changed during traversal"
             read.structure.objects.removeAll(keepingCapacity: false)
             read.structure.table_viewports.removeAll(keepingCapacity: false)
+            read.structure.row_popup_edit = nil
+            read.structure.row_revisit = nil
+            read.structure.modal_context = nil
+            read.structure.modal_completion_context = nil
+            read.structure.modal_parent_activation_context = nil
+            modalRegistry?.invalidate()
+            if !rowPopupSafeTransitionDuringRead { rowPopupRegistry?.invalidate() }
             read.structure.menu_anchors = []; read.structure.menu_context = nil
             read.structure.focus_context = nil; read.structure.window_context = nil
+        }
+        if let modalScope = request.modal_scope {
+            let expectedWatch = request.watchScope
+            let expectedProcess = KernelProcessIdentity(pid: app.pid,
+                start_seconds: boundProcess.seconds, start_micros: boundProcess.micros)
+            let context = read.structure.modal_context
+            let completion = read.structure.modal_completion_context
+            let activation = read.structure.modal_parent_activation_context
+            let contextMatches = context.map {
+                $0.allowed_scope == modalScope && $0.source_session_id == expectedWatch?.watchID
+                    && $0.session_epoch == expectedWatch?.sessionEpoch
+                    && $0.process == expectedProcess
+            } ?? false
+            let completionMatches = completion.map {
+                $0.allowed_scope == modalScope && $0.source_session_id == expectedWatch?.watchID
+                    && $0.session_epoch == expectedWatch?.sessionEpoch
+                    && $0.process == expectedProcess
+            } ?? false
+            let activationMatches = activation.map {
+                $0.allowed_scope == modalScope && $0.source_session_id == expectedWatch?.watchID
+                    && $0.session_epoch == expectedWatch?.sessionEpoch
+                    && $0.process == expectedProcess
+            } ?? false
+            let stableScopedRead = read.modalScopedReadEligible && !localEventDuringRead
+                && !globalNotificationDuringRead && !dirty && observerAvailable
+                && reader.rootIdentityVerified && finalProcess == boundProcess
+                && expectedWatch != nil
+                && read.structure.complete == false
+                && read.structure.window_context == nil && read.structure.focus_context == nil
+                && read.structure.background_window_context == nil
+                && read.structure.menu_context == nil && read.structure.menu_anchors.isEmpty
+                && read.structure.table_scope_search == nil && read.structure.table_viewports.isEmpty
+                && read.structure.row_popup_edit == nil
+                && read.structure.owned_document_evidence == nil
+            let foregroundModalRead = stableScopedRead && frontmostPID == app.pid
+                && activation == nil && (contextMatches || completionMatches)
+            let activationObjectsAreStructuralOnly: Bool = {
+                guard let activation,
+                      read.structure.active_layer == nil,
+                      read.structure.objects.count == 2,
+                      let parent = read.structure.objects.first(where: {
+                          $0.instance_ref == activation.parent.instance_ref
+                      }),
+                      let sheet = read.structure.objects.first(where: {
+                          $0.instance_ref == activation.sheet.instance_ref
+                      }) else { return false }
+                return parent.role == kAXWindowRole
+                    && parent.subrole == kAXStandardWindowSubrole
+                    && parent.parent == nil
+                    && parent.window_id == activation.parent.window_id
+                    && parent.frame == activation.parent.frame
+                    && parent.in_view && !parent.focused && !parent.secure
+                    && !parent.enabled
+                    && parent.title == nil && parent.description == nil
+                    && parent.value == nil && parent.actions.isEmpty
+                    && parent.ax_action_names == nil && parent.group == nil
+                    && sheet.role == kAXSheetRole
+                    && sheet.parent == activation.parent.instance_ref
+                    && sheet.window_id == activation.sheet.window_id
+                    && sheet.frame == activation.sheet.frame
+                    && sheet.in_view && !sheet.focused && !sheet.secure
+                    && !sheet.enabled
+                    && sheet.title == nil && sheet.description == nil
+                    && sheet.value == nil && sheet.actions.isEmpty
+                    && sheet.ax_action_names == nil && sheet.group == nil
+                    && read.structure.objects.allSatisfy {
+                        !$0.secure && $0.value == nil && $0.actions.isEmpty
+                            && $0.ax_action_names == nil && $0.group == nil
+                    }
+            }()
+            let externalFocusMatches: Bool = {
+                guard let frontmostPID, frontmostPID != app.pid,
+                      case .known(let focusedApp) = read.structure.global_focus.app,
+                      focusedApp.pid == frontmostPID,
+                      focusedApp.pid != app.pid,
+                      focusedApp.bundle_id != app.bundle_id else { return false }
+                return true
+            }()
+            let inactiveActivationRead = stableScopedRead && externalFocusMatches
+                && activationMatches && context == nil && completion == nil
+                && activationObjectsAreStructuralOnly
+            if !foregroundModalRead && !inactiveActivationRead {
+                read.structure.modal_context = nil
+                read.structure.modal_completion_context = nil
+                read.structure.modal_parent_activation_context = nil
+                read.modalScopedReadEligible = false
+                modalRegistry?.invalidate()
+            } else if inactiveActivationRead {
+                // An inactive certificate has no action authority. Retire
+                // menu/sheet continuity so only a later active same-watch
+                // read can establish an input proof or completion baseline.
+                modalRegistry?.invalidate()
+                read.structure.window_context = nil
+                read.structure.focus_context = nil
+                read.structure.background_window_context = nil
+                read.structure.menu_context = nil
+                read.structure.menu_anchors = []
+            } else {
+                // A modal proof is independent of generic window/focus/menu
+                // contexts. Keep the admitted sheet projection and suppress
+                // any incidental generic projection from the same read.
+                read.structure.window_context = nil
+                read.structure.focus_context = nil
+                read.structure.background_window_context = nil
+                read.structure.menu_context = nil
+                read.structure.menu_anchors = []
+            }
         }
         if !read.structure.complete {
             menuRegistry.rejectOtherWindowProofPostcheck(otherWindowProofs)
             read.structure.menu_anchors = []; read.structure.menu_context = nil
             read.structure.focus_context = nil; read.structure.window_context = nil
-            if let windowContext,
+            if request.modal_scope == nil, let windowContext,
                let window = read.structure.windows.first(where: { $0.window_id == windowContext.origin_window_id }),
                captureReadPrivacyEligible(read, window: window) {
                 read.structure.window_context = windowContext
+                if let selectedRoot = windowProjection?.selectedRoot {
+                    // This is private capture-root continuity only. A partial
+                    // structure can seed it because its same-read visible
+                    // privacy certificate binds the selected main AX window;
+                    // generic structure completeness remains false.
+                    previousRootProof = AXRootWindowProof(windowContext)
+                    previousSelectedRoot = selectedRoot
+                }
             }
         } else {
             if previousTree != nil && (!treeStable || !contentStable || windowInventoryChanged || frontmostChanged) {
@@ -2074,9 +4170,16 @@ private final class AXSessionWorker {
             observerRevisionStable: observerStableDuringRead,
             observerAvailableAfterTraversal: observerAvailable,
             observerContinuityVerifiedAfterTraversal: continuityVerified,
-            currentVerifiedSelectedRoot: read.structure.complete ? windowProjection?.selectedRoot : nil)
-        let finishedNs = uptimeNs()
-        let wallFinished = unixMilliseconds()
+            currentVerifiedSelectedRoot: request.modal_scope == nil
+                && read.structure.window_context != nil
+                ? windowProjection?.selectedRoot : nil)
+        guard let finishClock = boundedNativeClockPair(),
+              finishClock.uptimeNs >= start, finishClock.unixMs >= wallStarted else {
+            return unavailable(reason: "native Source clock pair could not be bounded after AX read",
+                privacyRejection: .readUnavailable, wallStarted: wallStarted, start: start)
+        }
+        let finishedNs = finishClock.uptimeNs
+        let wallFinished = finishClock.unixMs
         let identityBoundary = registry.identityBoundary(globalRootVerified: continuityVerified)
         let captureRootContinuous = observeCaptureRootContinuity(
             selectedRoot: windowProjection?.selectedRoot,
@@ -2093,7 +4196,8 @@ private final class AXSessionWorker {
     }
 
     private func readBackgroundAXOnly(wallStarted: UInt64, start: UInt64) -> AXSessionRead {
-        guard request.background_target != nil, ownedDocumentRegistration == nil else {
+        guard request.background_target != nil, ownedDocumentRegistration == nil,
+              ownedUntitledLaunchScope == nil else {
             return unavailable(reason: "background AX-only scope is unavailable",
                 privacyRejection: .readUnavailable, wallStarted: wallStarted, start: start)
         }
@@ -2209,8 +4313,13 @@ private final class AXSessionWorker {
         read.structure.observer_coverage = ObserverCoverage.project(objects: read.structure.objects,
             rootAvailable: observerAvailable,
             failures: observerCoverageFailures(for: reader, objects: read.structure.objects))
-        let finishedNs = uptimeNs()
-        let finishedWall = unixMilliseconds()
+        guard let finishClock = boundedNativeClockPair(),
+              finishClock.uptimeNs >= start, finishClock.unixMs >= wallStarted else {
+            return unavailable(reason: "native Source clock pair could not be bounded after background AX read",
+                wallStarted: wallStarted, start: start)
+        }
+        let finishedNs = finishClock.uptimeNs
+        let finishedWall = finishClock.unixMs
         let identityBoundary = registry.identityBoundary(globalRootVerified: true)
         read = finishAXSessionStructureRead(read, finishedNs: finishedNs)
         return AXSessionRead(read: read, tree_revision: treeRevision,
@@ -2240,22 +4349,34 @@ private final class AXSessionWorker {
                      privacyRejection: ReadPrivacyRejection = .readUnavailable,
                      wallStarted: UInt64, start: UInt64) -> AXSessionRead {
         menuRegistry.invalidateAll(reason: menuReason)
+        rowPopupRegistry?.invalidate()
         invalidate()
         continuityVerified = false
         var structure = Structure(app: app)
         structure.incomplete_reason = reason
-        return AXSessionRead(read: StructureRead(structure: structure, started: start, finished: uptimeNs(), secureFrames: [],
+        let clock = boundedNativeClockPair().flatMap {
+            $0.uptimeNs >= start && $0.unixMs >= wallStarted ? $0 : nil
+        }
+        return AXSessionRead(read: StructureRead(structure: structure, started: start,
+                                                finished: clock?.uptimeNs ?? start, secureFrames: [],
                                                 privacyRejection: privacyRejection),
                              tree_revision: treeRevision, observer_revision: observerRevision,
                              observer_available: false, observer_reason: reason,
-                             started_unix_ms: wallStarted, finished_unix_ms: unixMilliseconds())
+                             started_unix_ms: wallStarted,
+                             finished_unix_ms: clock?.unixMs ?? wallStarted,
+                             clock_pair_valid: clock != nil)
     }
 
     func close() {
         menuRegistry.invalidateAll(reason: .sessionClosed)
+        rowPopupRegistry?.invalidate()
+        modalRegistry?.invalidate()
         disposeObserver()
         registry.invalidate()
         previousSelectedRoot = nil
+        scopedWindowCreatedExpectedBaseline = nil
+        scopedWindowCreatedRetryRequested = false
+        scopedWindowCreatedRevalidationInProgress = false
         captureRootBaseline = nil
         captureRootReplacementLatched = false
         pendingWindowCreatedDiagnostics.removeAll(keepingCapacity: false)

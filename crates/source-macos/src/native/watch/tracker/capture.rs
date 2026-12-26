@@ -105,7 +105,167 @@ impl WatchTracker {
                 ))
             }
             SourceCommand::RefreshNow { .. } => Ok(None),
+            SourceCommand::ObserveOwnedFirstSaveStage { .. }
+            | SourceCommand::ObserveOwnedFirstSaveSavedDocument { .. } => Ok(None),
         }
+    }
+
+    pub(in crate::native::watch) fn owned_first_save_control_record(
+        &mut self,
+        command: &SourceCommand,
+    ) -> Result<Value, String> {
+        command.validate()?;
+        let (requested_scope, requested_stage) = match command {
+            SourceCommand::ObserveOwnedFirstSaveStage { scope, stage } => {
+                (scope.as_ref().clone(), Some(*stage))
+            }
+            SourceCommand::ObserveOwnedFirstSaveSavedDocument { scope } => {
+                (scope.as_ref().clone(), None)
+            }
+            _ => return Err("owned first-save control command required".into()),
+        };
+        if self.config.owned_first_save_scope.is_none() {
+            self.install_admitted_first_save_scope(&requested_scope, requested_stage)?;
+        }
+        let configured_scope = self
+            .config
+            .owned_first_save_scope
+            .as_deref()
+            .ok_or("owned first-save Source watch is not configured")?;
+        let registration = self
+            .config
+            .owned_untitled_document_bootstrap
+            .as_deref()
+            .ok_or("owned first-save Source watch has no original registration")?;
+        let Some(stream_id) = self.stream_id.as_deref() else {
+            return Err("owned first-save Source watch has no current stream identity".into());
+        };
+        if self.pending_owned_first_save.is_some()
+            || self.owned_untitled_window_id.as_deref()
+                != Some(configured_scope.owner_window_id.as_str())
+            || self.owned_identity_boundary_namespace.is_none()
+            || self.owned_identity_boundary_generation.is_none()
+            || self.config.pid != Some(configured_scope.owner_process.pid)
+            || stream_id.is_empty()
+        {
+            return Err(
+                "owned first-save Source watch has no current untitled identity pin".into(),
+            );
+        }
+        configured_scope.validate_for_untitled_registration(registration)?;
+        crate::config::validate_owned_first_save_directory(registration)?;
+
+        let record = match command {
+            SourceCommand::ObserveOwnedFirstSaveStage { scope, stage } => {
+                if scope.as_ref() != configured_scope {
+                    return Err(
+                        "owned first-save stage command changed its configured scope".into(),
+                    );
+                }
+                let expected_index =
+                    self.completed_owned_first_save_stage
+                        .map_or(0, |stage| match stage {
+                            OwnedFirstSaveStage::EditReceiver => 1,
+                            OwnedFirstSaveStage::OpenSavePanel => 2,
+                            OwnedFirstSaveStage::SetDirectory => 3,
+                            OwnedFirstSaveStage::SetFilename => 4,
+                            OwnedFirstSaveStage::CommitSave => OwnedFirstSaveStage::ORDERED.len(),
+                        });
+                if OwnedFirstSaveStage::ORDERED.get(expected_index) != Some(stage) {
+                    return Err("owned first-save stage request is out of order".into());
+                }
+                json!({
+                    "protocol_version": 1,
+                    "command": "observe_owned_first_save_stage",
+                    "scope": scope,
+                    "stage": stage,
+                })
+            }
+            SourceCommand::ObserveOwnedFirstSaveSavedDocument { scope } => {
+                if scope.as_ref() != configured_scope
+                    || self.completed_owned_first_save_stage
+                        != Some(OwnedFirstSaveStage::CommitSave)
+                    || self.owned_first_save_saved_document_observed
+                {
+                    return Err(
+                        "saved-document request is outside the completed first-save route".into(),
+                    );
+                }
+                json!({
+                    "protocol_version": 1,
+                    "command": "observe_owned_first_save_saved_document",
+                    "scope": scope,
+                })
+            }
+            _ => return Err("owned first-save control command required".into()),
+        };
+        self.pending_owned_first_save = Some(command.clone());
+        Ok(record)
+    }
+
+    fn install_admitted_first_save_scope(
+        &mut self,
+        scope: &OwnedFirstSaveScope,
+        stage: Option<OwnedFirstSaveStage>,
+    ) -> Result<(), String> {
+        let registration = self
+            .config
+            .owned_untitled_document_bootstrap
+            .as_deref()
+            .ok_or("owned first-save Source watch has no original untitled registration")?;
+        if stage != Some(OwnedFirstSaveStage::EditReceiver)
+            || self.completed_owned_first_save_stage.is_some()
+            || self.owned_first_save_saved_document_observed
+            || self.pending_owned_first_save.is_some()
+            || scope.session_epoch != self.session_epoch
+            || self.owned_untitled_window_id.as_deref() != Some(scope.owner_window_id.as_str())
+            || self.owned_identity_boundary_namespace.is_none()
+            || self.owned_identity_boundary_generation.is_none()
+            || self.config.pid != Some(scope.owner_process.pid)
+            || self.stream_id.as_deref().is_none_or(str::is_empty)
+        {
+            return Err("first-save scope was not admitted against the current untitled Source pin".into());
+        }
+        scope.validate_for_untitled_registration(registration)?;
+        crate::config::validate_untitled_document_directory(registration)?;
+        self.config.owned_first_save_scope = Some(Box::new(scope.clone()));
+        Ok(())
+    }
+
+    pub(in crate::native::watch) fn accept_owned_first_save_event(
+        &mut self,
+        event: &OwnedFirstSaveSourceEvent,
+    ) -> Result<(), String> {
+        event.validate()?;
+        let pending = self
+            .pending_owned_first_save
+            .as_ref()
+            .ok_or("native watch returned unsolicited owned first-save evidence")?;
+        match (pending, event) {
+            (
+                SourceCommand::ObserveOwnedFirstSaveStage {
+                    scope: requested_scope,
+                    stage: requested_stage,
+                },
+                OwnedFirstSaveSourceEvent::Stage(proof),
+            ) if &proof.scope == requested_scope.as_ref() && proof.stage == *requested_stage => {
+                self.completed_owned_first_save_stage = Some(*requested_stage);
+            }
+            (
+                SourceCommand::ObserveOwnedFirstSaveSavedDocument {
+                    scope: requested_scope,
+                },
+                OwnedFirstSaveSourceEvent::SavedDocument(proof),
+            ) if &proof.scope == requested_scope.as_ref()
+                && self.completed_owned_first_save_stage
+                    == Some(OwnedFirstSaveStage::CommitSave) =>
+            {
+                self.owned_first_save_saved_document_observed = true;
+            }
+            _ => return Err("native watch returned a first-save proof for another request".into()),
+        }
+        self.pending_owned_first_save = None;
+        Ok(())
     }
 
     pub(super) fn capture_result(
@@ -210,6 +370,26 @@ impl WatchTracker {
             return Err("invalid native capture outcome".into());
         }
         let frame = raw.frame.ok_or("native capture has no frame")?;
+        match (
+            self.config.modal_scope.as_ref(),
+            self.config.modal_parent_window_id.as_deref(),
+        ) {
+            (Some(scope), Some(parent_window_id)) => {
+                crate::config::validate_modal_scope_config(
+                    scope,
+                    parent_window_id,
+                    &crate::config::NativeScopeValidationContext::from_config(&self.config),
+                )?;
+                if frame.window_id != parent_window_id || frame.pid != self.config.pid.unwrap_or(0)
+                {
+                    return Err(
+                        "native modal capture changed its fixed parent process/window".into(),
+                    );
+                }
+            }
+            (None, None) => {}
+            _ => return Err("native modal capture has no paired fixed parent scope".into()),
+        }
         let start_ns = raw
             .capture_started_uptime_ns
             .ok_or("capture start uptime is missing")?;
@@ -352,11 +532,58 @@ impl WatchTracker {
             .snapshot
             .as_ref()
             .ok_or("capture AX projection is missing")?;
-        if !snapshot.complete
+        let capture_scope_complete = if self.config.modal_scope.is_some() {
+            snapshot.modal_context.is_some() || snapshot.modal_completion_context.is_some()
+        } else {
+            snapshot.complete
+        };
+        if !capture_scope_complete
             || snapshot.frame_ref.as_deref() != meta.image_frame_id()
             || snapshot.app.pid != meta.window_geometry().unwrap().pid
         {
             return Err("capture pair is incomplete or foreign".into());
+        }
+        if self.config.modal_scope.is_some() {
+            let expected_parent = if let Some(context) = &snapshot.modal_context {
+                Some((
+                    context.parent.window_id.as_str(),
+                    context.parent.frame,
+                    context.process.pid,
+                ))
+            } else {
+                snapshot
+                    .modal_completion_context
+                    .as_ref()
+                    .map(|context| match &context.result {
+                        interaction_contracts::desktop::modal::ModalCompletionResult::Closed {
+                            parent_window_id,
+                            parent_window_frame,
+                            ..
+                        }
+                        | interaction_contracts::desktop::modal::ModalCompletionResult::CategoryReadback {
+                            parent_window_id,
+                            parent_window_frame,
+                            ..
+                        } => (
+                            parent_window_id.as_str(),
+                            *parent_window_frame,
+                            context.process.pid,
+                        ),
+                    })
+            }
+            .ok_or("native modal capture has no same-read certified parent")?;
+            let geometry = meta
+                .window_geometry()
+                .ok_or("native modal capture has no window geometry")?;
+            if self.config.modal_parent_window_id.as_deref() != Some(expected_parent.0)
+                || geometry.window_id != expected_parent.0
+                || geometry.window_frame != expected_parent.1
+                || geometry.pid != expected_parent.2
+            {
+                return Err(
+                    "native modal capture differs from the exact certified parent window".into(),
+                );
+            }
         }
         report.frame_meta = Some(meta);
         report.image = Some(bytes.into());

@@ -5,23 +5,34 @@
 //! that input, however late it arrives, and unknown never becomes success.
 //! It can only say what it lacks; it has no way to act.
 
+mod modal;
+
 use std::collections::BTreeSet;
 
 use interaction_contracts::desktop::binding::{
     BindingProofScope, derive_background_ax_binding_evidence, instance_fingerprint, normalize_label,
 };
 use interaction_contracts::desktop::browser::{
-    BrowserCheckboxBinding, BrowserCheckboxWitness, BrowserPageProfile, BrowserPageSnapshot,
-    BrowserReadScope, MAX_BROWSER_SAFE_INTEGER, browser_target_context_hash,
-    derive_browser_checkbox_binding, derive_browser_checkbox_witness,
+    BrowserCheckboxWitness, BrowserPageProfile, BrowserPageSnapshot, BrowserReadScope,
+    BrowserTargetBinding, BrowserTextInputWitness, MAX_BROWSER_SAFE_INTEGER,
+    browser_target_context_hash, derive_browser_checkbox_witness, derive_browser_target_binding,
+    derive_browser_text_input_witness,
 };
 use interaction_contracts::desktop::ids::{AttemptId, RequestId, RootTaskId, SemanticTargetRef};
+use interaction_contracts::desktop::owned_document::{
+    DocumentBindingEvidence, OwnedDocumentProfile, OwnedDocumentValueReadback,
+    OwnedScopeObserverState,
+};
+use interaction_contracts::desktop::owned_file_scope::{
+    OwnedDocumentFormat, OwnedDocumentInitialState, OwnedDocumentOperation,
+};
+use interaction_contracts::desktop::owned_first_save::OwnedFirstSaveStage;
 use interaction_contracts::desktop::owned_input::OwnedDocumentBindingProof;
 use interaction_contracts::desktop::owned_registration::OwnedDocumentRegistration;
 use interaction_contracts::desktop::source::{SourceWindowContext, TargetContext, UiValue};
 use interaction_contracts::desktop::task::{
     ConfirmationScope, ExpectedValue, GoalSpec, Predicate, ScopedCommitBinding, ScopedCommitKind,
-    ScopedCommitReceiptBinding,
+    ScopedCommitReceiptBinding, TargetSpec,
 };
 use interaction_contracts::desktop::verification::{
     Causality, EffectResult, EffectStatus, EvidenceNeed, TimeSpan, TriState,
@@ -252,10 +263,13 @@ impl PageVisits {
         let Some(armed) = self.armed_after_ms else {
             return;
         };
+        let Some(target_page) = self.target_page.as_deref() else {
+            return;
+        };
         if observed_ms < armed {
             return;
         }
-        let on_target = page.is_some() && page == self.target_page.as_deref();
+        let on_target = page == Some(target_page);
         if self.left_at.is_none() {
             if page.is_some() && !on_target {
                 self.left_at = Some(observed_ms);
@@ -322,6 +336,23 @@ pub(crate) enum BrowserCurrentUiFence {
     NoInputNeeded { fence_ms: u64 },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BrowserCurrentUiExpected {
+    Checkbox(bool),
+    Text(String),
+}
+
+impl BrowserCurrentUiExpected {
+    fn goal_value(&self) -> ExpectedValue {
+        match self {
+            Self::Checkbox(value) => ExpectedValue::Bool { value: *value },
+            Self::Text(value) => ExpectedValue::Text {
+                value: value.clone(),
+            },
+        }
+    }
+}
+
 /// Facts captured by Engine for one frozen browser goal and its initial read.
 /// This is kept separate from native BackgroundAX action evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,8 +366,8 @@ pub(crate) struct BrowserCurrentUiInput {
     pub browser_page_profile: BrowserPageProfile,
     pub goal_app: String,
     pub scope: BrowserReadScope,
-    pub original_binding: BrowserCheckboxBinding,
-    pub expected_checked: bool,
+    pub original_binding: BrowserTargetBinding,
+    pub expected: BrowserCurrentUiExpected,
     pub fence: BrowserCurrentUiFence,
     pub deadline_ms: u64,
 }
@@ -354,7 +385,7 @@ pub(crate) struct BrowserCurrentUiReadback<'a> {
     pub goal_app: &'a str,
     pub scope: &'a BrowserReadScope,
     pub snapshot: &'a BrowserPageSnapshot,
-    pub binding: &'a BrowserCheckboxBinding,
+    pub binding: BrowserTargetBinding,
     pub now_ms: u64,
     pub max_age_ms: u64,
 }
@@ -410,17 +441,19 @@ impl BrowserCurrentUiRejection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BrowserCurrentUiProof {
     result: EffectResult,
-    witness: BrowserCheckboxWitness,
+    witness: BrowserCurrentUiWitness,
+    input: BrowserCurrentUiInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BrowserCurrentUiWitness {
+    Checkbox(BrowserCheckboxWitness),
+    TextInput(BrowserTextInputWitness),
 }
 
 impl BrowserCurrentUiProof {
-    pub(crate) fn into_effect_result(self) -> EffectResult {
-        let Self { result, witness: _ } = self;
-        result
-    }
-
     #[cfg(test)]
-    pub(crate) fn witness(&self) -> &BrowserCheckboxWitness {
+    pub(crate) fn witness(&self) -> &BrowserCurrentUiWitness {
         &self.witness
     }
 }
@@ -435,12 +468,20 @@ fn browser_fence_ms(input: &BrowserCurrentUiInput) -> u64 {
 fn validate_browser_current_ui_input(
     input: &BrowserCurrentUiInput,
 ) -> Result<(), BrowserCurrentUiRejection> {
+    let expected_matches_profile = match (input.browser_page_profile, &input.expected) {
+        (profile, BrowserCurrentUiExpected::Checkbox(_)) if !profile.is_text_input() => true,
+        (profile, BrowserCurrentUiExpected::Text(value)) if profile.is_text_input() => {
+            value.len() <= 2_048 && !value.contains('\0')
+        }
+        _ => false,
+    };
     if input.task_revision == 0
         || input.root_epoch == 0
         || input.session_epoch == 0
         || input.deadline_ms > MAX_BROWSER_SAFE_INTEGER
         || input.session_epoch > MAX_BROWSER_SAFE_INTEGER
         || input.goal_app != input.browser_page_profile.app()
+        || !expected_matches_profile
         || input.intent_id.as_deref().is_some_and(|id| {
             id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control)
         })
@@ -452,7 +493,7 @@ fn validate_browser_current_ui_input(
         .validate()
         .map_err(|_| BrowserCurrentUiRejection::InvalidScope)?;
     if input.scope.context.session_epoch != input.session_epoch
-        || input.scope.clock_domain != input.original_binding.clock_domain
+        || input.scope.clock_domain != input.original_binding.clock_domain()
     {
         return Err(BrowserCurrentUiRejection::InvalidScope);
     }
@@ -462,28 +503,31 @@ fn validate_browser_current_ui_input(
         .map_err(|_| BrowserCurrentUiRejection::InvalidBinding)?;
     let expected_hash = browser_target_context_hash(&input.scope.context)
         .map_err(|_| BrowserCurrentUiRejection::InvalidScope)?;
-    if input.original_binding.context != input.scope.context
-        || input.original_binding.target_context_hash != expected_hash
-        || input.original_binding.role != input.browser_page_profile.role()
-        || input.original_binding.name != input.browser_page_profile.label()
-        || input.scope.issued_ms > input.original_binding.observed_ms
-        || input.scope.issued_ms > input.original_binding.read_finished_ms
+    if !BrowserTargetBinding::profile_binding(input.browser_page_profile, &input.original_binding)
+        || input.original_binding.context() != &input.scope.context
+        || input.original_binding.target_context_hash() != expected_hash
+        || input.original_binding.role() != input.browser_page_profile.role()
+        || input.original_binding.name() != input.browser_page_profile.label()
+        || input.scope.issued_ms > input.original_binding.observed_ms()
+        || input.scope.issued_ms > input.original_binding.read_finished_ms()
     {
         return Err(BrowserCurrentUiRejection::InvalidBinding);
     }
     let fence_ms = browser_fence_ms(input);
-    if input.deadline_ms <= fence_ms || input.deadline_ms <= input.original_binding.read_finished_ms
+    if input.deadline_ms <= fence_ms
+        || input.deadline_ms <= input.original_binding.read_finished_ms()
     {
         return Err(BrowserCurrentUiRejection::InvalidFence);
     }
     match input.fence {
         BrowserCurrentUiFence::Submitted { input_span } => {
+            let before = browser_binding_matches_expected(&input.original_binding, &input.expected);
             if input.intent_id.as_deref().is_none_or(str::is_empty)
-                || input.expected_checked == input.original_binding.checked
+                || before
                 || input_span.from_ms > MAX_BROWSER_SAFE_INTEGER
                 || input_span.to_ms > MAX_BROWSER_SAFE_INTEGER
                 || input_span.from_ms > input_span.to_ms
-                || input_span.from_ms < input.original_binding.read_finished_ms
+                || input_span.from_ms < input.original_binding.read_finished_ms()
                 || input_span.to_ms >= input.deadline_ms
             {
                 return Err(BrowserCurrentUiRejection::InputBeforeBinding);
@@ -491,15 +535,30 @@ fn validate_browser_current_ui_input(
         }
         BrowserCurrentUiFence::NoInputNeeded { fence_ms } => {
             if input.intent_id.is_some()
-                || input.expected_checked != input.original_binding.checked
+                || !browser_binding_matches_expected(&input.original_binding, &input.expected)
                 || fence_ms > MAX_BROWSER_SAFE_INTEGER
-                || fence_ms < input.original_binding.read_finished_ms
+                || fence_ms < input.original_binding.read_finished_ms()
             {
                 return Err(BrowserCurrentUiRejection::InvalidFence);
             }
         }
     }
     Ok(())
+}
+
+fn browser_binding_matches_expected(
+    binding: &BrowserTargetBinding,
+    expected: &BrowserCurrentUiExpected,
+) -> bool {
+    match (binding, expected) {
+        (BrowserTargetBinding::Checkbox(binding), BrowserCurrentUiExpected::Checkbox(expected)) => {
+            binding.checked == *expected
+        }
+        (BrowserTargetBinding::TextInput(binding), BrowserCurrentUiExpected::Text(expected)) => {
+            binding.text_input.value == *expected
+        }
+        _ => false,
+    }
 }
 
 fn browser_effect_result_id(attempt_id: &AttemptId, snapshot_id: &str) -> RequestId {
@@ -675,6 +734,8 @@ pub struct Verification {
     need_seq: u64,
     background_action_input: Option<BackgroundActionInput>,
     browser_current_ui_input: Option<BrowserCurrentUiInput>,
+    modal_action_input: Option<modal::ModalInputAnchor>,
+    modal_action_revoked: bool,
     /// A Source-observed receipt revision before any goal input. A confirmed
     /// post-input receipt must advance beyond this baseline.
     scoped_commit_baseline_revision: Option<Option<u64>>,
@@ -746,13 +807,14 @@ impl Verification {
                 || current.root_epoch > input.root_epoch
                 || current.task_revision > input.task_revision
                 || current.scope.generation > input.scope.generation
-                || current.original_binding.source_sequence > input.original_binding.source_sequence
+                || current.original_binding.source_sequence()
+                    > input.original_binding.source_sequence()
                 || browser_fence_ms(current) > browser_fence_ms(&input)
                 || (current.root_epoch == input.root_epoch
                     && current.task_revision == input.task_revision
                     && current.scope.generation == input.scope.generation
-                    && current.original_binding.source_sequence
-                        == input.original_binding.source_sequence
+                    && current.original_binding.source_sequence()
+                        == input.original_binding.source_sequence()
                     && browser_fence_ms(current) == browser_fence_ms(&input))
             {
                 return Err(BrowserCurrentUiRejection::ConflictingAttempt);
@@ -821,7 +883,7 @@ impl Verification {
             return Err(BrowserCurrentUiRejection::SnapshotExpired);
         }
         if readback.snapshot.observed_ms <= browser_fence_ms(input)
-            || readback.snapshot.source_sequence <= input.original_binding.source_sequence
+            || readback.snapshot.source_sequence <= input.original_binding.source_sequence()
         {
             return Err(BrowserCurrentUiRejection::SnapshotBeforeFence);
         }
@@ -836,27 +898,56 @@ impl Verification {
             return Err(BrowserCurrentUiRejection::ScopeMismatch);
         }
         let derived_binding =
-            derive_browser_checkbox_binding(readback.snapshot, input.browser_page_profile.label())
+            derive_browser_target_binding(readback.snapshot, input.browser_page_profile)
                 .map_err(|_| BrowserCurrentUiRejection::BindingMismatch)?;
-        if &derived_binding != readback.binding
-            || readback.binding.role != input.browser_page_profile.role()
-            || readback.binding.name != input.browser_page_profile.label()
-            || readback.binding.context != input.scope.context
-            || readback.binding.clock_domain != input.scope.clock_domain
-            || readback.binding.target_context_hash != expected_hash
-            || readback.binding.backend_dom_node_id != input.original_binding.backend_dom_node_id
-            || readback.binding.ax_node_id != input.original_binding.ax_node_id
+        if derived_binding != readback.binding
+            || !BrowserTargetBinding::profile_binding(input.browser_page_profile, &readback.binding)
+            || readback.binding.role() != input.browser_page_profile.role()
+            || readback.binding.name() != input.browser_page_profile.label()
+            || readback.binding.context() != &input.scope.context
+            || readback.binding.clock_domain() != input.scope.clock_domain
+            || readback.binding.target_context_hash() != expected_hash
+            || !input.original_binding.same_target(&readback.binding)
         {
             return Err(BrowserCurrentUiRejection::BindingMismatch);
         }
-        let witness = derive_browser_checkbox_witness(&input.original_binding, readback.snapshot)
-            .map_err(|_| BrowserCurrentUiRejection::WitnessInvalid)?;
-        witness
-            .validate()
-            .map_err(|_| BrowserCurrentUiRejection::WitnessInvalid)?;
-        if witness.observed_checked != input.expected_checked {
-            return Err(BrowserCurrentUiRejection::ValueMismatch);
-        }
+        let (witness, predicate) = match (&input.original_binding, &input.expected) {
+            (
+                BrowserTargetBinding::Checkbox(binding),
+                BrowserCurrentUiExpected::Checkbox(expected),
+            ) => {
+                let witness = derive_browser_checkbox_witness(binding, readback.snapshot)
+                    .map_err(|_| BrowserCurrentUiRejection::WitnessInvalid)?;
+                witness
+                    .validate()
+                    .map_err(|_| BrowserCurrentUiRejection::WitnessInvalid)?;
+                if witness.observed_checked != *expected {
+                    return Err(BrowserCurrentUiRejection::ValueMismatch);
+                }
+                (
+                    BrowserCurrentUiWitness::Checkbox(witness),
+                    "browser.checkbox_state@1",
+                )
+            }
+            (
+                BrowserTargetBinding::TextInput(binding),
+                BrowserCurrentUiExpected::Text(expected),
+            ) => {
+                let witness = derive_browser_text_input_witness(binding, readback.snapshot)
+                    .map_err(|_| BrowserCurrentUiRejection::WitnessInvalid)?;
+                witness
+                    .validate()
+                    .map_err(|_| BrowserCurrentUiRejection::WitnessInvalid)?;
+                if witness.text_input.value != *expected {
+                    return Err(BrowserCurrentUiRejection::ValueMismatch);
+                }
+                (
+                    BrowserCurrentUiWitness::TextInput(witness),
+                    "browser.text_value@1",
+                )
+            }
+            _ => return Err(BrowserCurrentUiRejection::ValueMismatch),
+        };
         let input_span = match input.fence {
             BrowserCurrentUiFence::Submitted { input_span } => Some(input_span),
             BrowserCurrentUiFence::NoInputNeeded { .. } => None,
@@ -873,7 +964,7 @@ impl Verification {
                 root_task_id: input.root_task_id.clone(),
                 attempt_id: Some(input.attempt_id.clone()),
                 intent_id: input.intent_id.clone(),
-                predicate: "browser.checkbox_state@1".into(),
+                predicate: predicate.into(),
                 target: Some(target),
                 status: EffectStatus::Satisfied,
                 evidence_group: vec![evidence_id],
@@ -887,6 +978,7 @@ impl Verification {
                 },
             },
             witness,
+            input: input.clone(),
         })
     }
 
@@ -1101,10 +1193,22 @@ impl Verification {
         target: &SemanticTargetRef,
         observed_after_action: bool,
     ) -> (TriState, Option<RequestId>) {
+        let row_selection_goal = matches!(&ctx.goal.desired, ExpectedValue::Bool { value: true });
+        let row_edit_goal = ctx.goal.allowed_row_edit_scope.as_ref().is_some_and(|scope| {
+            ctx.goal.target.row.as_ref() == Some(&scope.target)
+                && matches!(&ctx.goal.desired, ExpectedValue::Text { value } if value == &scope.desired)
+                && ctx.pack.row_edit_operation(
+                    target,
+                    &scope.target,
+                    &ctx.goal.target.label,
+                    &scope.editor,
+                    &scope.desired,
+                ).is_some()
+        });
         if target != &ctx.goal.target.semantic_target
             || ctx.goal.target.row.is_none()
             || ctx.goal.confirmation_scope != ConfirmationScope::UiRevisit
-            || !matches!(&ctx.goal.desired, ExpectedValue::Bool { value: true })
+            || !(row_selection_goal || row_edit_goal)
         {
             return (TriState::Unknown, None);
         }
@@ -1199,6 +1303,153 @@ impl Verification {
         (selected, Some(snapshot.snapshot_id.clone()))
     }
 
+    fn row_cell_value_equals(
+        &self,
+        ctx: &EvidenceContext<'_>,
+        target: &SemanticTargetRef,
+        column_name: &str,
+        expected: &str,
+        observed_after_action: bool,
+    ) -> (TriState, Option<RequestId>) {
+        let Some(scope) = ctx.goal.allowed_row_edit_scope.as_ref() else {
+            return (TriState::Unknown, None);
+        };
+        if target != &ctx.goal.target.semantic_target
+            || ctx.goal.target.row.as_ref() != Some(&scope.target)
+            || ctx.goal.scope.app != ctx.pack.bundle_id
+            || ctx.goal.confirmation_scope != ConfirmationScope::UiRevisit
+            || !matches!(&ctx.goal.desired, ExpectedValue::Text { value } if value == &scope.desired)
+            || expected != scope.desired
+        {
+            return (TriState::Unknown, None);
+        }
+        let Some(operation) = ctx.pack.row_edit_operation(
+            target,
+            &scope.target,
+            &ctx.goal.target.label,
+            &scope.editor,
+            expected,
+        ) else {
+            return (TriState::Unknown, None);
+        };
+        if operation.value_column != column_name {
+            return (TriState::Unknown, None);
+        }
+
+        let latest = ctx.state.latest();
+        let evidence_id = latest.map(|env| env.snapshot.snapshot_id.clone());
+        if !ctx
+            .state
+            .row_scope_usable(&scope.target.table_scope, ctx.now_ms, ctx.max_age_ms)
+        {
+            return (TriState::Unknown, evidence_id);
+        }
+        let env = if observed_after_action {
+            let Some(floor) = self.evidence_floor_ms().checked_add(1) else {
+                return (TriState::Unknown, evidence_id);
+            };
+            ctx.state.latest_since(floor)
+        } else {
+            latest
+        };
+        let Some(env) = env else {
+            return (TriState::Unknown, evidence_id);
+        };
+        let snapshot = &env.snapshot;
+        let returned_at = self.visits.returned_at;
+        if snapshot.snapshot_id.as_str()
+            != latest
+                .map(|latest| latest.snapshot.snapshot_id.as_str())
+                .unwrap_or_default()
+            || snapshot.app.bundle_id != ctx.goal.scope.app
+            || snapshot.app.bundle_id != ctx.pack.bundle_id
+            || snapshot.observed_ms > ctx.now_ms
+            || ctx.now_ms.saturating_sub(snapshot.observed_ms) > ctx.max_age_ms
+            || observed_after_action && snapshot.observed_ms <= self.evidence_floor_ms()
+            || returned_at.is_none_or(|returned_at| snapshot.observed_ms < returned_at)
+        {
+            return (TriState::Unknown, Some(snapshot.snapshot_id.clone()));
+        }
+        let Some(valid_until_ms) = snapshot.observed_ms.checked_add(ctx.max_age_ms) else {
+            return (TriState::Unknown, Some(snapshot.snapshot_id.clone()));
+        };
+        let partial_scope_candidate = if !snapshot.complete {
+            if row_scope_coverage(snapshot, &scope.target.table_scope).is_err() {
+                return (TriState::Unknown, Some(snapshot.snapshot_id.clone()));
+            }
+            let Some(candidate) = snapshot
+                .table_scope_search
+                .as_ref()
+                .filter(|search| search.requested_scope == scope.target.table_scope)
+                .and_then(|search| search.unique_candidate())
+            else {
+                return (TriState::Unknown, Some(snapshot.snapshot_id.clone()));
+            };
+            Some(candidate.table_instance_ref.clone())
+        } else {
+            None
+        };
+        let ResolvedRowTarget { selector, source } = match resolve_row_target(
+            snapshot,
+            &ctx.goal.target,
+            valid_until_ms,
+            ctx.now_ms,
+            ctx.max_age_ms,
+        ) {
+            Ok(resolved) => resolved,
+            Err(_) => return (TriState::Unknown, Some(snapshot.snapshot_id.clone())),
+        };
+        if partial_scope_candidate.as_ref().is_some_and(|table_ref| {
+            table_ref != &selector.table_instance_ref || table_ref != &source.table_instance_ref
+        }) || source
+            .validate_against_snapshot(&selector, snapshot, ctx.now_ms, ctx.max_age_ms)
+            .is_err()
+        {
+            return (TriState::Unknown, Some(snapshot.snapshot_id.clone()));
+        }
+        match source.selected {
+            Some(false) => return (TriState::False, Some(snapshot.snapshot_id.clone())),
+            Some(true) => {}
+            None => return (TriState::Unknown, Some(snapshot.snapshot_id.clone())),
+        }
+        let mut viewports = snapshot
+            .table_viewports
+            .iter()
+            .filter(|viewport| viewport.table_instance_ref == selector.table_instance_ref);
+        let Some(viewport) = viewports.next() else {
+            return (TriState::Unknown, Some(snapshot.snapshot_id.clone()));
+        };
+        if viewports.next().is_some() || !viewport.visible_rows_complete {
+            return (TriState::Unknown, Some(snapshot.snapshot_id.clone()));
+        }
+        let matching_rows: Vec<_> = viewport
+            .visible_rows
+            .iter()
+            .filter(|row| row.instance_ref.as_ref() == Some(&source.row_instance_ref))
+            .collect();
+        let [row] = matching_rows.as_slice() else {
+            return (TriState::Unknown, Some(snapshot.snapshot_id.clone()));
+        };
+        if !row.cells_complete {
+            return (TriState::Unknown, Some(snapshot.snapshot_id.clone()));
+        }
+        let cells: Vec<_> = row
+            .cells
+            .iter()
+            .filter(|cell| cell.column_header.as_deref() == Some(column_name))
+            .collect();
+        let [cell] = cells.as_slice() else {
+            return (TriState::Unknown, Some(snapshot.snapshot_id.clone()));
+        };
+        match cell.value.as_ref() {
+            Some(UiValue::Text(value)) if value == expected => {
+                (TriState::True, Some(snapshot.snapshot_id.clone()))
+            }
+            Some(UiValue::Text(_)) => (TriState::False, Some(snapshot.snapshot_id.clone())),
+            _ => (TriState::Unknown, Some(snapshot.snapshot_id.clone())),
+        }
+    }
+
     fn leaf(
         &self,
         predicate: &Predicate,
@@ -1206,6 +1457,21 @@ impl Verification {
     ) -> (TriState, Option<RequestId>) {
         match predicate {
             Predicate::ContextMatches { app } => match ctx.state.latest() {
+                Some(env) if ctx.goal.allowed_modal_scope.is_some() => {
+                    let evidence = ctx
+                        .goal
+                        .allowed_modal_scope
+                        .as_ref()
+                        .and_then(|scope| self.modal_completion_evidence(ctx, scope));
+                    (
+                        if app == &ctx.goal.scope.app && evidence.is_some() {
+                            TriState::True
+                        } else {
+                            TriState::Unknown
+                        },
+                        evidence.or_else(|| Some(env.snapshot.snapshot_id.clone())),
+                    )
+                }
                 Some(env)
                     if ctx.goal.execution_domain
                         == interaction_contracts::desktop::domain::ExecutionDomain::BackgroundAx =>
@@ -1318,6 +1584,18 @@ impl Verification {
                 let (value, evidence) = self.row_selected(ctx, target, *observed_after_action);
                 (value, evidence)
             }
+            Predicate::RowCellValueEquals {
+                target,
+                column_name,
+                expected,
+                observed_after_action,
+            } => self.row_cell_value_equals(
+                ctx,
+                target,
+                column_name,
+                expected,
+                *observed_after_action,
+            ),
             Predicate::Revisited { .. } => (
                 if self.visits.satisfied() {
                     TriState::True
@@ -1360,6 +1638,17 @@ impl Verification {
                     Some(UiValue::Text(_)) => (TriState::False, id),
                     _ => (TriState::Unknown, id),
                 }
+            }
+            Predicate::ModalCompleted { allowed_scope } => {
+                let evidence = self.modal_completion_evidence(ctx, allowed_scope);
+                (
+                    if evidence.is_some() {
+                        TriState::True
+                    } else {
+                        TriState::Unknown
+                    },
+                    evidence,
+                )
             }
             Predicate::And { .. } | Predicate::Or { .. } | Predicate::Not { .. } => {
                 (self.evaluate(predicate, ctx), None)
@@ -1406,43 +1695,54 @@ impl Verification {
         value: TriState,
         ctx: &EvidenceContext<'_>,
     ) -> Option<EvidenceNeed> {
-        let (fact, target, after, requires_input) =
-            match leaf {
-                Predicate::ContextMatches { app } => (format!("context:{app}"), None, None, false),
-                Predicate::TargetBound { target } | Predicate::ReadValueEquals { target, .. }
-                    if ctx.bindings.current(target).is_none() =>
-                {
-                    (
-                        format!("binding:{target}"),
-                        Some(target.clone()),
-                        None,
-                        false,
-                    )
-                }
-                Predicate::TargetBound { .. } => return None,
-                Predicate::ReadValueEquals { target, .. } => (
-                    format!("value:{target}"),
-                    Some(target.clone()),
-                    Some(self.evidence_floor_ms()),
-                    // A reading that disagrees needs the change, which is input.
-                    value == TriState::False,
-                ),
-                Predicate::RowSelected {
-                    target,
-                    observed_after_action,
-                } => (
-                    format!("row-selected:{target}"),
-                    Some(target.clone()),
-                    observed_after_action.then(|| self.evidence_floor_ms()),
-                    value == TriState::False,
-                ),
-                Predicate::Revisited { target } => (
-                    format!("revisit:{target}"),
+        let (fact, target, after, requires_input) = match leaf {
+            Predicate::ContextMatches { app } => (format!("context:{app}"), None, None, false),
+            Predicate::TargetBound { target } | Predicate::ReadValueEquals { target, .. }
+                if ctx.bindings.current(target).is_none() =>
+            {
+                (
+                    format!("binding:{target}"),
                     Some(target.clone()),
                     None,
-                    true,
-                ),
-                Predicate::CommitConfirmed { target } => (
+                    false,
+                )
+            }
+            Predicate::TargetBound { .. } => return None,
+            Predicate::ReadValueEquals { target, .. } => (
+                format!("value:{target}"),
+                Some(target.clone()),
+                Some(self.evidence_floor_ms()),
+                // A reading that disagrees needs the change, which is input.
+                value == TriState::False,
+            ),
+            Predicate::RowSelected {
+                target,
+                observed_after_action,
+            } => (
+                format!("row-selected:{target}"),
+                Some(target.clone()),
+                observed_after_action.then(|| self.evidence_floor_ms()),
+                value == TriState::False,
+            ),
+            Predicate::RowCellValueEquals {
+                target,
+                column_name,
+                observed_after_action,
+                ..
+            } => (
+                format!("row-cell-value:{target}:{column_name}"),
+                Some(target.clone()),
+                observed_after_action.then(|| self.evidence_floor_ms()),
+                value == TriState::False,
+            ),
+            Predicate::Revisited { target } => (
+                format!("revisit:{target}"),
+                Some(target.clone()),
+                None,
+                true,
+            ),
+            Predicate::CommitConfirmed { target } => {
+                (
                     format!("commit:{target}"),
                     Some(target.clone()),
                     Some(self.evidence_floor_ms()),
@@ -1450,9 +1750,21 @@ impl Verification {
                         && !ctx.goal.scoped_commit.as_ref().is_some_and(|commit| {
                             commit.receipt.kind == ScopedCommitKind::Automatic
                         }),
-                ),
-                _ => return None,
-            };
+                )
+            }
+            Predicate::ModalCompleted { allowed_scope } => {
+                let semantic =
+                    interaction_contracts::desktop::modal::modal_control_semantic(allowed_scope)
+                        .ok()?;
+                (
+                    format!("modal-completion:{semantic}"),
+                    Some(ctx.goal.target.semantic_target.clone()),
+                    Some(self.evidence_floor_ms()),
+                    false,
+                )
+            }
+            _ => return None,
+        };
         Some(EvidenceNeed {
             need_id: RequestId::new(format!("need-{}", self.need_seq)).expect("valid id"),
             fact,
@@ -1509,7 +1821,16 @@ impl Verification {
         attempt: Option<(&AttemptId, Option<&str>)>,
         now_ms: u64,
     ) -> Result<Option<EffectResult>, StoreError> {
-        let status = EffectStatus::from(verdict.status);
+        let modal_evidence_current = ctx
+            .goal
+            .allowed_modal_scope
+            .as_ref()
+            .is_none_or(|scope| self.modal_completion_evidence(ctx, scope).is_some());
+        let status = if modal_evidence_current {
+            EffectStatus::from(verdict.status)
+        } else {
+            EffectStatus::Unknown
+        };
         let key = (status, verdict.evidence.clone());
         if self.last.as_ref() == Some(&key) {
             return Ok(None);
@@ -1533,6 +1854,14 @@ impl Verification {
             confirmation_scope: ctx.goal.confirmation_scope,
             causality: if ctx.goal.target.row.is_some() && self.first_input_ms.is_some() {
                 Causality::Unknown
+            } else if status == EffectStatus::Satisfied
+                && ctx
+                    .goal
+                    .allowed_modal_scope
+                    .as_ref()
+                    .is_some_and(|scope| self.modal_action_input_matches(scope))
+            {
+                Causality::Confirmed
             } else {
                 self.causality(status)
             },
@@ -1719,6 +2048,404 @@ pub(crate) fn conclude_owned_revisit(
     Ok(result)
 }
 
+/// Complete the same frozen Root from the dedicated first-save chain rather
+/// than manufacturing legacy `ui.enter_text` or `ui.save_document` effects.
+pub(crate) struct OwnedFirstSaveRevisitConclusion<'a> {
+    pub goal: &'a GoalSpec,
+    pub old_registration: &'a OwnedDocumentRegistration,
+    pub registration: &'a OwnedDocumentRegistration,
+    pub proof: &'a OwnedDocumentBindingProof,
+    pub origin: &'a super::engine::owned_revisit::OwnedFirstSaveRevisitOrigin,
+    pub transition_id: &'a str,
+    pub old_registration_id: &'a str,
+    pub root_epoch: u64,
+    pub save_attempt_id: &'a AttemptId,
+    pub save_intent_id: &'a str,
+    pub save_span: TimeSpan,
+    pub reopen_boundary_ms: u64,
+    /// Native clock domain pinned by the new observe-only device session.
+    pub reopened_clock_domain: &'a str,
+    /// Original session domain used for the Main handoff boundary and save chain.
+    pub clock_domain: &'a str,
+    pub expected_sha256: &'a str,
+    pub expected_byte_length: u32,
+    pub old_source_namespace: &'a str,
+    pub main_file_sha256: &'a str,
+    pub main_file_byte_length: u32,
+    pub now_ms: u64,
+    pub max_age_ms: u64,
+}
+
+/// The durable, private proof summary for the reopened TextEdit receiver.
+/// Deliberately omit the receiver's labels, description, frame, ancestry,
+/// document URL, and document contents.
+#[derive(serde::Serialize)]
+struct OwnedFirstSaveRevisitReceiverAudit<'a> {
+    window_id: &'a str,
+    window_object_ref: &'a interaction_contracts::desktop::ids::ObjectRef,
+    actual_object_ref: &'a interaction_contracts::desktop::ids::ObjectRef,
+    profile: OwnedDocumentProfile,
+    scope_complete: bool,
+    profile_eligible: bool,
+    marked_range_stable_unmarked: bool,
+    observer_state: OwnedScopeObserverState,
+    secure: bool,
+    document_binding_verified: bool,
+    document_binding: &'a DocumentBindingEvidence,
+    value_readback: &'a OwnedDocumentValueReadback,
+}
+
+/// This record is written in the same transaction as the verified Root effect
+/// so downstream auditors can inspect the exact Source proof that completed it.
+#[derive(serde::Serialize)]
+struct OwnedFirstSaveRevisitAudit<'a> {
+    version: u8,
+    root_task_id: &'a RootTaskId,
+    task_revision: u64,
+    root_epoch: u64,
+    transition_id: &'a str,
+    save_attempt_id: &'a AttemptId,
+    edit_intent_id: &'a str,
+    commit_intent_id: &'a str,
+    effect_result_id: &'a str,
+    effect_revision: u64,
+    session_epoch: u64,
+    source: crate::engine::owned_revisit::OwnedFirstSavePromotedSourceSummary,
+    value_observed_ms: u64,
+    verified_ms: u64,
+    max_age_ms: u64,
+    reopen_boundary_ms: u64,
+    receiver: OwnedFirstSaveRevisitReceiverAudit<'a>,
+}
+
+const MAX_OWNED_FIRST_SAVE_REVISIT_AUDIT_BYTES: usize = 8 * 1024;
+
+pub(crate) fn conclude_owned_first_save_revisit(
+    storage: &mut Storage,
+    evidence: OwnedFirstSaveRevisitConclusion<'_>,
+) -> Result<EffectResult, StoreError> {
+    let origin = &evidence.origin;
+    let witness = &origin.witness;
+    let scope = &witness.scope;
+    let chain = &witness.receipt_chain;
+    let goal_scope = evidence.goal.allowed_owned_document_scope.as_ref();
+    let expected_path =
+        goal_scope.map(|allowed| format!("{}/{}", allowed.output_directory, allowed.file_name));
+    let edit_receipt = chain.receipts.first();
+    let open_save_receipt = chain.receipts.get(1);
+    let commit_receipt = chain.receipts.last();
+    let ExpectedValue::Text { value } = &evidence.goal.desired else {
+        return Err(StoreError::Conflict(
+            "first-save revisit goal is not text".into(),
+        ));
+    };
+    let expected_sha256 = format!("{:x}", Sha256::digest(value.as_bytes()));
+    let expected_reopened_clock_domain = format!("macos/{}/wall", evidence.proof.session_epoch);
+    let Some(before_receiver) = witness
+        .source_reads
+        .first()
+        .and_then(|read| read.receiver.as_ref())
+    else {
+        return Err(StoreError::Conflict(
+            "first-save origin lacks its original receiver summary".into(),
+        ));
+    };
+    let Some(edited_receiver) = witness
+        .source_reads
+        .get(1)
+        .and_then(|read| read.receiver.as_ref())
+    else {
+        return Err(StoreError::Conflict(
+            "first-save origin lacks its edited receiver summary".into(),
+        ));
+    };
+    let (Some(edit_receipt), Some(open_save_receipt), Some(commit_receipt)) =
+        (edit_receipt, open_save_receipt, commit_receipt)
+    else {
+        return Err(StoreError::Conflict(
+            "first-save revisit lacks its five-stage receipt chain".into(),
+        ));
+    };
+    let reopened_readback = evidence.proof.receiver.value_readback.as_ref();
+    let transition_ref = RequestId::new(evidence.transition_id.to_owned())
+        .map_err(|error| StoreError::Corrupt(error.to_string()))?;
+    let expected_operations = [
+        OwnedDocumentOperation::WriteRequestedContents,
+        OwnedDocumentOperation::Save,
+        OwnedDocumentOperation::Close,
+        OwnedDocumentOperation::ReopenAndReadBack,
+    ];
+    let scope_valid = scope.validate().is_ok()
+        && scope.root_task_id == evidence.goal.root_task_id
+        && scope.task_revision == evidence.goal.task_revision
+        && scope.root_epoch == evidence.root_epoch;
+    let source_chain_valid = chain.receipts.len() == OwnedFirstSaveStage::ORDERED.len()
+        && witness.source_reads.len() == OwnedFirstSaveStage::ORDERED.len()
+        && witness
+            .source_reads
+            .iter()
+            .zip(OwnedFirstSaveStage::ORDERED)
+            .enumerate()
+            .all(|(index, (read, stage))| {
+                read.stage == stage
+                    && read.target_ref == stage.target_ref()
+                    && read.read.session_epoch == scope.session_epoch
+                    && read.read.source_sequence > 0
+                    && read.read.observed_ms > 0
+                    && read.read.valid_until_ms > read.read.observed_ms
+                    && read.read.source_session_id == witness.source_reads[0].read.source_session_id
+                    && read.read.clock_domain == witness.source_reads[0].read.clock_domain
+                    && read.read.identity_boundary == witness.source_reads[0].read.identity_boundary
+                    && read.proof_sha256.len() == 64
+                    && read
+                        .proof_sha256
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    && !witness.source_reads[..index]
+                        .iter()
+                        .any(|prior| prior.read.snapshot_id == read.read.snapshot_id)
+                    && (index == 0
+                        || (read.read.source_sequence
+                            > witness.source_reads[index - 1].read.source_sequence
+                            && read.read.observed_ms > chain.receipts[index - 1].input_end_ms))
+                    && read.read.observed_ms <= chain.receipts[index].submitted_at_ms
+                    && chain.receipts[index].target_ref == read.target_ref
+                    && match (&read.receiver, index) {
+                        (Some(receiver), 0) => {
+                            receiver.plain_text
+                                && receiver.value_sha256.is_none()
+                                && receiver.value_byte_count.is_none()
+                                && receiver.value_observed_ms.is_none()
+                        }
+                        (Some(receiver), 1) => {
+                            receiver.plain_text
+                                && receiver.value_sha256.as_deref()
+                                    == Some(expected_sha256.as_str())
+                                && receiver.value_byte_count
+                                    == Some(scope.requested_content_byte_count)
+                                && receiver.value_observed_ms.is_some_and(|observed| {
+                                    observed >= read.read.observed_ms
+                                        && observed <= chain.receipts[index].submitted_at_ms
+                                        && observed < read.read.valid_until_ms
+                                })
+                        }
+                        (None, 2..=4) => true,
+                        _ => false,
+                    }
+            });
+    let valid = owned_revisit_goal_supported(evidence.goal)
+        && evidence.goal.validate().is_ok()
+        && scope_valid
+        && goal_scope.is_some_and(|allowed| {
+            allowed.task_id == scope.task_id
+                && allowed.application.bundle_id == evidence.goal.scope.app
+                && allowed.document_format == OwnedDocumentFormat::PlainText
+                && allowed.initial_state == OwnedDocumentInitialState::AbsentUntitledFirstSave
+                && allowed.no_other_files
+                && allowed.operations.as_slice() == expected_operations.as_slice()
+                && expected_path.as_deref() == Some(evidence.registration.document_path.as_str())
+        })
+        && chain.validate().is_ok()
+        && source_chain_valid
+        && witness.saved_document.validate().is_ok()
+        && witness.saved_document.scope == *scope
+        && witness.saved_document.source_session_id
+            == witness.source_reads[0].read.source_session_id
+        && witness.saved_document.clock_domain == witness.source_reads[0].read.clock_domain
+        && witness.saved_document.identity_boundary
+            == witness.source_reads[0].read.identity_boundary
+        && witness.saved_document.source_sequence > witness.source_reads[4].read.source_sequence
+        && witness.source_reads[0].stage == OwnedFirstSaveStage::EditReceiver
+        && witness.source_reads[1].stage == OwnedFirstSaveStage::OpenSavePanel
+        && before_receiver.plain_text
+        && edited_receiver.plain_text
+        && before_receiver.object_ref == edited_receiver.object_ref
+        && before_receiver.registration_id == edited_receiver.registration_id
+        && before_receiver.process == edited_receiver.process
+        && before_receiver.window_id == edited_receiver.window_id
+        && witness.saved_document.receiver_object_ref == edited_receiver.object_ref
+        && edited_receiver.value_sha256.as_deref() == Some(expected_sha256.as_str())
+        && edited_receiver.value_byte_count == Some(value.len() as u32)
+        && edited_receiver.value_observed_ms.is_some_and(|observed| {
+            observed > edit_receipt.input_end_ms && observed <= open_save_receipt.submitted_at_ms
+        })
+        && witness.source_reads[1].read.observed_ms > edit_receipt.input_end_ms
+        && witness.source_reads[1].read.observed_ms <= open_save_receipt.submitted_at_ms
+        && edit_receipt.stage == OwnedFirstSaveStage::EditReceiver
+        && commit_receipt.stage == OwnedFirstSaveStage::CommitSave
+        && commit_receipt.intent_id == evidence.save_intent_id
+        && edit_receipt.scope.attempt_id == *evidence.save_attempt_id
+        && scope.attempt_id == *evidence.save_attempt_id
+        && evidence.save_span
+            == (TimeSpan {
+                from_ms: commit_receipt.submitted_at_ms,
+                to_ms: commit_receipt.input_end_ms,
+            })
+        && edit_receipt.submitted_at_ms <= edit_receipt.input_end_ms
+        && edit_receipt.input_end_ms <= edited_receiver.value_observed_ms.unwrap_or_default()
+        && witness.saved_document.observed_ms > commit_receipt.receipt_at_ms
+        && origin.completed_ms == commit_receipt.receipt_at_ms
+        && evidence.old_registration.validate_identity().is_ok()
+        && evidence.old_registration.registration_id == evidence.old_registration_id
+        && origin.promoted_source.validate()
+        && origin.promoted_source.registration_id == evidence.old_registration.registration_id
+        && origin.promoted_source.process == evidence.old_registration.process_identity()
+        && origin.promoted_source.identity_boundary.namespace == evidence.old_source_namespace
+        && origin.promoted_source.identity_boundary.namespace
+            != witness.saved_document.identity_boundary.namespace
+        && origin.promoted_source.observed_ms > witness.saved_document.observed_ms
+        && origin.promoted_source.value_sha256 == evidence.expected_sha256
+        && origin.promoted_source.value_byte_count == evidence.expected_byte_length
+        && origin.promoted_source.clock_domain == evidence.clock_domain
+        && evidence.reopened_clock_domain == expected_reopened_clock_domain
+        && origin.promoted_source.valid_until_ms > origin.promoted_source.observed_ms
+        && evidence.save_span.to_ms < origin.promoted_source.observed_ms
+        && evidence.reopen_boundary_ms > origin.completed_ms
+        && evidence.reopen_boundary_ms <= evidence.now_ms
+        && evidence.old_registration.registration_id == evidence.old_registration_id
+        && evidence.registration.registration_id != evidence.old_registration_id
+        && evidence.old_registration.document_path == evidence.registration.document_path
+        && evidence.main_file_sha256 == evidence.expected_sha256
+        && evidence.main_file_byte_length == evidence.expected_byte_length
+        && evidence.expected_sha256 == expected_sha256
+        && evidence.expected_byte_length as usize == value.len()
+        && evidence.registration.bundle_id == evidence.goal.scope.app
+        && evidence.registration.document_sha256 == evidence.expected_sha256
+        && evidence.registration.validate_identity().is_ok()
+        && evidence.proof.semantic_target == evidence.goal.target.semantic_target
+        && evidence
+            .proof
+            .validate_registration(evidence.registration)
+            .is_ok()
+        && evidence
+            .proof
+            .validate_at(evidence.now_ms, evidence.max_age_ms)
+            .is_ok()
+        && evidence.proof.receiver.provenance.observed_ms > evidence.reopen_boundary_ms
+        && evidence.proof.receiver.provenance.clock_domain == evidence.reopened_clock_domain
+        && evidence
+            .proof
+            .receiver
+            .provenance
+            .identity_boundary
+            .namespace
+            != evidence.old_source_namespace
+        && reopened_readback.is_some_and(|readback| {
+            readback.sha256 == evidence.expected_sha256
+                && readback.utf8_byte_count == evidence.expected_byte_length
+                && readback.observed_ms > evidence.reopen_boundary_ms
+                && readback.observed_ms <= evidence.now_ms
+        })
+        && evidence.main_file_byte_length <= 2048
+        && evidence.save_span.from_ms <= evidence.save_span.to_ms;
+    if !valid {
+        return Err(StoreError::Conflict(
+            "first-save revisit evidence does not match the frozen root, edit chain, file lineage, and fresh read".into(),
+        ));
+    }
+
+    let history = VerificationStore::history(storage.read(), evidence.goal.root_task_id.as_str())?;
+    let revision = history
+        .iter()
+        .map(|result| result.revision)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Corrupt("verification revision overflow".into()))?;
+    let result = EffectResult {
+        result_id: RequestId::new(format!("effect-{}", evidence.goal.root_task_id))
+            .map_err(|error| StoreError::Corrupt(error.to_string()))?,
+        revision,
+        root_task_id: evidence.goal.root_task_id.clone(),
+        attempt_id: Some(evidence.save_attempt_id.clone()),
+        intent_id: Some(edit_receipt.intent_id.clone()),
+        predicate: "goal.required@1".into(),
+        target: Some(evidence.goal.target.semantic_target.clone()),
+        status: EffectStatus::Satisfied,
+        evidence_group: [
+            witness.source_reads[0].read.snapshot_id.clone(),
+            witness.source_reads[1].read.snapshot_id.clone(),
+            witness.saved_document.snapshot_id.clone(),
+            origin.promoted_source.snapshot_id.clone(),
+            evidence.proof.receiver.provenance.snapshot_id.clone(),
+            transition_ref,
+        ]
+        .into_iter()
+        .collect(),
+        input_span: Some(TimeSpan {
+            from_ms: edit_receipt.submitted_at_ms,
+            to_ms: edit_receipt.input_end_ms,
+        }),
+        observed_ms: reopened_readback.expect("checked above").observed_ms,
+        confirmation_scope: ConfirmationScope::UiRevisit,
+        causality: Causality::Unknown,
+    };
+    let reopened_receiver = &evidence.proof.receiver;
+    let reopened_value = reopened_readback.expect("the reopened value was validated above");
+    let source = crate::engine::owned_revisit::OwnedFirstSavePromotedSourceSummary::from_evidence(
+        reopened_receiver,
+    )
+    .map_err(StoreError::Conflict)?;
+    let edit_intent_id = &edit_receipt.intent_id;
+    let commit_intent_id = &commit_receipt.intent_id;
+    let audit = OwnedFirstSaveRevisitAudit {
+        version: 1,
+        root_task_id: &evidence.goal.root_task_id,
+        task_revision: evidence.goal.task_revision,
+        root_epoch: evidence.root_epoch,
+        transition_id: evidence.transition_id,
+        save_attempt_id: evidence.save_attempt_id,
+        edit_intent_id,
+        commit_intent_id,
+        effect_result_id: result.result_id.as_str(),
+        effect_revision: result.revision,
+        session_epoch: evidence.proof.session_epoch,
+        source,
+        value_observed_ms: reopened_value.observed_ms,
+        verified_ms: evidence.now_ms,
+        max_age_ms: evidence.max_age_ms,
+        reopen_boundary_ms: evidence.reopen_boundary_ms,
+        receiver: OwnedFirstSaveRevisitReceiverAudit {
+            window_id: &reopened_receiver.window_id,
+            window_object_ref: &reopened_receiver.window_object_ref,
+            actual_object_ref: &reopened_receiver.actual_object_ref,
+            profile: reopened_receiver.profile,
+            scope_complete: reopened_receiver.scope_complete,
+            profile_eligible: reopened_receiver.profile_eligible,
+            marked_range_stable_unmarked: reopened_receiver.marked_range_stable_unmarked,
+            observer_state: reopened_receiver.observer_state,
+            secure: reopened_receiver.secure,
+            document_binding_verified: reopened_receiver.document_binding_verified,
+            document_binding: &reopened_receiver.document_binding,
+            value_readback: reopened_value,
+        },
+    };
+    let audit_detail = serde_json::to_string(&audit).map_err(|error| {
+        StoreError::Corrupt(format!("cannot encode first-save revisit audit: {error}"))
+    })?;
+    if audit_detail.len() > MAX_OWNED_FIRST_SAVE_REVISIT_AUDIT_BYTES {
+        return Err(StoreError::Corrupt(
+            "first-save revisit audit exceeds its byte limit".into(),
+        ));
+    }
+    let verified_at_ms = i64::try_from(evidence.now_ms)
+        .map_err(|_| StoreError::Corrupt("first-save revisit audit time overflow".into()))?;
+    storage.transaction::<_, StoreError>(|tx| {
+        VerificationStore::insert(tx, &result)?;
+        tx.execute(
+            "INSERT INTO event_log (at_ms, root_id, kind, detail) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                verified_at_ms,
+                evidence.goal.root_task_id.as_str(),
+                "owned_first_save_revisit_verified",
+                audit_detail,
+            ],
+        )?;
+        Ok(())
+    })?;
+    Ok(result)
+}
+
 pub fn conclude_current_ui(storage: &mut Storage, result: EffectResult) -> Result<(), StoreError> {
     if ![
         "window.active@1",
@@ -1727,7 +2454,6 @@ pub fn conclude_current_ui(storage: &mut Storage, result: EffectResult) -> Resul
         "radio_group.selected_value@1",
         "keyboard.value@1",
         "text.value@1",
-        "browser.checkbox_state@1",
     ]
     .contains(&result.predicate.as_str())
         || result.status != EffectStatus::Satisfied
@@ -1743,6 +2469,190 @@ pub fn conclude_current_ui(storage: &mut Storage, result: EffectResult) -> Resul
         ));
     }
     storage.transaction::<_, StoreError>(|tx| VerificationStore::insert(tx, &result))
+}
+
+/// Persist the browser-specific witness and its root-level frozen-goal
+/// conclusion atomically. Browser effects may only enter this path as the
+/// verifier's private typed proof, never as a caller-constructed EffectResult.
+#[derive(Clone, Copy)]
+pub(crate) struct BrowserCurrentUiCompletionContext<'a> {
+    pub(crate) root_id: &'a RootTaskId,
+    pub(crate) task_revision: u64,
+    pub(crate) root_epoch: u64,
+    pub(crate) attempt_id: &'a AttemptId,
+    pub(crate) intent_id: Option<&'a str>,
+    pub(crate) attempt_deadline_ms: u64,
+}
+
+#[cfg(test)]
+pub(crate) fn conclude_browser_current_ui(
+    storage: &mut Storage,
+    goal: &GoalSpec,
+    active_root_id: &RootTaskId,
+    active_task_revision: u64,
+    active_root_epoch: u64,
+    proof: BrowserCurrentUiProof,
+) -> Result<EffectResult, StoreError> {
+    let attempt_id = proof.input.attempt_id.clone();
+    let intent_id = proof.input.intent_id.clone();
+    let deadline_ms = proof.input.deadline_ms;
+    storage.transaction::<_, StoreError>(|tx| {
+        write_browser_current_ui_conclusion(
+            tx,
+            goal,
+            BrowserCurrentUiCompletionContext {
+                root_id: active_root_id,
+                task_revision: active_task_revision,
+                root_epoch: active_root_epoch,
+                attempt_id: &attempt_id,
+                intent_id: intent_id.as_deref(),
+                attempt_deadline_ms: deadline_ms,
+            },
+            proof,
+        )
+    })
+}
+
+/// Transaction-scoped form used by TaskRuntime when the verified browser
+/// result, attempt settlement, and frozen-goal completion must commit together.
+pub(crate) fn write_browser_current_ui_conclusion(
+    tx: &Transaction<'_>,
+    goal: &GoalSpec,
+    active: BrowserCurrentUiCompletionContext<'_>,
+    proof: BrowserCurrentUiProof,
+) -> Result<EffectResult, StoreError> {
+    let input = proof.input.clone();
+    let profile = input.browser_page_profile;
+    let expected_matches_goal = match (&goal.desired, &input.expected) {
+        (ExpectedValue::Bool { value: goal }, BrowserCurrentUiExpected::Checkbox(proof)) => {
+            !profile.is_text_input() && goal == proof
+        }
+        (ExpectedValue::Text { value: goal }, BrowserCurrentUiExpected::Text(proof)) => {
+            profile.is_text_input() && goal == proof
+        }
+        _ => false,
+    };
+    let (snapshot_id, observed_ms) = match &proof.witness {
+        BrowserCurrentUiWitness::Checkbox(witness) => {
+            witness.validate().map_err(|_| {
+                StoreError::Conflict("browser CurrentUi checkbox witness is invalid".into())
+            })?;
+            if profile.is_text_input()
+                || input.original_binding != BrowserTargetBinding::Checkbox(witness.binding.clone())
+                || !matches!(&input.expected, BrowserCurrentUiExpected::Checkbox(expected)
+                    if witness.observed_checked == *expected)
+            {
+                return Err(StoreError::Conflict(
+                    "browser CurrentUi checkbox witness does not match its registered proof".into(),
+                ));
+            }
+            (witness.snapshot_id.as_str(), witness.observed_ms)
+        }
+        BrowserCurrentUiWitness::TextInput(witness) => {
+            witness.validate().map_err(|_| {
+                StoreError::Conflict("browser CurrentUi text witness is invalid".into())
+            })?;
+            if !profile.is_text_input()
+                || input.original_binding
+                    != BrowserTargetBinding::TextInput(witness.binding.clone())
+                || !matches!(&input.expected, BrowserCurrentUiExpected::Text(expected)
+                    if witness.text_input.value == *expected)
+            {
+                return Err(StoreError::Conflict(
+                    "browser CurrentUi text witness does not match its registered proof".into(),
+                ));
+            }
+            (witness.snapshot_id.as_str(), witness.observed_ms)
+        }
+    };
+    let input_span = match input.fence {
+        BrowserCurrentUiFence::Submitted { input_span } => Some(input_span),
+        BrowserCurrentUiFence::NoInputNeeded { .. } => None,
+    };
+    let causality = match input.fence {
+        BrowserCurrentUiFence::Submitted { .. } => Causality::Unknown,
+        BrowserCurrentUiFence::NoInputNeeded { .. } => Causality::NotApplicable,
+    };
+    let evidence_id = RequestId::new(snapshot_id.to_owned())
+        .map_err(|_| StoreError::Conflict("browser CurrentUi proof id is invalid".into()))?;
+    let expected_predicate = if profile.is_text_input() {
+        "browser.text_value@1"
+    } else {
+        "browser.checkbox_state@1"
+    };
+    let proof_matches_goal = goal.validate().is_ok()
+        && goal.execution_domain
+            == interaction_contracts::desktop::domain::ExecutionDomain::HeadlessBrowser
+        && goal.browser_page_profile == Some(profile)
+        && &goal.root_task_id == active.root_id
+        && goal.root_task_id == input.root_task_id
+        && goal.task_revision == active.task_revision
+        && input.task_revision == active.task_revision
+        && input.root_epoch == active.root_epoch
+        && input.root_epoch != 0
+        && &input.attempt_id == active.attempt_id
+        && input.intent_id.as_deref() == active.intent_id
+        && input.deadline_ms == active.attempt_deadline_ms
+        && input.goal_app == profile.app()
+        && goal.scope.app == input.goal_app
+        && goal.target.semantic_target.as_str() == profile.semantic_target()
+        && goal.target.label == profile.label()
+        && goal.target.role_hint.as_deref() == Some(profile.role())
+        && goal.desired == input.expected.goal_value()
+        && expected_matches_goal
+        && proof.result.result_id == browser_effect_result_id(&input.attempt_id, snapshot_id)
+        && proof.result.revision == 1
+        && proof.result.root_task_id == goal.root_task_id
+        && proof.result.attempt_id.as_ref() == Some(&input.attempt_id)
+        && proof.result.intent_id.as_deref() == input.intent_id.as_deref()
+        && proof.result.predicate == expected_predicate
+        && proof.result.target.as_ref() == Some(&goal.target.semantic_target)
+        && proof.result.status == EffectStatus::Satisfied
+        && proof.result.evidence_group.len() == 1
+        && proof.result.evidence_group.first() == Some(&evidence_id)
+        && proof.result.input_span == input_span
+        && proof.result.observed_ms == observed_ms
+        && proof.result.confirmation_scope == ConfirmationScope::CurrentUi
+        && proof.result.causality == causality;
+    if !proof_matches_goal
+        || validate_browser_current_ui_input(&input).is_err()
+        || !BrowserTargetBinding::profile_binding(profile, &input.original_binding)
+    {
+        return Err(StoreError::Conflict(
+            "browser CurrentUi proof does not match the active frozen goal".into(),
+        ));
+    }
+
+    let proof_result = proof.result;
+    let root_result_id = RequestId::new(format!("effect-{}", goal.root_task_id))
+        .map_err(|error| StoreError::Conflict(error.to_string()))?;
+    let previous_revision = VerificationStore::history(tx, goal.root_task_id.as_str())?
+        .iter()
+        .map(|result| result.revision)
+        .max()
+        .unwrap_or(0)
+        .max(proof_result.revision);
+    let revision = previous_revision
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Corrupt("verification revision overflow".into()))?;
+    let goal_result = EffectResult {
+        result_id: root_result_id,
+        revision,
+        root_task_id: goal.root_task_id.clone(),
+        attempt_id: Some(input.attempt_id.clone()),
+        intent_id: input.intent_id.clone(),
+        predicate: "goal.required@1".into(),
+        target: Some(goal.target.semantic_target.clone()),
+        status: EffectStatus::Satisfied,
+        evidence_group: proof_result.evidence_group.clone(),
+        input_span: proof_result.input_span,
+        observed_ms: proof_result.observed_ms,
+        confirmation_scope: goal.confirmation_scope,
+        causality: proof_result.causality,
+    };
+    VerificationStore::insert(tx, &proof_result)?;
+    VerificationStore::insert(tx, &goal_result)?;
+    Ok(goal_result)
 }
 
 /// Prove that an AX text setter's value is visible in a new normal-window
@@ -2034,6 +2944,43 @@ pub fn scroll_target_bound(
     TriState::True
 }
 
+/// Verify LIST-03 search completion from a strictly newer same-scope row
+/// census. The result is positive visibility evidence only; a missing or
+/// incomplete census never becomes a whole-list absence claim.
+pub fn row_viewport_target_visible(
+    state: &StateCore,
+    bindings: &mut BindingReducer,
+    target: &TargetSpec,
+    now_ms: u64,
+    max_age_ms: u64,
+    floor_ms: u64,
+) -> TriState {
+    let Some(row) = target.row.as_ref() else {
+        return TriState::Unknown;
+    };
+    let Some(env) = state.latest_since(floor_ms) else {
+        return TriState::Unknown;
+    };
+    if env.snapshot.observed_ms <= floor_ms
+        || env.snapshot.observed_ms > now_ms
+        || now_ms.saturating_sub(env.snapshot.observed_ms) > max_age_ms
+        || row_scope_coverage(&env.snapshot, &row.table_scope).is_err()
+    {
+        return TriState::Unknown;
+    }
+    let Ok(binding) = bindings.bind_row(env, target, now_ms, max_age_ms) else {
+        return TriState::Unknown;
+    };
+    if binding.source.source_sequence != env.snapshot.source_sequence
+        || binding.snapshot_id != env.snapshot.snapshot_id
+        || binding.env_revision != env.revision
+        || binding.table_scope != row.table_scope
+    {
+        return TriState::Unknown;
+    }
+    TriState::True
+}
+
 /// Selection requires a new normal-window binding after the menu has closed.
 /// A menu callback, a disappeared menu or an input receipt cannot prove it.
 #[allow(clippy::too_many_arguments)]
@@ -2163,8 +3110,9 @@ mod tests {
         TableScopeCandidate, TableScopePathElement, TableScopeSearch, TableScopeSearchState,
     };
     use interaction_contracts::desktop::task::{
-        ConfirmationScope, ExpectedValue, RootBudgetSpec, RowColumnConditionSpec, RowContainerRole,
-        RowContainerScope, RowTableScope, RowTargetSpec, TargetSpec, TaskScope,
+        AllowedRowEditScope, ConfirmationScope, ExpectedValue, RootBudgetSpec,
+        RowColumnConditionSpec, RowContainerRole, RowContainerScope, RowTableScope, RowTargetSpec,
+        TargetSpec, TaskScope,
     };
     use sim_world::app::{Applied, SimApp, SnapshotMeta};
 
@@ -2192,10 +3140,16 @@ mod tests {
             role_hint: Some("AXRow".into()),
             row: Some(RowTargetSpec {
                 table_scope: RowTableScope {
-                    scroll_path: vec![RowContainerScope {
-                        role: RowContainerRole::AxScrollArea,
-                        label: "Saved views".into(),
-                    }],
+                    scroll_path: vec![
+                        RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: "Preferences content".into(),
+                        },
+                        RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: "Saved views".into(),
+                        },
+                    ],
                     column_headers: vec!["Entry".into()],
                 },
                 conditions: vec![RowColumnConditionSpec {
@@ -2222,6 +3176,9 @@ mod tests {
                 account: None,
             },
             allowed_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
             scoped_revisit: None,
             scoped_commit: None,
             target,
@@ -2246,6 +3203,96 @@ mod tests {
                 max_observations: 8,
                 max_recoveries: 1,
                 max_replans: 1,
+            },
+        }
+    }
+
+    fn list04_row_edit_scope() -> AllowedRowEditScope {
+        AllowedRowEditScope {
+            application: "Interaction Fixture".into(),
+            target: RowTargetSpec {
+                table_scope: RowTableScope {
+                    scroll_path: vec![
+                        RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: "Preferences content".into(),
+                        },
+                        RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: "Records".into(),
+                        },
+                    ],
+                    column_headers: vec!["Record".into(), "Status".into(), "Updated".into()],
+                },
+                conditions: vec![RowColumnConditionSpec {
+                    column_name: "Record".into(),
+                    value: ExpectedValue::Text {
+                        value: "North team record 01".into(),
+                    },
+                }],
+            },
+            editor: "Status".into(),
+            desired: "Reviewed".into(),
+            no_unrelated_rows: true,
+            no_unrelated_controls: true,
+        }
+    }
+
+    fn list04_row_edit_goal(scope: &AllowedRowEditScope) -> GoalSpec {
+        let target = SemanticTargetRef::new("record-row").unwrap();
+        GoalSpec {
+            root_task_id: RootTaskId::new("list04-readback-root").unwrap(),
+            task_revision: 1,
+            execution_domain:
+                interaction_contracts::desktop::domain::ExecutionDomain::ForegroundNative,
+            browser_page_profile: None,
+            user_text: "Set this record to Reviewed".into(),
+            scope: TaskScope {
+                app: "com.lingxi.computer-user.mvp-fixture".into(),
+                account: None,
+            },
+            allowed_scope: None,
+            allowed_row_edit_scope: Some(scope.clone()),
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
+            scoped_revisit: None,
+            scoped_commit: None,
+            target: TargetSpec {
+                semantic_target: target.clone(),
+                label: "North team record 01".into(),
+                group: None,
+                role_hint: Some("AXRow".into()),
+                row: Some(scope.target.clone()),
+            },
+            desired: ExpectedValue::Text {
+                value: "Reviewed".into(),
+            },
+            confirmation_scope: ConfirmationScope::UiRevisit,
+            max_effect_class: EffectClass::ReversibleEdit,
+            required: Predicate::And {
+                of: vec![
+                    Predicate::ContextMatches {
+                        app: "com.lingxi.computer-user.mvp-fixture".into(),
+                    },
+                    Predicate::RowSelected {
+                        target: target.clone(),
+                        observed_after_action: true,
+                    },
+                    Predicate::RowCellValueEquals {
+                        target: target.clone(),
+                        column_name: "Status".into(),
+                        expected: "Reviewed".into(),
+                        observed_after_action: true,
+                    },
+                    Predicate::Revisited { target },
+                ],
+            },
+            budget: RootBudgetSpec {
+                deadline_ms: 10_000,
+                max_attempts: 4,
+                max_observations: 8,
+                max_recoveries: 0,
+                max_replans: 0,
             },
         }
     }
@@ -2293,6 +3340,8 @@ mod tests {
             height: 300.0,
         };
         let table_frame = scroll_frame;
+        let outer_scroll_ref =
+            interaction_contracts::desktop::ids::ObjectRef::new("row-preferences-scroll").unwrap();
         let scroll_ref = interaction_contracts::desktop::ids::ObjectRef::new("row-scroll").unwrap();
         let table_ref = interaction_contracts::desktop::ids::ObjectRef::new("row-table").unwrap();
         let column_ref = interaction_contracts::desktop::ids::ObjectRef::new("row-column").unwrap();
@@ -2332,15 +3381,26 @@ mod tests {
             width: table_frame.width,
             height: 24.0,
         };
+        let mut outer_scroll = object(
+            outer_scroll_ref.as_str(),
+            Some(root_ref.clone()),
+            "AXScrollArea",
+            window_frame,
+            ObjectIdentityContinuity::NotificationCovered,
+        );
+        outer_scroll.description = Some("Preferences content".into());
+        let mut scroll = object(
+            scroll_ref.as_str(),
+            Some(outer_scroll_ref.clone()),
+            "AXScrollArea",
+            scroll_frame,
+            ObjectIdentityContinuity::NotificationCovered,
+        );
+        scroll.description = Some("Saved views".into());
         let mut objects = vec![
             root,
-            object(
-                scroll_ref.as_str(),
-                Some(root_ref),
-                "AXScrollArea",
-                scroll_frame,
-                ObjectIdentityContinuity::NotificationCovered,
-            ),
+            outer_scroll,
+            scroll,
             object(
                 table_ref.as_str(),
                 Some(scroll_ref.clone()),
@@ -2440,6 +3500,256 @@ mod tests {
         snapshot
     }
 
+    fn row_edit_snapshot(
+        sequence: u64,
+        observed_ms: u64,
+        selected: Option<bool>,
+        rows: &[(&str, ObjectIdentityContinuity, &str, f64)],
+        cell_status: &str,
+        popup_status: &str,
+    ) -> StructureSnapshot {
+        let mut snapshot = row_snapshot(sequence, observed_ms, selected, rows, true);
+        let table = &mut snapshot.table_viewports[0];
+        let table_ref = table.table_instance_ref.clone();
+        let window_id = snapshot
+            .global_focus
+            .known_window_for_app(&snapshot.app)
+            .unwrap()
+            .to_owned();
+        let status_column_ref = ObjectRef::new("row-status-column").unwrap();
+        let updated_column_ref = ObjectRef::new("row-updated-column").unwrap();
+        let status_header_ref = ObjectRef::new("row-status-header").unwrap();
+        let updated_header_ref = ObjectRef::new("row-updated-header").unwrap();
+        let status_column_frame = Rect {
+            x: table.table_frame.x + 180.0,
+            y: table.table_frame.y,
+            width: 160.0,
+            height: table.table_frame.height,
+        };
+        let updated_column_frame = Rect {
+            x: table.table_frame.x + 340.0,
+            y: table.table_frame.y,
+            width: 200.0,
+            height: table.table_frame.height,
+        };
+        table.columns[0].header = Some("Record".into());
+        table.columns[0].ax_index = Some(0);
+        table.columns.push(TableViewportColumn {
+            instance_ref: Some(status_column_ref.clone()),
+            parent_instance_ref: table_ref.clone(),
+            frame: status_column_frame,
+            header_instance_ref: Some(status_header_ref.clone()),
+            header: Some("Status".into()),
+            ax_index: Some(1),
+        });
+        table.columns.push(TableViewportColumn {
+            instance_ref: Some(updated_column_ref.clone()),
+            parent_instance_ref: table_ref.clone(),
+            frame: updated_column_frame,
+            header_instance_ref: Some(updated_header_ref.clone()),
+            header: Some("Updated".into()),
+            ax_index: Some(2),
+        });
+        let inner_scroll_ref = table.scroll_container_instance_ref.clone();
+        let outer_scroll_ref = ObjectRef::new("row-preferences-scroll").unwrap();
+        if let Some(scroll) = snapshot
+            .objects
+            .iter_mut()
+            .find(|object| object.instance_ref == inner_scroll_ref)
+        {
+            scroll.description = Some("Records".into());
+        }
+        if let Some(header) = snapshot
+            .objects
+            .iter_mut()
+            .find(|object| object.instance_ref.as_str() == "row-header")
+        {
+            header.description = Some("Record".into());
+        }
+        for row in &mut table.visible_rows {
+            let row_ref = row.instance_ref.clone().unwrap();
+            let row_frame = row.frame;
+            let record_cell = &mut row.cells[0];
+            record_cell.column_header = Some("Record".into());
+            record_cell.column_ax_index = Some(0);
+            record_cell.column_instance_ref = table.columns[0].instance_ref.clone();
+            record_cell.header_instance_ref = table.columns[0].header_instance_ref.clone();
+            let status_cell_ref =
+                ObjectRef::new(format!("{}-status-cell", row_ref.as_str())).unwrap();
+            let updated_cell_ref =
+                ObjectRef::new(format!("{}-updated-cell", row_ref.as_str())).unwrap();
+            row.cells.push(TableViewportCell {
+                instance_ref: Some(status_cell_ref.clone()),
+                parent_instance_ref: Some(row_ref.clone()),
+                frame: row_frame,
+                row_ax_index: row.ax_index,
+                column_ax_index: Some(1),
+                column_instance_ref: Some(status_column_ref.clone()),
+                header_instance_ref: Some(status_header_ref.clone()),
+                column_header: Some("Status".into()),
+                value: Some(UiValue::Text(cell_status.into())),
+            });
+            row.cells.push(TableViewportCell {
+                instance_ref: Some(updated_cell_ref.clone()),
+                parent_instance_ref: Some(row_ref.clone()),
+                frame: row_frame,
+                row_ax_index: row.ax_index,
+                column_ax_index: Some(2),
+                column_instance_ref: Some(updated_column_ref.clone()),
+                header_instance_ref: Some(updated_header_ref.clone()),
+                column_header: Some("Updated".into()),
+                value: Some(UiValue::Text("3 days ago".into())),
+            });
+            for (reference, parent, role, description, value) in [
+                (
+                    status_cell_ref,
+                    row_ref.clone(),
+                    "AXCell",
+                    None,
+                    Some(UiValue::Text(cell_status.into())),
+                ),
+                (
+                    updated_cell_ref,
+                    row_ref,
+                    "AXCell",
+                    None,
+                    Some(UiValue::Text("3 days ago".into())),
+                ),
+            ] {
+                snapshot.objects.push(UiObject {
+                    instance_ref: reference,
+                    parent: Some(parent),
+                    window_id: window_id.clone(),
+                    role: role.into(),
+                    subrole: None,
+                    title: None,
+                    description,
+                    value,
+                    enabled: true,
+                    focused: false,
+                    frame: row_frame,
+                    actions: vec![],
+                    ax_action_names: None,
+                    in_view: true,
+                    group: None,
+                    secure: false,
+                    scroll: None,
+                    identity_continuity: ObjectIdentityContinuity::ReadScoped,
+                });
+            }
+        }
+        let popup = UiObject {
+            instance_ref: ObjectRef::new("row-status-editor").unwrap(),
+            parent: Some(outer_scroll_ref),
+            window_id: window_id.clone(),
+            role: "AXPopUpButton".into(),
+            subrole: None,
+            title: None,
+            description: Some("Status".into()),
+            value: Some(UiValue::Text(popup_status.into())),
+            enabled: true,
+            focused: false,
+            frame: Rect {
+                x: 360.0,
+                y: 50.0,
+                width: 120.0,
+                height: 32.0,
+            },
+            actions: vec![interaction_contracts::desktop::source::AxActionName::ShowMenu],
+            ax_action_names: None,
+            in_view: true,
+            group: None,
+            secure: false,
+            scroll: None,
+            identity_continuity: ObjectIdentityContinuity::ReadScoped,
+        };
+        snapshot.objects.extend([
+            UiObject {
+                instance_ref: status_column_ref.clone(),
+                parent: Some(table_ref.clone()),
+                window_id: window_id.clone(),
+                role: "AXColumn".into(),
+                subrole: None,
+                title: None,
+                description: None,
+                value: None,
+                enabled: true,
+                focused: false,
+                frame: status_column_frame,
+                actions: vec![],
+                ax_action_names: None,
+                in_view: true,
+                group: None,
+                secure: false,
+                scroll: None,
+                identity_continuity: ObjectIdentityContinuity::NotificationCovered,
+            },
+            UiObject {
+                instance_ref: updated_column_ref.clone(),
+                parent: Some(table_ref),
+                window_id: window_id.clone(),
+                role: "AXColumn".into(),
+                subrole: None,
+                title: None,
+                description: None,
+                value: None,
+                enabled: true,
+                focused: false,
+                frame: updated_column_frame,
+                actions: vec![],
+                ax_action_names: None,
+                in_view: true,
+                group: None,
+                secure: false,
+                scroll: None,
+                identity_continuity: ObjectIdentityContinuity::NotificationCovered,
+            },
+            UiObject {
+                instance_ref: status_header_ref,
+                parent: Some(status_column_ref),
+                window_id: window_id.clone(),
+                role: "AXStaticText".into(),
+                subrole: None,
+                title: Some("Status".into()),
+                description: None,
+                value: None,
+                enabled: true,
+                focused: false,
+                frame: status_column_frame,
+                actions: vec![],
+                ax_action_names: None,
+                in_view: true,
+                group: None,
+                secure: false,
+                scroll: None,
+                identity_continuity: ObjectIdentityContinuity::ReadScoped,
+            },
+            UiObject {
+                instance_ref: updated_header_ref,
+                parent: Some(updated_column_ref),
+                window_id: window_id.clone(),
+                role: "AXStaticText".into(),
+                subrole: None,
+                title: Some("Updated".into()),
+                description: None,
+                value: None,
+                enabled: true,
+                focused: false,
+                frame: updated_column_frame,
+                actions: vec![],
+                ax_action_names: None,
+                in_view: true,
+                group: None,
+                secure: false,
+                scroll: None,
+                identity_continuity: ObjectIdentityContinuity::ReadScoped,
+            },
+            popup,
+        ]);
+        snapshot.observer_coverage = ObserverCoverage::for_projected_objects(&snapshot.objects);
+        snapshot
+    }
+
     fn partial_row_snapshot(
         sequence: u64,
         observed_ms: u64,
@@ -2463,8 +3773,15 @@ mod tests {
         let scope = goal.target.row.unwrap().table_scope;
         let table_instance_ref =
             interaction_contracts::desktop::ids::ObjectRef::new("row-table").unwrap();
+        let outer_scroll_instance_ref =
+            interaction_contracts::desktop::ids::ObjectRef::new("row-preferences-scroll").unwrap();
         let scroll_container_instance_ref =
             interaction_contracts::desktop::ids::ObjectRef::new("row-scroll").unwrap();
+        let outer_scroll = snapshot
+            .objects
+            .iter()
+            .find(|object| object.instance_ref == outer_scroll_instance_ref)
+            .unwrap();
         let scroll = snapshot
             .objects
             .iter()
@@ -2473,14 +3790,22 @@ mod tests {
         let candidate = TableScopeCandidate {
             table_instance_ref,
             scroll_container_instance_ref: scroll_container_instance_ref.clone(),
-            scroll_path: vec![TableScopePathElement {
-                instance_ref: scroll_container_instance_ref,
-                label: "Saved views".into(),
-                frame: scroll.frame,
-            }],
+            scroll_path: vec![
+                TableScopePathElement {
+                    instance_ref: outer_scroll_instance_ref,
+                    label: "Preferences content".into(),
+                    frame: outer_scroll.frame,
+                },
+                TableScopePathElement {
+                    instance_ref: scroll_container_instance_ref,
+                    label: "Saved views".into(),
+                    frame: scroll.frame,
+                },
+            ],
             column_headers: scope.column_headers.clone(),
         };
         snapshot.table_scope_search = Some(TableScopeSearch {
+            row_popup_edit: None,
             requested_scope: scope,
             process_id: snapshot.app.pid,
             window_id: snapshot
@@ -2514,6 +3839,9 @@ mod tests {
             ConfirmationScope::Commit => Predicate::CommitConfirmed {
                 target: target.clone(),
             },
+            ConfirmationScope::ModalCompletion => {
+                unreachable!("ordinary verification goals do not use MODAL completion")
+            }
         });
         GoalSpec {
             root_task_id: RootTaskId::new("root-1").unwrap(),
@@ -2526,6 +3854,9 @@ mod tests {
                 account: None,
             },
             allowed_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
             scoped_revisit: None,
             scoped_commit: None,
             target: TargetSpec {
@@ -2825,6 +4156,193 @@ mod tests {
                 .needs
                 .iter()
                 .any(|need| need.fact.starts_with("row-selected:") && need.requires_input)
+        );
+    }
+
+    #[test]
+    fn list04_row_cell_value_equals_requires_a_new_exact_selected_record_readback() {
+        let scope = list04_row_edit_scope();
+        scope.validate().unwrap();
+        let goal = list04_row_edit_goal(&scope);
+        let pack = AppPack::registered_native("com.lingxi.computer-user.mvp-fixture").unwrap();
+        let target = goal.target.semantic_target.clone();
+        let predicate = Predicate::RowCellValueEquals {
+            target: target.clone(),
+            column_name: "Status".into(),
+            expected: "Reviewed".into(),
+            observed_after_action: true,
+        };
+
+        let mut state = StateCore::new();
+        state.set_session(1);
+        state
+            .admit(
+                row_edit_snapshot(
+                    1,
+                    100,
+                    Some(true),
+                    &[(
+                        "list04-record-before",
+                        ObjectIdentityContinuity::ReadScoped,
+                        "North team record 01",
+                        0.0,
+                    )],
+                    "Open",
+                    "Open",
+                ),
+                101,
+                &pack,
+            )
+            .unwrap();
+        let mut verification = Verification::new(0);
+        verification.note_baseline(TriState::False);
+        verification.record_input(110, 120);
+        verification.visits.set_target_page(Some("records".into()));
+        verification.visits.arm(120);
+        verification.visits.observe(Some("overview"), 130);
+        verification.visits.observe(Some("records"), 140);
+        verification.visits.note_bound(141, Some("records"));
+
+        state
+            .admit(
+                row_edit_snapshot(
+                    2,
+                    150,
+                    Some(true),
+                    &[(
+                        "list04-record-after",
+                        ObjectIdentityContinuity::ReadScoped,
+                        "North team record 01",
+                        0.0,
+                    )],
+                    "Reviewed",
+                    "Reviewed",
+                ),
+                151,
+                &pack,
+            )
+            .unwrap();
+        let bindings = BindingReducer::new();
+        let ctx = EvidenceContext {
+            state: &state,
+            bindings: &bindings,
+            pack: &pack,
+            goal: &goal,
+            now_ms: 151,
+            max_age_ms: 1_000,
+        };
+        assert_eq!(verification.evaluate(&predicate, &ctx), TriState::True);
+        assert_eq!(verification.verdict(&ctx).status, TriState::True);
+
+        state
+            .admit(
+                row_edit_snapshot(
+                    3,
+                    160,
+                    Some(true),
+                    &[(
+                        "list04-record-wrong-status",
+                        ObjectIdentityContinuity::ReadScoped,
+                        "North team record 01",
+                        0.0,
+                    )],
+                    "Open",
+                    "Open",
+                ),
+                161,
+                &pack,
+            )
+            .unwrap();
+        let wrong_status_ctx = EvidenceContext {
+            state: &state,
+            bindings: &bindings,
+            pack: &pack,
+            goal: &goal,
+            now_ms: 161,
+            max_age_ms: 1_000,
+        };
+        assert_eq!(
+            verification.evaluate(&predicate, &wrong_status_ctx),
+            TriState::False,
+            "the row's own Status cell, not the popup receipt, determines the result"
+        );
+
+        state
+            .admit(
+                row_edit_snapshot(
+                    4,
+                    170,
+                    Some(true),
+                    &[(
+                        "list04-record-different-identity",
+                        ObjectIdentityContinuity::ReadScoped,
+                        "South team record 01",
+                        0.0,
+                    )],
+                    "Reviewed",
+                    "Reviewed",
+                ),
+                171,
+                &pack,
+            )
+            .unwrap();
+        let wrong_record_ctx = EvidenceContext {
+            state: &state,
+            bindings: &bindings,
+            pack: &pack,
+            goal: &goal,
+            now_ms: 171,
+            max_age_ms: 1_000,
+        };
+        assert_eq!(
+            verification.evaluate(&predicate, &wrong_record_ctx),
+            TriState::Unknown,
+            "a matching Status in another row does not verify the frozen Record"
+        );
+
+        let mut at_input_floor = StateCore::new();
+        at_input_floor.set_session(1);
+        at_input_floor
+            .admit(
+                row_edit_snapshot(
+                    1,
+                    120,
+                    Some(true),
+                    &[(
+                        "list04-record-at-input-floor",
+                        ObjectIdentityContinuity::ReadScoped,
+                        "North team record 01",
+                        0.0,
+                    )],
+                    "Reviewed",
+                    "Reviewed",
+                ),
+                121,
+                &pack,
+            )
+            .unwrap();
+        let mut floor_verification = Verification::new(0);
+        floor_verification.note_baseline(TriState::False);
+        floor_verification.record_input(110, 120);
+        floor_verification
+            .visits
+            .set_target_page(Some("records".into()));
+        floor_verification.visits.arm(110);
+        floor_verification.visits.observe(Some("overview"), 111);
+        floor_verification.visits.observe(Some("records"), 115);
+        floor_verification.visits.note_bound(116, Some("records"));
+        let at_floor_ctx = EvidenceContext {
+            state: &at_input_floor,
+            bindings: &bindings,
+            pack: &pack,
+            goal: &goal,
+            now_ms: 121,
+            max_age_ms: 1_000,
+        };
+        assert_eq!(
+            floor_verification.evaluate(&predicate, &at_floor_ctx),
+            TriState::Unknown,
+            "a read at the input-end floor is not an after-action readback"
         );
     }
 
@@ -3178,6 +4696,23 @@ mod tests {
         assert!(!visits.left(), "that frame predates arming");
         visits.observe(Some("General"), 120);
         assert!(visits.left());
+    }
+
+    #[test]
+    fn page_visits_wait_for_the_target_page_label() {
+        let mut visits = PageVisits::default();
+        visits.arm(100);
+        visits.observe(Some("Overview"), 120);
+        visits.observe(Some("Settings"), 130);
+        assert!(!visits.left());
+        assert!(!visits.returned());
+
+        visits.set_target_page(Some("Settings".into()));
+        visits.observe(Some("Overview"), 140);
+        visits.observe(Some("Settings"), 150);
+        assert!(visits.left());
+        assert!(visits.returned());
+        assert!(!visits.satisfied());
     }
 
     #[test]
@@ -3541,6 +5076,9 @@ mod uncertainty_tests {
                 account: None,
             },
             allowed_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
             scoped_revisit: None,
             scoped_commit: None,
             target,

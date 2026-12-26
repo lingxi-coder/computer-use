@@ -16,6 +16,7 @@ pub mod backend;
 pub mod config;
 pub mod guard;
 pub mod owned_document_bootstrap;
+pub mod owned_first_save_bootstrap;
 pub mod shell;
 
 pub use backend::{DeviceBackend, SimWorldBackend};

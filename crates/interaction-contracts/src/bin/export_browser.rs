@@ -1,7 +1,8 @@
 //! Schema and synthetic goldens for the isolated browser contract and private control channel.
 use interaction_contracts::desktop::browser::{
     BrowserCheckboxBinding, BrowserCheckboxWitness, BrowserPageProfile, BrowserPageSnapshot,
-    BrowserReadScope, BrowserRefreshRequest, BrowserSourceControl,
+    BrowserReadScope, BrowserRefreshRequest, BrowserSourceControl, BrowserTargetBinding,
+    BrowserTextInputBinding, BrowserTextInputWitness,
     browser_contract_golden_snapshots, derive_browser_checkbox_binding,
 };
 use interaction_contracts::desktop::browser_control::{
@@ -26,6 +27,9 @@ struct BrowserWireContract {
     snapshot: BrowserPageSnapshot,
     binding: BrowserCheckboxBinding,
     witness: BrowserCheckboxWitness,
+    text_input_binding: BrowserTextInputBinding,
+    text_input_witness: BrowserTextInputWitness,
+    target_binding: BrowserTargetBinding,
     scope: BrowserReadScope,
     source_control: BrowserSourceControl,
     refresh_request: BrowserRefreshRequest,

@@ -134,6 +134,9 @@ fn row_goal() -> GoalSpec {
             account: None,
         },
         allowed_scope: None,
+        allowed_row_edit_scope: None,
+        allowed_modal_scope: None,
+        allowed_owned_document_scope: None,
         scoped_revisit: None,
         scoped_commit: None,
         target,
@@ -172,6 +175,7 @@ fn engine_with_row_goal() -> Engine {
         goal: row_goal(),
         pack,
         verification: Verification::new(0),
+        original_browser_scope: None,
         grant: RootGrant {
             root_id: "row-visits-root".into(),
             revision: 1,
@@ -460,7 +464,12 @@ fn structure(
         window_context: None,
         table_scope_search: None,
         table_viewports,
+        modal_context: None,
+        modal_completion_context: None,
+        modal_parent_activation_context: None,
+        row_revisit: None,
         owned_document_evidence: None,
+        owned_untitled_document_evidence: None,
     }
 }
 

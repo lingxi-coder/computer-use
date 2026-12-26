@@ -13,9 +13,18 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use desktop_ipc::socket;
+use interaction_contracts::desktop::binding::RowPopupSourceProjection;
 use interaction_contracts::desktop::device::SurfaceRef;
 use interaction_contracts::desktop::ids::RequestId;
+use interaction_contracts::desktop::modal::{
+    ModalCompletionContext, ModalCompletionResult, ModalSourceContext,
+};
+use interaction_contracts::desktop::modal_activation::ModalParentActivationContext;
 use interaction_contracts::desktop::owned_document::OwnedDocumentReceiverEvidence;
+use interaction_contracts::desktop::owned_first_save::{
+    OwnedFirstSaveSavedDocumentProof, OwnedFirstSaveSourceProof,
+};
+use interaction_contracts::desktop::owned_untitled_document::OwnedUntitledDocumentReceiverEvidence;
 #[cfg(test)]
 use interaction_contracts::desktop::source::AxEnabledObservation;
 use interaction_contracts::desktop::source::{
@@ -31,6 +40,8 @@ use serde_json::{Value, json};
 use crate::config::NativeConfig;
 
 pub mod watch;
+pub mod row_revisit;
+pub(crate) use row_revisit::NativeRowRevisitProjection;
 
 pub(crate) fn validate_requested_table_scope(
     config: &NativeConfig,
@@ -86,6 +97,12 @@ struct NativeStructure {
     identity_boundary: Option<SourceIdentityBoundary>,
     #[serde(default)]
     owned_document_evidence: Option<OwnedDocumentReceiverEvidence>,
+    #[serde(default)]
+    owned_untitled_document_evidence: Option<OwnedUntitledDocumentReceiverEvidence>,
+    #[serde(default)]
+    owned_first_save_source_proof: Option<OwnedFirstSaveSourceProof>,
+    #[serde(default)]
+    owned_first_save_saved_document_proof: Option<OwnedFirstSaveSavedDocumentProof>,
     observer_coverage: ObserverCoverage,
     windows: Vec<WindowInfo>,
     active_layer: Option<String>,
@@ -100,6 +117,20 @@ struct NativeStructure {
     table_viewports: Vec<TableViewport>,
     #[serde(default)]
     table_scope_search: Option<TableScopeSearch>,
+    /// LIST-04's current popup projection is merged by the watch tracker only
+    /// after it matches the exact configured census and Source read.
+    #[serde(default)]
+    row_popup_edit: Option<RowPopupSourceProjection>,
+    /// LIST-01's bounded normal-window page-radio projection is merged only
+    /// by the active watch tracker after binding its same-read provenance.
+    #[serde(default)]
+    row_revisit: Option<NativeRowRevisitProjection>,
+    #[serde(default)]
+    modal_context: Option<ModalSourceContext>,
+    #[serde(default)]
+    modal_completion_context: Option<ModalCompletionContext>,
+    #[serde(default)]
+    modal_parent_activation_context: Option<ModalParentActivationContext>,
 }
 
 /// Native helper facts before Source attaches the public hash and clock stamps.
@@ -121,6 +152,15 @@ pub(crate) fn unavailable_global_focus() -> GlobalFocusObservation {
 pub(crate) fn validate_native_global_focus_window(
     snapshot: &StructureSnapshot,
 ) -> Result<(), String> {
+    if let Some(context) = &snapshot.modal_context {
+        context.validate_against_snapshot(snapshot)?;
+    }
+    if let Some(context) = &snapshot.modal_completion_context {
+        context.validate_against_snapshot(snapshot)?;
+    }
+    if let Some(context) = &snapshot.modal_parent_activation_context {
+        context.validate_against_snapshot(snapshot)?;
+    }
     let (
         ObservationFact::Known { value: focus_app },
         ObservationFact::Known {
@@ -143,6 +183,27 @@ pub(crate) fn validate_native_global_focus_window(
             "native global focus window does not resolve to one observed target window".into(),
         );
     };
+    let certified_sheet = snapshot
+        .modal_context
+        .as_ref()
+        .map(|context| context.sheet.window_id.as_str())
+        .or_else(|| {
+            snapshot
+                .modal_completion_context
+                .as_ref()
+                .and_then(|context| match &context.result {
+                    ModalCompletionResult::CategoryReadback {
+                        sheet_window_id, ..
+                    } => Some(sheet_window_id.as_str()),
+                    ModalCompletionResult::Closed { .. } => None,
+                })
+        });
+    if certified_sheet == Some(focus_window.as_str())
+        && window.owner_bundle_id == focus_app.bundle_id
+        && window.kind == LayerKind::Sheet
+    {
+        return Ok(());
+    }
     if window.owner_bundle_id != focus_app.bundle_id || window.kind != LayerKind::Window {
         return Err(
             "native global focus window has a different owner or is not an observed AX window"
@@ -208,6 +269,10 @@ pub(crate) fn normalize_snapshot_provenance(snapshot: &mut StructureSnapshot, se
         window.verified_source_sequence = sequence;
         window.verified_observed_ms = snapshot.observed_ms;
     }
+    if let Some(projection) = snapshot.row_revisit.as_mut() {
+        projection.read.window.verified_source_sequence = sequence;
+        projection.read.window.verified_observed_ms = snapshot.observed_ms;
+    }
     if let Some(TargetContext::NativeWindow { source, .. }) = snapshot.target_context.as_mut() {
         source.window.verified_source_sequence = sequence;
         source.window.verified_observed_ms = snapshot.observed_ms;
@@ -253,6 +318,9 @@ impl NativeWorker {
             return Err(
                 "private owned-document bootstrap requires a persistent native watch".into(),
             );
+        }
+        if config.modal_scope.is_some() || config.modal_parent_window_id.is_some() {
+            return Err("native modal scope requires a persistent native watch".into());
         }
         socket::private_dir(&config.assets_dir).map_err(|e| format!("native assets: {e}"))?;
         let run_dir = config.assets_dir.join(format!(
@@ -456,6 +524,9 @@ fn observe_job(
     output_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<NativeReport, String> {
+    if config.modal_scope.is_some() || config.modal_parent_window_id.is_some() {
+        return Err("native modal scope requires a persistent native watch".into());
+    }
     let request = if job.observe {
         socket::private_dir(output_dir)
             .map_err(|e| format!("native observation directory: {e}"))?;
@@ -546,6 +617,21 @@ fn observe_job(
     }
     let observation: NativeObservation = serde_json::from_value(response.clone())
         .map_err(|e| format!("invalid native observation: {e}"))?;
+    if observation.structure.modal_context.is_some()
+        || observation.structure.modal_completion_context.is_some()
+        || observation
+            .structure
+            .modal_parent_activation_context
+            .is_some()
+    {
+        return Err("one-shot native observations cannot carry modal proof contexts".into());
+    }
+    if observation.structure.row_popup_edit.is_some() || config.row_popup_scope.is_some() {
+        return Err("row popup evidence is available only on its fixed native watch".into());
+    }
+    if observation.structure.row_revisit.is_some() || config.row_revisit_scope.is_some() {
+        return Err("row revisit evidence is available only on its fixed native watch".into());
+    }
     if observation.structure.app.bundle_id != config.bundle_id
         || config
             .pid
@@ -558,6 +644,8 @@ fn observe_job(
     }
     if observation.structure.owned_document_evidence.is_some()
         || config.owned_document_bootstrap.is_some()
+        || observation.structure.owned_untitled_document_evidence.is_some()
+        || config.owned_untitled_document_bootstrap.is_some()
         || observation.structure.background_window_context.is_some()
         || config.background_target.is_some()
     {
@@ -628,7 +716,12 @@ fn observe_job(
         // The one-shot observation does not attest the image content identity.
         frame_ref: None,
         observer_coverage: observation.structure.observer_coverage,
+        modal_context: None,
+        modal_completion_context: None,
+        modal_parent_activation_context: None,
+        row_revisit: None,
         owned_document_evidence: None,
+        owned_untitled_document_evidence: None,
         app: observation.structure.app,
         windows: observation.structure.windows,
         global_focus: observation
@@ -887,9 +980,15 @@ mod tests {
             timeout_ms,
             mode: crate::config::NativeCaptureMode::Probe,
             table_scope: None,
+            row_popup_scope: None,
+            row_revisit_scope: None,
+            modal_scope: None,
+            modal_parent_window_id: None,
             background_target: None,
             text_policy: None,
             owned_document_bootstrap: None,
+            owned_untitled_document_bootstrap: None,
+            owned_first_save_scope: None,
         };
         (dir, config)
     }
@@ -1501,6 +1600,7 @@ mod tests {
         }))
         .unwrap();
         let census = TableScopeSearch {
+            row_popup_edit: None,
             requested_scope: scope,
             process_id: 42,
             window_id: "window-7".into(),

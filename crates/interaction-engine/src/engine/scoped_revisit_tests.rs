@@ -204,7 +204,12 @@ fn source(
         window_context: None,
         table_viewports: Vec::new(),
         table_scope_search: None,
+        modal_context: None,
+        modal_completion_context: None,
+        modal_parent_activation_context: None,
+        row_revisit: None,
         owned_document_evidence: None,
+        owned_untitled_document_evidence: None,
     };
     snapshot
         .validate()
@@ -1102,7 +1107,7 @@ fn start_scoped_task(
     let create_start = outputs.len();
     outputs.extend(engine.handle(
         110,
-        Input::Operator(OperatorCommand::CreateScopedTask {
+        Input::operator(OperatorCommand::CreateScopedTask {
             objective: objective.into(),
             allowed_scope,
         }),
@@ -1224,7 +1229,7 @@ fn confirm_root(
     let start = outputs.len();
     outputs.extend(engine.handle(
         now_ms,
-        Input::Operator(OperatorCommand::ConfirmGoal {
+        Input::operator(OperatorCommand::ConfirmGoal {
             confirmation_id: confirmation.confirmation_id.clone(),
             approved: true,
         }),

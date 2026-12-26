@@ -42,6 +42,19 @@ fn assert_no_trace(rig: &Rig) {
         0,
         "in-memory budget"
     );
+    assert_eq!(
+        rig.runtime.active().unwrap().row.activation_seq,
+        0,
+        "a rejected or rolled-back admission must not advance the in-memory fence"
+    );
+    assert_eq!(
+        TaskStore::load_root(rig.storage.read(), rig.root.as_str())
+            .unwrap()
+            .unwrap()
+            .activation_seq,
+        0,
+        "a rejected or rolled-back admission must not advance the durable fence"
+    );
 }
 
 #[test]
@@ -54,6 +67,7 @@ fn a_valid_admission_activates_and_records_everything_together() {
         panic!("{outcome:?}")
     };
     assert_eq!(activation.activation_seq, 1);
+    assert_eq!(rig.runtime.active().unwrap().row.activation_seq, 1);
     assert_eq!(activation.granted.actions, 1);
 
     let attempt = TaskStore::load_attempt(rig.storage.read(), "a-1")

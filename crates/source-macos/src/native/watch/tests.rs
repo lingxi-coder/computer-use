@@ -1,5 +1,119 @@
 use super::*;
+use interaction_contracts::desktop::binding::BindingProofScope;
+use interaction_contracts::desktop::owned_first_save::{OwnedFirstSaveScope, OwnedFirstSaveStage};
 use std::os::unix::fs::PermissionsExt;
+
+fn first_save_scope_fixture() -> OwnedFirstSaveScope {
+    serde_json::from_value(serde_json::json!({
+        "root_task_id": "root-textedit-first-save",
+        "task_revision": 1,
+        "root_epoch": 1,
+        "attempt_id": "attempt-textedit-first-save",
+        "session_epoch": 7,
+        "task_id": "TEXTEDIT-01",
+        "untitled_registration_id": "12345678-1234-4234-8234-123456789abc",
+        "owner_process": {"pid": 4321, "start_seconds": 100, "start_micros": 123},
+        "owner_window_id": "window-1",
+        "target_path_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "target_directory_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "requested_content_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "requested_content_byte_count": 1
+    }))
+    .unwrap()
+}
+
+fn first_save_stage_command(
+    scope: &OwnedFirstSaveScope,
+    stage: OwnedFirstSaveStage,
+) -> SourceCommand {
+    SourceCommand::ObserveOwnedFirstSaveStage {
+        scope: Box::new(scope.clone()),
+        stage,
+    }
+}
+
+fn first_save_saved_document_command(scope: &OwnedFirstSaveScope) -> SourceCommand {
+    SourceCommand::ObserveOwnedFirstSaveSavedDocument {
+        scope: Box::new(scope.clone()),
+    }
+}
+
+#[test]
+fn source_first_save_watch_controls_ack_only_the_exact_next_stage_and_terminal_event() {
+    let scope = first_save_scope_fixture();
+    let mut controls = WatchControls::default();
+
+    assert!(controls
+        .queue_owned_first_save(first_save_stage_command(
+            &scope,
+            OwnedFirstSaveStage::SetDirectory,
+        ))
+        .is_err());
+    assert!(controls
+        .queue_owned_first_save(first_save_saved_document_command(&scope))
+        .is_err());
+    assert!(controls.admitted_owned_first_save_scope.is_none());
+
+    let first = first_save_stage_command(&scope, OwnedFirstSaveStage::EditReceiver);
+    controls.queue_owned_first_save(first.clone()).unwrap();
+    assert!(controls
+        .queue_owned_first_save(first_save_stage_command(
+            &scope,
+            OwnedFirstSaveStage::OpenSavePanel,
+        ))
+        .is_err());
+    assert_eq!(controls.begin_owned_first_save(), Some(first));
+    assert!(controls
+        .complete_owned_first_save_stage(&scope, OwnedFirstSaveStage::OpenSavePanel)
+        .is_err());
+    let mut changed_scope = scope.clone();
+    changed_scope.owner_window_id = "window-2".into();
+    assert!(controls
+        .complete_owned_first_save_stage(&changed_scope, OwnedFirstSaveStage::EditReceiver)
+        .is_err());
+    controls
+        .complete_owned_first_save_stage(&scope, OwnedFirstSaveStage::EditReceiver)
+        .unwrap();
+
+    assert!(controls
+        .queue_owned_first_save(first_save_stage_command(
+            &scope,
+            OwnedFirstSaveStage::SetDirectory,
+        ))
+        .is_err());
+    for stage in OwnedFirstSaveStage::ORDERED.iter().copied().skip(1) {
+        let command = first_save_stage_command(&scope, stage);
+        controls.queue_owned_first_save(command.clone()).unwrap();
+        assert_eq!(controls.begin_owned_first_save(), Some(command));
+        controls.complete_owned_first_save_stage(&scope, stage).unwrap();
+    }
+
+    assert!(controls
+        .queue_owned_first_save(first_save_stage_command(
+            &scope,
+            OwnedFirstSaveStage::CommitSave,
+        ))
+        .is_err());
+    let saved = first_save_saved_document_command(&scope);
+    controls.queue_owned_first_save(saved.clone()).unwrap();
+    assert_eq!(controls.begin_owned_first_save(), Some(saved));
+    assert!(controls
+        .complete_owned_first_save_saved_document(&changed_scope)
+        .is_err());
+    controls
+        .complete_owned_first_save_saved_document(&scope)
+        .unwrap();
+
+    assert!(controls
+        .queue_owned_first_save(first_save_saved_document_command(&scope))
+        .is_err());
+    assert!(controls
+        .queue_owned_first_save(first_save_stage_command(
+            &scope,
+            OwnedFirstSaveStage::EditReceiver,
+        ))
+        .is_err());
+}
 
 #[test]
 fn private_diagnostics_retain_only_a_bounded_raw_prefix_and_drain_the_tail() {
@@ -427,11 +541,126 @@ fn mock(script: &str) -> (tempfile::TempDir, NativeConfig) {
         timeout_ms: 100,
         mode: crate::config::NativeCaptureMode::Watch,
         table_scope: None,
+        row_popup_scope: None,
+        row_revisit_scope: None,
+        modal_scope: None,
+        modal_parent_window_id: None,
         background_target: None,
         text_policy: None,
         owned_document_bootstrap: None,
+        owned_untitled_document_bootstrap: None,
+        owned_first_save_scope: None,
     };
     (directory, config)
+}
+
+fn list04_scope() -> BindingProofScope {
+    serde_json::from_value(json!({
+        "kind":"row_popup_edit",
+        "application":"Interaction Fixture",
+        "profile_id":"list04-record-status-en-v1",
+        "target":{
+            "table_scope":{
+                "scroll_path":[
+                    {"role":"ax_scroll_area","label":"Preferences content"},
+                    {"role":"ax_scroll_area","label":"Records"}
+                ],
+                "column_headers":["Record","Status","Updated"]
+            },
+            "conditions":[{"column_name":"Record","value":{"type":"text","value":"North team record 01"}}]
+        },
+        "value_column":"Status",
+        "editor_semantic":"record-status-en",
+        "editor_label":"Status",
+        "allowed_choices":["Open","Reviewed"],
+        "desired_choice":"Reviewed",
+        "no_unrelated_rows":true,
+        "no_unrelated_controls":true
+    }))
+    .unwrap()
+}
+
+fn modal_scope() -> interaction_contracts::desktop::task::AllowedModalScope {
+    interaction_contracts::desktop::task::AllowedModalScope::DismissNotice {
+        application: "Interaction Fixture".into(),
+        modal: "Session notice".into(),
+        control: "Continue".into(),
+        background: interaction_contracts::desktop::task::ModalBackgroundPolicy::Unchanged,
+        no_unrelated_controls: true,
+    }
+}
+
+#[test]
+fn row_popup_watch_request_forwards_only_the_validated_profile_payload() {
+    let (_directory, mut config) = mock("printf '%s' '{\"kind\":\"stopped\"}'");
+    let scope = list04_scope();
+    let BindingProofScope::RowPopupEdit { target, .. } = &scope else {
+        unreachable!()
+    };
+    let expected_table_scope = target.table_scope.clone();
+    config.mode = crate::config::NativeCaptureMode::Watch;
+    config.bundle_id = "com.lingxi.computer-user.mvp-fixture".into();
+    config.pid = Some(42);
+    config.text_policy = Some(crate::config::TextReadPolicy::RegisteredEditor {
+        window_id: "window-7".into(),
+    });
+    config.table_scope = Some(expected_table_scope.clone());
+    config.row_popup_scope = Some(scope);
+
+    let mut request = json!({"table_scope":config.table_scope.clone()});
+    add_row_popup_scope_request(&config, &mut request).unwrap();
+    assert_eq!(
+        request["row_popup_scope"]["profile_id"],
+        "list04-record-status-en-v1"
+    );
+    assert_eq!(
+        request["row_popup_scope"]["target"]["table_scope"],
+        json!(expected_table_scope)
+    );
+    assert!(request["row_popup_scope"].get("kind").is_none());
+    assert_eq!(
+        request["row_popup_scope"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>(),
+        [
+            "allowed_choices",
+            "application",
+            "desired_choice",
+            "editor_label",
+            "editor_semantic",
+            "no_unrelated_controls",
+            "no_unrelated_rows",
+            "profile_id",
+            "target",
+            "value_column"
+        ]
+        .into_iter()
+        .collect()
+    );
+}
+
+#[test]
+fn modal_watch_request_forwards_the_exact_scope_and_pinned_parent_window() {
+    let (_directory, mut config) = mock("printf '%s' '{\"kind\":\"stopped\"}'");
+    config.bundle_id = "com.lingxi.computer-user.mvp-fixture".into();
+    config.pid = Some(42);
+    config.modal_scope = Some(modal_scope());
+    config.modal_parent_window_id = Some("window-7".into());
+
+    let mut request = json!({"command":"watch"});
+    add_modal_scope_request(&config, &mut request).unwrap();
+    assert_eq!(request["modal_parent_window_id"], "window-7");
+    assert_eq!(request["modal_scope"]["kind"], "dismiss_notice");
+    assert_eq!(request["modal_scope"]["modal"], "Session notice");
+    assert_eq!(request["modal_scope"]["control"], "Continue");
+
+    config.text_policy = Some(crate::config::TextReadPolicy::RegisteredEditor {
+        window_id: "window-7".into(),
+    });
+    assert!(add_modal_scope_request(&config, &mut request).is_err());
 }
 
 fn await_end(watch: &NativeWatch) {

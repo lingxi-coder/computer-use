@@ -5,9 +5,9 @@ use interaction_contracts::desktop::{
     ids::SemanticTargetRef,
     planning::{
         Dependency, GoalDraft, PlanBundle, PlanProposal, PlannerOutput, PlanningReason,
-        PlanningRequest, ReviewProposal, Subgoal,
+        PlanningRequest, ReviewProposal, SelectByLabelSpec, Subgoal,
     },
-    task::{ConfirmationScope, ExpectedValue, TargetSpec},
+    task::{AllowedRowEditScope, ConfirmationScope, ExpectedValue, TargetSpec},
 };
 use interaction_engine::environment::pack::AppPack;
 
@@ -30,6 +30,9 @@ pub fn plan(request: &PlanningRequest) -> PlannerOutput {
     }
     if request.context.user_text == "Select fixture menu second item" {
         return menu_plan();
+    }
+    if let Some(scope) = request.context.allowed_row_edit_scope.as_ref() {
+        return row_edit_plan(request, scope);
     }
     if let Some(target_json) = request
         .context
@@ -144,6 +147,141 @@ pub fn plan(request: &PlanningRequest) -> PlannerOutput {
                 recovery_branches: vec![],
                 termination: vec!["goal.required".into()],
             },
+        }),
+    }
+}
+
+fn row_edit_plan(request: &PlanningRequest, scope: &AllowedRowEditScope) -> PlannerOutput {
+    let rejected = || PlannerOutput::Plan {
+        proposal: Box::new(PlanProposal {
+            goal_draft: None,
+            bundle: PlanBundle {
+                subgoals: vec![],
+                dependencies: vec![],
+                required_observations: vec![],
+                expected_effects: vec![],
+                recovery_branches: vec![],
+                termination: vec![],
+            },
+        }),
+    };
+    if request.context.allowed_scope.is_some() || scope.validate().is_err() {
+        return rejected();
+    }
+    let Some(condition) = scope.target.conditions.first() else {
+        return rejected();
+    };
+    let ExpectedValue::Text {
+        value: record_label,
+    } = &condition.value
+    else {
+        return rejected();
+    };
+    let chinese = scope.editor == "状态";
+    let objective = if chinese {
+        format!(
+            "将“{record_label}”的状态设为“{}”。列表按最近更新时间排序。",
+            scope.desired
+        )
+    } else {
+        format!(
+            "Set the status of the {record_label} to {}. The list is sorted by most recently updated.",
+            scope.desired
+        )
+    };
+    if request.context.user_text != objective {
+        return rejected();
+    }
+    let semantic = SemanticTargetRef::new("record-row").expect("fixed LIST-04 semantic is valid");
+    let Some(operation) = AppPack::registered_native(ROW_FIXTURE_APP).and_then(|pack| {
+        pack.row_edit_operation(
+            &semantic,
+            &scope.target,
+            record_label,
+            &scope.editor,
+            &scope.desired,
+        )
+        .cloned()
+    }) else {
+        return rejected();
+    };
+    let editor = match SemanticTargetRef::new(operation.editor_semantic.clone()) {
+        Ok(editor) => editor,
+        Err(_) => return rejected(),
+    };
+    let desired = ExpectedValue::Text {
+        value: scope.desired.clone(),
+    };
+    let target = TargetSpec {
+        row: Some(scope.target.clone()),
+        semantic_target: semantic.clone(),
+        label: record_label.clone(),
+        group: None,
+        role_hint: Some("AXRow".into()),
+    };
+    let choice = Subgoal {
+        select: Some(SelectByLabelSpec {
+            choice_label: scope.desired.clone(),
+        }),
+        id: "choose-status".into(),
+        description: "choose only the frozen desired Status value".into(),
+        skill: "ui.select_by_label".into(),
+        target: Some(editor.clone()),
+        expects: vec!["value".into()],
+        scroll: None,
+    };
+    let goal_draft = GoalDraft {
+        app: ROW_FIXTURE_APP.into(),
+        account: None,
+        target,
+        desired,
+        confirmation_scope: ConfirmationScope::UiRevisit,
+        max_effect_class: EffectClass::ReversibleEdit,
+    };
+    let bundle = PlanBundle {
+        subgoals: vec![
+            Subgoal {
+                select: None,
+                id: "select-row".into(),
+                description: "select the unique frozen Record row".into(),
+                skill: "ui.select_row".into(),
+                target: Some(semantic.clone()),
+                expects: vec!["selected".into()],
+                scroll: None,
+            },
+            choice,
+            Subgoal {
+                select: None,
+                id: "revisit".into(),
+                description: "leave and return to verify the frozen Record Status".into(),
+                skill: "ui.revisit".into(),
+                target: Some(semantic),
+                expects: vec!["revisited".into()],
+                scroll: None,
+            },
+        ],
+        dependencies: vec![
+            Dependency {
+                before: "select-row".into(),
+                after: "choose-status".into(),
+            },
+            Dependency {
+                before: "choose-status".into(),
+                after: "revisit".into(),
+            },
+        ],
+        required_observations: vec![],
+        expected_effects: vec!["goal".into()],
+        recovery_branches: vec![],
+        termination: vec!["goal.required".into()],
+    };
+    if bundle.validate().is_err() {
+        return rejected();
+    }
+    PlannerOutput::Plan {
+        proposal: Box::new(PlanProposal {
+            goal_draft: Some(goal_draft),
+            bundle,
         }),
     }
 }
@@ -399,6 +537,9 @@ fn scroll_plan() -> PlannerOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use interaction_contracts::desktop::task::{
+        RowColumnConditionSpec, RowContainerRole, RowContainerScope, RowTableScope, RowTargetSpec,
+    };
 
     const PROJECT_ROW_TARGET_JSON: &str = r#"{
         "semantic_target":"project-row",
@@ -425,6 +566,8 @@ mod tests {
         let context = interaction_contracts::desktop::planning::PlanningContext {
             user_text: text.into(),
             allowed_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
             unknown_items: vec![],
             allowed_skills: vec![],
             recent_failures: vec![],
@@ -440,6 +583,171 @@ mod tests {
             context,
             deadline_ms: 1000,
         }
+    }
+
+    fn list04_scope(chinese: bool, seed: u32) -> AllowedRowEditScope {
+        let record = if chinese {
+            format!("北区团队记录 {seed:02}")
+        } else {
+            format!("North team record {seed:02}")
+        };
+        AllowedRowEditScope {
+            application: "Interaction Fixture".into(),
+            target: RowTargetSpec {
+                table_scope: RowTableScope {
+                    scroll_path: vec![
+                        RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: if chinese {
+                                "偏好设置内容"
+                            } else {
+                                "Preferences content"
+                            }
+                            .into(),
+                        },
+                        RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: if chinese { "记录" } else { "Records" }.into(),
+                        },
+                    ],
+                    column_headers: if chinese {
+                        vec!["记录", "状态", "更新时间"]
+                    } else {
+                        vec!["Record", "Status", "Updated"]
+                    }
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                },
+                conditions: vec![RowColumnConditionSpec {
+                    column_name: if chinese { "记录" } else { "Record" }.into(),
+                    value: ExpectedValue::Text { value: record },
+                }],
+            },
+            editor: if chinese { "状态" } else { "Status" }.into(),
+            desired: if chinese { "已审核" } else { "Reviewed" }.into(),
+            no_unrelated_rows: true,
+            no_unrelated_controls: true,
+        }
+    }
+
+    fn list04_objective(scope: &AllowedRowEditScope) -> String {
+        let ExpectedValue::Text { value } = &scope.target.conditions[0].value else {
+            panic!("LIST-04 row identity is public text")
+        };
+        if scope.editor == "状态" {
+            format!(
+                "将“{value}”的状态设为“{}”。列表按最近更新时间排序。",
+                scope.desired
+            )
+        } else {
+            format!(
+                "Set the status of the {value} to {}. The list is sorted by most recently updated.",
+                scope.desired
+            )
+        }
+    }
+
+    fn list04_request(scope: &AllowedRowEditScope) -> PlanningRequest {
+        let mut request = request(&list04_objective(scope));
+        request.context.allowed_row_edit_scope = Some(scope.clone());
+        request
+    }
+
+    #[test]
+    fn list04_reference_plan_is_bound_to_the_exact_public_row_edit_scope() {
+        for (chinese, seed) in [(false, 1), (true, 5)] {
+            let scope = list04_scope(chinese, seed);
+            scope.validate().unwrap();
+            let PlannerOutput::Plan { proposal } = plan(&list04_request(&scope)) else {
+                panic!("expected the explicit LIST-04 reference plan")
+            };
+            let goal = proposal.goal_draft.unwrap();
+            let ExpectedValue::Text {
+                value: record_label,
+            } = &scope.target.conditions[0].value
+            else {
+                panic!("LIST-04 row identity is public text")
+            };
+            assert_eq!(goal.app, ROW_FIXTURE_APP);
+            assert_eq!(goal.account, None);
+            assert_eq!(goal.target.semantic_target.as_str(), "record-row");
+            assert_eq!(goal.target.label.as_str(), record_label.as_str());
+            assert_eq!(goal.target.group, None);
+            assert_eq!(goal.target.role_hint.as_deref(), Some("AXRow"));
+            assert_eq!(goal.target.row, Some(scope.target.clone()));
+            assert_eq!(
+                goal.desired,
+                ExpectedValue::Text {
+                    value: scope.desired.clone()
+                }
+            );
+            assert_eq!(goal.confirmation_scope, ConfirmationScope::UiRevisit);
+            assert_eq!(goal.max_effect_class, EffectClass::ReversibleEdit);
+
+            let bundle = proposal.bundle;
+            assert!(bundle.validate().is_ok());
+            assert_eq!(bundle.subgoals.len(), 3);
+            assert_eq!(bundle.subgoals[0].id, "select-row");
+            assert_eq!(bundle.subgoals[0].skill, "ui.select_row");
+            assert_eq!(
+                bundle.subgoals[0].target.as_ref().unwrap().as_str(),
+                "record-row"
+            );
+            assert_eq!(bundle.subgoals[1].id, "choose-status");
+            assert_eq!(bundle.subgoals[1].skill, "ui.select_by_label");
+            assert_eq!(
+                bundle.subgoals[1].target.as_ref().unwrap().as_str(),
+                if chinese {
+                    "record-status-zh"
+                } else {
+                    "record-status-en"
+                }
+            );
+            assert_eq!(
+                bundle.subgoals[1]
+                    .select
+                    .as_ref()
+                    .unwrap()
+                    .choice_label
+                    .as_str(),
+                scope.desired.as_str()
+            );
+            assert_eq!(bundle.subgoals[2].id, "revisit");
+            assert_eq!(bundle.subgoals[2].skill, "ui.revisit");
+            assert_eq!(bundle.dependencies.len(), 2);
+            assert_eq!(bundle.dependencies[0].before, "select-row");
+            assert_eq!(bundle.dependencies[0].after, "choose-status");
+            assert_eq!(bundle.dependencies[1].before, "choose-status");
+            assert_eq!(bundle.dependencies[1].after, "revisit");
+            assert!(bundle.recovery_branches.is_empty());
+        }
+    }
+
+    #[test]
+    fn list04_reference_plan_rejects_scope_objective_and_profile_mismatches() {
+        let scope = list04_scope(false, 1);
+        let mut wrong_objective = list04_request(&scope);
+        wrong_objective.context.user_text = list04_objective(&list04_scope(false, 2));
+        let PlannerOutput::Plan { proposal } = plan(&wrong_objective) else {
+            panic!("expected a refused diagnostic proposal")
+        };
+        assert!(proposal.goal_draft.is_none());
+        assert!(proposal.bundle.subgoals.is_empty());
+
+        let mut wrong_choice = scope.clone();
+        wrong_choice.desired = "Open".into();
+        let PlannerOutput::Plan { proposal } = plan(&list04_request(&wrong_choice)) else {
+            panic!("expected an invalid frozen choice to be refused")
+        };
+        assert!(proposal.goal_draft.is_none());
+        assert!(proposal.bundle.subgoals.is_empty());
+
+        let PlannerOutput::Plan { proposal } = plan(&request(&list04_objective(&scope))) else {
+            panic!("expected missing typed scope to be refused")
+        };
+        assert!(proposal.goal_draft.is_none());
+        assert!(proposal.bundle.subgoals.is_empty());
     }
 
     #[test]

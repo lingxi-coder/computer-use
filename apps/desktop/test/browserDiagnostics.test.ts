@@ -50,7 +50,7 @@ test('browser diagnostics publish deeply cloned and frozen payloads', () => {
     nodes: [{ node_id: 'node-1', child_ids: ['node-2'] }],
   };
   const execution = {
-    submission: { intent: { evidence: { binding: { checked: false as boolean } } } },
+    submission: { intent: { evidence: { binding: { kind: 'checkbox', proof: { checked: false as boolean } } } } },
     reply: { outcome: 'completed' },
   };
   const observed: Record<string, unknown> = {};
@@ -88,10 +88,10 @@ test('browser diagnostics publish deeply cloned and frozen payloads', () => {
 
     owner.pids.main = 999;
     snapshot.nodes[0]!.child_ids[0] = 'changed';
-    execution.submission.intent.evidence.binding.checked = true;
+    execution.submission.intent.evidence.binding.proof.checked = true;
     assert.equal(ownerCopy.pids.main, 101);
     assert.equal(snapshotCopy.nodes[0]!.child_ids[0], 'node-2');
-    assert.equal(executionCopy.submission.intent.evidence.binding.checked, false);
+    assert.equal(executionCopy.submission.intent.evidence.binding.proof.checked, false);
 
     assert.equal(Reflect.set(ownerCopy.pids, 'main', 303), false);
     assert.equal(ownerCopy.pids.main, 101);

@@ -51,6 +51,8 @@ export function TaskModelPicker({
   error,
   loadError,
   onSelect,
+  compact = false,
+  onOpenProviders,
 }: {
   snapshot: ProviderSettingsSnapshot | null;
   authorization: ModelAuthorizationStatus | null;
@@ -60,6 +62,8 @@ export function TaskModelPicker({
   error: string | null;
   loadError: string | null;
   onSelect(selection: TaskModelSelection): void;
+  compact?: boolean;
+  onOpenProviders?(): void;
 }) {
   const availableConnections = snapshot?.connections.filter((connection) => connection.available) ?? [];
   const connectionCounts = new Map<string, number>();
@@ -102,6 +106,31 @@ export function TaskModelPicker({
     }))).find((item) => item.token === value);
     if (option) onSelect(option.selection);
   };
+
+  if (compact) {
+    const unavailable = snapshot && snapshot.connections.length > 0 && availableConnections.length === 0;
+    const hint = pending ? 'Changing model…' : error ?? loadError ?? snapshot?.reason
+      ?? (snapshot === null ? 'Loading models…' : unavailable ? 'Reconnect a provider to run this task.'
+        : !taskModelSelectionReady(snapshot, authorization) ? 'Choose a model before running.' : null);
+    return <section className="task-model-picker task-model-picker-compact" aria-label="Task model selection">
+      <label className="task-model-inline">
+        <span>Model</span>
+        <select aria-label="Task model" title={currentLabel} value={selectValue}
+          disabled={disabled || pending || snapshot?.busy === true || groups.length === 0}
+          onChange={(event) => handleChange(event.target.value)}>
+          <option value="">{groups.length > 0 ? 'Choose a model' : demoAvailable && snapshot?.connections.length === 0 ? 'Demo planner' : 'No model connected'}</option>
+          {groups.map((group) => <optgroup key={group.connection.id} label={group.label}>
+            {group.models.map((model) => <option key={`${group.connection.id}:${model.id}`}
+              value={JSON.stringify([group.connection.id, model.id])}>{model.label}</option>)}
+          </optgroup>)}
+        </select>
+      </label>
+      {onOpenProviders ? <button type="button" className="task-model-manage" onClick={onOpenProviders}>
+        {unavailable || groups.length === 0 && !demoAvailable ? 'Connect provider' : 'Manage models'}
+      </button> : null}
+      {hint ? <p className={error || loadError ? 'task-model-inline-error' : 'task-model-inline-hint'} role={error || loadError ? 'alert' : 'status'}>{hint}</p> : null}
+    </section>;
+  }
 
   return <section className="task-model-picker" aria-label="Task model selection">
     <div className="task-model-current">

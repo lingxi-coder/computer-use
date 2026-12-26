@@ -133,5 +133,67 @@
         "checked": "false"
       }
     ]
+  },
+  {
+    "snapshot_id": "text-input-golden",
+    "source_sequence": 4,
+    "observed_ms": 140,
+    "read_finished_ms": 145,
+    "clock_domain": "headless-performance-monotonic-ms",
+    "context": {
+      "browser_session_id": "session-1",
+      "browser_context_id": "context-1",
+      "page_target_id": "target-1",
+      "cdp_session_id": "cdp-1",
+      "frame_id": "frame-1",
+      "document_loader_id": "loader-1",
+      "fixture_file_url": "file:///tmp/computer-use/fixtures/headless/readonly-page.html",
+      "session_epoch": 7
+    },
+    "target_context_hash": "tc1:450a130de5f22e3324cecd731df368361f9752d80c456bd869becba691ab3b72",
+    "root_ax_node_id": "root-ax",
+    "nodes": [
+      {
+        "ax_node_id": "root-ax",
+        "backend_dom_node_id": null,
+        "parent_ax_node_id": null,
+        "child_ax_node_ids": [
+          "checkbox-ax",
+          "text-input-ax"
+        ],
+        "ignored": false,
+        "role": "RootWebArea",
+        "name": "Owned Headless Source Fixture",
+        "disabled": "unknown",
+        "checked": "unknown"
+      },
+      {
+        "ax_node_id": "checkbox-ax",
+        "backend_dom_node_id": 17,
+        "parent_ax_node_id": "root-ax",
+        "child_ax_node_ids": [],
+        "ignored": false,
+        "role": "checkbox",
+        "name": "Background option",
+        "disabled": "unknown",
+        "checked": "false"
+      },
+      {
+        "ax_node_id": "text-input-ax",
+        "backend_dom_node_id": 23,
+        "parent_ax_node_id": "root-ax",
+        "child_ax_node_ids": [],
+        "ignored": false,
+        "role": "textbox",
+        "name": "Text entry",
+        "disabled": "false",
+        "checked": "unknown",
+        "text_input": {
+          "kind": "input_text",
+          "value": "",
+          "read_only": false
+        }
+      }
+    ]
   }
 ]

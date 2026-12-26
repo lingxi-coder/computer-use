@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::PROTOCOL_VERSION;
 use super::browser::{
-    BrowserObservedBool, BrowserReadScope, BrowserRefreshRequest,
+    BrowserObservedBool, BrowserReadScope, BrowserRefreshRequest, BrowserTargetBinding,
     browser_contract_golden_snapshots, derive_browser_checkbox_binding,
 };
 use super::browser_execution::{BrowserAction, BrowserActionIntent, BrowserExecutionObservation};
@@ -21,7 +21,9 @@ use super::primitive::Primitive;
 use super::primitive::{AxActionKind, PrimitivePolicy};
 use super::source::*;
 use super::task::{
-    AllowedControlScope, AllowedControlTarget, ConfirmationScope, ExpectedValue, RootState,
+    AllowedControlScope, AllowedControlTarget, AllowedRowScope, ConfirmationScope, ExpectedValue,
+    RootState, RowColumnConditionSpec, RowContainerRole, RowContainerScope, RowTableScope,
+    RowTargetSpec,
 };
 
 pub fn envelope_for(message: Message) -> Envelope {
@@ -143,6 +145,8 @@ fn proof() -> super::binding::BindingProof {
     super::binding::BindingProof {
         menu_scope: None,
         focus_scope: None,
+        row_popup_scope: None,
+        modal_scope: None,
         continuity: super::binding::BindingContinuityProof {
             kind: ObjectIdentityContinuity::NotificationCovered,
             source_sequence: 1,
@@ -318,7 +322,7 @@ fn browser_execution_observation() -> BrowserExecutionObservation {
         }),
         environment_revision: 2,
         binding_ref: BindingRef::new("browser-bind-synthetic-1").unwrap(),
-        binding: Box::new(binding),
+        binding: Box::new(BrowserTargetBinding::Checkbox(binding)),
         valid_until_ms: snapshot.observed_ms + 1_000,
         freshness: SourceFreshness::Verified,
         dependencies: BTreeMap::from([
@@ -328,6 +332,406 @@ fn browser_execution_observation() -> BrowserExecutionObservation {
             ("document".into(), 1),
         ]),
     }
+}
+
+fn row_viewport_scroll_execution() -> (Observation, ActionIntent) {
+    use super::binding::{
+        BindingProof, derive_row_viewport_scroll_binding_evidence, instance_fingerprint,
+    };
+    use super::device::ObservationPurpose;
+    use super::source::{
+        AppIdentity, AxEnabledObservation, GlobalFocusObservation, LayerKind,
+        ObjectIdentityContinuity, ObservationFact, ObserverCoverage, ScrollAxisState, ScrollState,
+        SourceIdentityBoundary, SourceState, TableViewport, TableViewportCell, TableViewportColumn,
+        TableViewportRow, WindowInfo,
+    };
+    use super::table_scope::{
+        TableScopeCandidate, TableScopePathElement, TableScopeSearch, TableScopeSearchState,
+    };
+    use super::task::{RowColumnConditionSpec, RowContainerRole, RowContainerScope};
+
+    let window_frame = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 640.0,
+        height: 480.0,
+    };
+    let outer_frame = Rect {
+        x: 20.0,
+        y: 20.0,
+        width: 600.0,
+        height: 430.0,
+    };
+    let viewport_frame = Rect {
+        x: 40.0,
+        y: 80.0,
+        width: 560.0,
+        height: 340.0,
+    };
+    let table_frame = Rect {
+        x: 40.0,
+        y: 70.0,
+        width: 560.0,
+        height: 390.0,
+    };
+    let column_frame = Rect {
+        x: 40.0,
+        y: 70.0,
+        width: 560.0,
+        height: 390.0,
+    };
+    let header_frame = Rect {
+        x: 40.0,
+        y: 70.0,
+        width: 560.0,
+        height: 24.0,
+    };
+    let mut root = UiObject {
+        instance_ref: ObjectRef::new("row-scroll-window").unwrap(),
+        parent: None,
+        window_id: "row-scroll-window".into(),
+        role: "AXWindow".into(),
+        subrole: Some("AXStandardWindow".into()),
+        title: Some("Interaction Fixture".into()),
+        description: None,
+        value: None,
+        enabled: true,
+        focused: false,
+        frame: window_frame,
+        actions: vec![],
+        ax_action_names: None,
+        in_view: true,
+        group: None,
+        secure: false,
+        scroll: None,
+        identity_continuity: ObjectIdentityContinuity::NotificationCovered,
+    };
+    root.window_id = "row-scroll-window".into();
+    let mut outer = root.clone();
+    outer.instance_ref = ObjectRef::new("row-scroll-preferences").unwrap();
+    outer.parent = Some(root.instance_ref.clone());
+    outer.role = "AXScrollArea".into();
+    outer.subrole = None;
+    outer.title = None;
+    outer.description = Some("Preferences content".into());
+    outer.frame = outer_frame;
+    let mut scroll = outer.clone();
+    scroll.instance_ref = ObjectRef::new("row-scroll-archive").unwrap();
+    scroll.parent = Some(outer.instance_ref.clone());
+    scroll.description = Some("Archive".into());
+    scroll.frame = viewport_frame;
+    scroll.scroll = Some(ScrollState {
+        horizontal: None,
+        vertical: Some(ScrollAxisState {
+            value: 0.0,
+            min: Some(0.0),
+            max: Some(1_920.0),
+        }),
+    });
+    let mut table = scroll.clone();
+    table.instance_ref = ObjectRef::new("row-scroll-table").unwrap();
+    table.parent = Some(scroll.instance_ref.clone());
+    table.role = "AXTable".into();
+    table.title = None;
+    table.description = Some("Archive items".into());
+    table.scroll = None;
+    table.frame = table_frame;
+    let mut column = table.clone();
+    column.instance_ref = ObjectRef::new("row-scroll-column").unwrap();
+    column.parent = Some(table.instance_ref.clone());
+    column.role = "AXColumn".into();
+    column.description = None;
+    column.title = Some("Archive item".into());
+    column.frame = column_frame;
+    let mut header = column.clone();
+    header.instance_ref = ObjectRef::new("row-scroll-header").unwrap();
+    header.parent = Some(column.instance_ref.clone());
+    header.role = "AXStaticText".into();
+    header.title = Some("Archive item".into());
+    header.frame = header_frame;
+
+    let mut objects = vec![
+        root,
+        outer.clone(),
+        scroll.clone(),
+        table.clone(),
+        column.clone(),
+        header.clone(),
+    ];
+    let mut rows = Vec::new();
+    for (index, name) in ["Archived item 100", "Archived item 101"]
+        .into_iter()
+        .enumerate()
+    {
+        let row_ref = ObjectRef::new(format!("row-scroll-row-{index}")).unwrap();
+        let cell_ref = ObjectRef::new(format!("row-scroll-cell-{index}")).unwrap();
+        let row_frame = Rect {
+            x: 40.0,
+            y: 96.0 + index as f64 * 24.0,
+            width: 560.0,
+            height: 24.0,
+        };
+        let mut row = table.clone();
+        row.instance_ref = row_ref.clone();
+        row.parent = Some(table.instance_ref.clone());
+        row.role = "AXRow".into();
+        row.title = Some(name.into());
+        row.description = None;
+        row.frame = row_frame;
+        row.scroll = None;
+        let mut cell = row.clone();
+        cell.instance_ref = cell_ref.clone();
+        cell.parent = Some(row_ref.clone());
+        cell.role = "AXCell".into();
+        cell.title = None;
+        cell.value = Some(UiValue::Text(name.into()));
+        cell.frame = row_frame;
+        objects.extend([row, cell]);
+        rows.push(TableViewportRow {
+            instance_ref: Some(row_ref.clone()),
+            parent_instance_ref: table.instance_ref.clone(),
+            frame: row_frame,
+            ax_enabled: AxEnabledObservation::Enabled,
+            accessibility_identifier: None,
+            ax_index: Some(index as u32),
+            selected: Some(false),
+            ax_selected_settable: Some(true),
+            cells_complete: true,
+            cells: vec![TableViewportCell {
+                instance_ref: Some(cell_ref),
+                parent_instance_ref: Some(row_ref),
+                frame: row_frame,
+                row_ax_index: Some(index as u32),
+                column_ax_index: Some(0),
+                column_instance_ref: Some(column.instance_ref.clone()),
+                header_instance_ref: Some(header.instance_ref.clone()),
+                column_header: Some("Archive item".into()),
+                value: Some(UiValue::Text(name.into())),
+            }],
+        });
+    }
+    let table_scope = RowTableScope {
+        scroll_path: vec![
+            RowContainerScope {
+                role: RowContainerRole::AxScrollArea,
+                label: "Preferences content".into(),
+            },
+            RowContainerScope {
+                role: RowContainerRole::AxScrollArea,
+                label: "Archive".into(),
+            },
+        ],
+        column_headers: vec!["Archive item".into()],
+    };
+    let row_target = RowTargetSpec {
+        table_scope: table_scope.clone(),
+        conditions: vec![RowColumnConditionSpec {
+            column_name: "Archive item".into(),
+            value: ExpectedValue::Text {
+                value: "Archived item 103".into(),
+            },
+        }],
+    };
+    let mut snapshot = StructureSnapshot {
+        snapshot_id: RequestId::new("row-scroll-source-10").unwrap(),
+        session_epoch: 1,
+        surface: surface(),
+        clock_domain: "sim/1/monotonic".into(),
+        identity_boundary: Some(SourceIdentityBoundary {
+            namespace: "00000000-0000-4000-8000-000000000003".into(),
+            generation: 1,
+        }),
+        frame_ref: None,
+        source_sequence: 10,
+        observed_ms: 100,
+        app: AppIdentity {
+            bundle_id: "com.lingxi.computer-user.mvp-fixture".into(),
+            name: "Interaction Fixture".into(),
+            pid: 4242,
+        },
+        windows: vec![WindowInfo {
+            window_id: "row-scroll-window".into(),
+            title: Some("Interaction Fixture".into()),
+            frame: window_frame,
+            z_index: 0,
+            kind: LayerKind::Window,
+            modal: false,
+            owner_bundle_id: "com.lingxi.computer-user.mvp-fixture".into(),
+        }],
+        global_focus: GlobalFocusObservation {
+            app: ObservationFact::Known {
+                value: AppIdentity {
+                    bundle_id: "com.lingxi.computer-user.mvp-fixture".into(),
+                    name: "Interaction Fixture".into(),
+                    pid: 4242,
+                },
+            },
+            window_id: ObservationFact::Known {
+                value: "row-scroll-window".into(),
+            },
+        },
+        target_context: None,
+        complete: false,
+        incomplete_reason: Some(
+            "the full AX tree is bounded while this local table census is complete".into(),
+        ),
+        observer_coverage: ObserverCoverage {
+            state: SourceState::Available,
+            covered_objects: objects.len() as u32,
+            read_scoped_objects: 0,
+            failed_registrations: 0,
+            failures: vec![],
+        },
+        objects,
+        menu_anchors: vec![],
+        menu_context: None,
+        focus_context: None,
+        window_context: None,
+        table_viewports: vec![TableViewport {
+            table_instance_ref: table.instance_ref.clone(),
+            scroll_container_instance_ref: scroll.instance_ref.clone(),
+            process_id: 4242,
+            ax_enabled: AxEnabledObservation::Enabled,
+            table_frame,
+            viewport_frame,
+            visible_rows_complete: true,
+            visible_rows: rows,
+            columns_complete: true,
+            columns: vec![TableViewportColumn {
+                instance_ref: Some(column.instance_ref.clone()),
+                parent_instance_ref: table.instance_ref.clone(),
+                frame: column_frame,
+                header_instance_ref: Some(header.instance_ref.clone()),
+                header: Some("Archive item".into()),
+                ax_index: Some(0),
+            }],
+        }],
+        table_scope_search: None,
+        modal_context: None,
+        modal_completion_context: None,
+        modal_parent_activation_context: None,
+        row_revisit: None,
+        owned_document_evidence: None,
+        owned_untitled_document_evidence: None,
+    };
+    snapshot.table_scope_search = Some(TableScopeSearch {
+        row_popup_edit: None,
+        requested_scope: table_scope.clone(),
+        process_id: 4242,
+        window_id: "row-scroll-window".into(),
+        state: TableScopeSearchState::Complete,
+        candidates: vec![TableScopeCandidate {
+            table_instance_ref: table.instance_ref.clone(),
+            scroll_container_instance_ref: scroll.instance_ref.clone(),
+            scroll_path: vec![
+                TableScopePathElement {
+                    instance_ref: outer.instance_ref.clone(),
+                    label: "Preferences content".into(),
+                    frame: outer.frame,
+                },
+                TableScopePathElement {
+                    instance_ref: scroll.instance_ref.clone(),
+                    label: "Archive".into(),
+                    frame: scroll.frame,
+                },
+            ],
+            column_headers: vec!["Archive item".into()],
+        }],
+    });
+    snapshot
+        .validate()
+        .expect("synthetic local row source is valid");
+    let evidence = derive_row_viewport_scroll_binding_evidence(
+        &snapshot,
+        &row_target,
+        &scroll.instance_ref,
+        101,
+        2_000,
+    )
+    .expect("the synthetic visible rows do not match the frozen target");
+    let scroll_binding = BindingProof {
+        binding: BindingRef::new("row-scroll-bind-1").unwrap(),
+        instance: scroll.instance_ref.clone(),
+        snapshot_id: snapshot.snapshot_id.clone(),
+        environment_revision: 2,
+        layer_revision: 2,
+        fingerprint: instance_fingerprint(&snapshot, &scroll),
+        display_frame: scroll.frame,
+        continuity: evidence.continuity,
+        device_context: evidence.device_context,
+        menu_scope: None,
+        focus_scope: None,
+        row_popup_scope: None,
+        modal_scope: None,
+    };
+    let observation = Observation {
+        observation_id: "row-scroll-observation-1".into(),
+        session_epoch: snapshot.session_epoch,
+        surface: snapshot.surface,
+        target_ref: "scroll-archive".into(),
+        clock_domain: snapshot.clock_domain,
+        source_sequence: snapshot.source_sequence,
+        observed_ms: snapshot.observed_ms,
+        valid_until_ms: 1_500,
+        freshness: SourceFreshness::Verified,
+        execution_domain: ExecutionDomain::Simulated,
+        purpose: ObservationPurpose::RowViewportScroll,
+        binding_proof: Some(scroll_binding.clone()),
+        owned_document_proof: None,
+        dependencies: dependencies(),
+    };
+    let intent = ActionIntent {
+        intent_id: "row-scroll-intent-1".into(),
+        attempt_id: Some("attempt-row-scroll-1".into()),
+        task_id: "root-row-scroll-1".into(),
+        task_revision: 1,
+        root_epoch: 1,
+        session_epoch: observation.session_epoch,
+        execution_domain: observation.execution_domain,
+        permit: permit(),
+        surface: observation.surface.clone(),
+        target_ref: observation.target_ref.clone(),
+        binding_fingerprint: Some(scroll_binding.fingerprint.digest()),
+        binding_proof: Some(scroll_binding),
+        owned_document_proof: None,
+        coordinate_space: CoordinateSpace::DisplayPoints,
+        dependencies: observation.dependencies.clone(),
+        evidence_id: observation.observation_id.clone(),
+        latest_start_ms: 101,
+        duration_ms: 100,
+        steps: vec![ScheduledPrimitive {
+            offset_ms: 0,
+            primitive: Primitive::Scroll { dx: 0, dy: -120 },
+        }],
+    };
+    observation
+        .validate()
+        .expect("synthetic row scroll observation is valid");
+    intent
+        .validate_against_observation(&observation)
+        .expect("synthetic row scroll intent is purpose-bound");
+    (observation, intent)
+}
+
+fn row_viewport_scroll_prepare_execution() -> (Observation, ActionIntent) {
+    let (mut observation, mut intent) = row_viewport_scroll_execution();
+    observation.observation_id = "row-scroll-prepare-observation-1".into();
+    observation.purpose = super::device::ObservationPurpose::RowViewportScrollPrepare;
+    let (x, y) = observation
+        .binding_proof
+        .as_ref()
+        .and_then(super::binding::BindingProof::row_viewport_scroll_prepare_point)
+        .expect("the sample viewport proof has a bounded center point");
+    intent.intent_id = "row-scroll-prepare-intent-1".into();
+    intent.evidence_id = observation.observation_id.clone();
+    intent.steps[0].primitive = Primitive::PointerPosition { x, y };
+    observation
+        .validate()
+        .expect("synthetic row viewport preparation observation is valid");
+    intent
+        .validate_against_observation(&observation)
+        .expect("synthetic row viewport preparation intent is purpose-bound");
+    (observation, intent)
 }
 
 fn browser_action_intent(evidence: BrowserExecutionObservation) -> BrowserActionIntent {
@@ -342,7 +746,7 @@ fn browser_action_intent(evidence: BrowserExecutionObservation) -> BrowserAction
             id: "browser-permit-synthetic-1".into(),
             generation: 1,
         },
-        latest_start_ms: evidence.binding.read_finished_ms + 1,
+        latest_start_ms: evidence.binding.read_finished_ms() + 1,
         duration_ms: 100,
         evidence: Box::new(evidence),
         action: BrowserAction::SetCheckbox { checked: true },
@@ -352,9 +756,38 @@ fn browser_action_intent(evidence: BrowserExecutionObservation) -> BrowserAction
 /// Additional explicitly synthetic examples cover the v2 browser execution
 /// variants without making them available through the device manifest.
 pub fn representative_messages() -> Vec<(String, Message)> {
+    let (row_scroll_observation, row_scroll_intent) = row_viewport_scroll_execution();
+    let (row_scroll_prepare_observation, row_scroll_prepare_intent) =
+        row_viewport_scroll_prepare_execution();
     let evidence = browser_execution_observation();
     let action_intent = browser_action_intent(evidence.clone());
     vec![
+        (
+            "synthetic_row_viewport_scroll_observation".into(),
+            Message::Observation(ExecutionObservation::Native {
+                observation: Box::new(row_scroll_observation.clone()),
+            }),
+        ),
+        (
+            "synthetic_row_viewport_scroll_submit_intent".into(),
+            Message::SubmitIntent(SubmitIntent {
+                acked_stop_seq: 0,
+                intent: row_scroll_intent.into(),
+            }),
+        ),
+        (
+            "synthetic_row_viewport_scroll_prepare_observation".into(),
+            Message::Observation(ExecutionObservation::Native {
+                observation: Box::new(row_scroll_prepare_observation.clone()),
+            }),
+        ),
+        (
+            "synthetic_row_viewport_scroll_prepare_submit_intent".into(),
+            Message::SubmitIntent(SubmitIntent {
+                acked_stop_seq: 0,
+                intent: row_scroll_prepare_intent.into(),
+            }),
+        ),
         (
             "synthetic_browser_refresh_request".into(),
             Message::BrowserRefreshRequest(BrowserRefreshRequest {
@@ -362,11 +795,11 @@ pub fn representative_messages() -> Vec<(String, Message)> {
                 scope_id: evidence.scope.scope_id.clone(),
                 generation: evidence.scope.generation,
                 context: evidence.scope.context.clone(),
-                target_context_hash: evidence.binding.target_context_hash.clone(),
+                target_context_hash: evidence.binding.target_context_hash().into(),
                 clock_domain: evidence.scope.clock_domain.clone(),
-                after_source_sequence: evidence.binding.source_sequence,
-                after_ms: evidence.binding.read_finished_ms,
-                deadline_ms: evidence.binding.read_finished_ms + 1_000,
+                after_source_sequence: evidence.binding.source_sequence(),
+                after_ms: evidence.binding.read_finished_ms(),
+                deadline_ms: evidence.binding.read_finished_ms() + 1_000,
             }),
         ),
         (
@@ -418,7 +851,12 @@ fn snapshot() -> StructureSnapshot {
         clock_domain: "sim/1/monotonic".into(),
         identity_boundary: None,
         frame_ref: None,
+        modal_context: None,
+        modal_completion_context: None,
+        modal_parent_activation_context: None,
+        row_revisit: None,
         owned_document_evidence: None,
+        owned_untitled_document_evidence: None,
         source_sequence: 1,
         observed_ms: 90,
         app: AppIdentity {
@@ -624,6 +1062,44 @@ pub fn all() -> Vec<(String, Envelope)> {
                 seed: 1,
             },
         }),
+        Message::OperatorCommand(OperatorCommand::CreateFrozenRowTask {
+            objective: "Select the quarterly review row".into(),
+            allowed_row_scope: AllowedRowScope {
+                application: "Interaction Fixture".into(),
+                target: RowTargetSpec {
+                    table_scope: RowTableScope {
+                        scroll_path: vec![
+                            RowContainerScope {
+                                role: RowContainerRole::AxScrollArea,
+                                label: "Preferences content".into(),
+                            },
+                            RowContainerScope {
+                                role: RowContainerRole::AxScrollArea,
+                                label: "Saved views".into(),
+                            },
+                        ],
+                        column_headers: vec!["Entry".into()],
+                    },
+                    conditions: vec![RowColumnConditionSpec {
+                        column_name: "Entry".into(),
+                        value: ExpectedValue::Text {
+                            value: "Quarterly review".into(),
+                        },
+                    }],
+                },
+                no_unrelated_rows: true,
+            },
+            profile: super::task::FrozenTaskProfile {
+                catalog_id: "a".repeat(64),
+                selector: "b".repeat(64),
+                source_freeze_sha256: "c".repeat(64),
+                source_request_sha256: "d".repeat(64),
+                goals_sha256: "e".repeat(64),
+                suite: "fixture".into(),
+                task_id: "LIST-01".into(),
+                seed: 1,
+            },
+        }),
         Message::UiProjection(Box::new(UiProjection {
             browser_observation: None,
             revision: 3,
@@ -658,6 +1134,9 @@ pub fn all() -> Vec<(String, Envelope)> {
                     target_label: "Daily picks".into(),
                     group: Some("Push".into()),
                     row: None,
+                    allowed_row_edit_scope: None,
+                    allowed_modal_scope: None,
+                    allowed_owned_document_scope: None,
                     desired: ExpectedValue::Bool { value: false },
                     confirmation_scope: ConfirmationScope::UiRevisit,
                     max_effect_class: EffectClass::ReversibleEdit,
@@ -964,6 +1443,58 @@ pub fn fixtures() -> Vec<Fixture> {
                 "/message/payload/intent/intent/session_epoch",
                 serde_json::json!(1),
             )
+        },
+    ));
+    out.push(mutated(
+        "synthetic_row_viewport_scroll_rejects_wrong_wheel",
+        "synthetic_row_viewport_scroll_submit_intent",
+        true,
+        false,
+        |message| {
+            set(
+                message,
+                "/message/payload/intent/intent/steps/0/primitive/payload/dy",
+                serde_json::json!(1),
+            )
+        },
+    ));
+    out.push(mutated(
+        "synthetic_row_viewport_scroll_rejects_unregistered_container",
+        "synthetic_row_viewport_scroll_submit_intent",
+        true,
+        false,
+        |message| {
+            set(
+                message,
+                "/message/payload/intent/intent/target_ref",
+                json!("scroll-projects"),
+            );
+        },
+    ));
+    out.push(mutated(
+        "synthetic_row_viewport_scroll_prepare_rejects_wrong_center",
+        "synthetic_row_viewport_scroll_prepare_submit_intent",
+        true,
+        false,
+        |message| {
+            set(
+                message,
+                "/message/payload/intent/intent/steps/0/primitive/payload/x",
+                json!(321),
+            );
+        },
+    ));
+    out.push(mutated(
+        "synthetic_row_viewport_scroll_prepare_rejects_target_input_purpose",
+        "synthetic_row_viewport_scroll_prepare_observation",
+        true,
+        false,
+        |message| {
+            set(
+                message,
+                "/message/payload/observation/purpose",
+                json!("target_input"),
+            );
         },
     ));
 

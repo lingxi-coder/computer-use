@@ -10,6 +10,7 @@ import {
   validateBrowserControlSubmit,
   type BrowserControlReply,
   type BrowserControlSubmit,
+  type BrowserTargetBinding,
   type BrowserPageSnapshot,
   type BrowserReadScope,
   type BrowserSourceControl,
@@ -158,7 +159,7 @@ function sameContext(left: BrowserPageSnapshot['context'], right: BrowserPageSna
 
 function actionSnapshotMatchesBinding(
   snapshot: BrowserPageSnapshot,
-  binding: BrowserControlSubmit['intent']['evidence']['binding'],
+  binding: BrowserTargetBinding['proof'],
 ): boolean {
   if (snapshot.source_sequence === binding.source_sequence) {
     return snapshot.snapshot_id === binding.snapshot_id
@@ -170,6 +171,10 @@ function actionSnapshotMatchesBinding(
     && snapshot.snapshot_id !== binding.snapshot_id
     && snapshot.clock_domain === binding.clock_domain
     && snapshot.observed_ms >= binding.read_finished_ms;
+}
+
+function bindingProof(binding: BrowserTargetBinding): BrowserTargetBinding['proof'] {
+  return binding.proof;
 }
 
 function sameScope(left: BrowserReadScope, right: BrowserReadScope): boolean {
@@ -229,7 +234,7 @@ function invalidationReason(code: BrowserSourceErrorCode): Extract<BrowserSource
 function boundedBrowserSourceDiagnostic(diagnostic: HeadlessBrowserDiagnostic | undefined): BrowserSourceDiagnostic | null {
   if (!diagnostic) return null;
   const { stage, commandMethod, nativeErrorCode } = diagnostic;
-  const reason = stage === 'checkbox_action_snapshot'
+  const reason = (stage === 'checkbox_action_snapshot' || stage === 'text_input_action_snapshot')
     && diagnostic.reason !== undefined && BROWSER_SOURCE_DIAGNOSTIC_REASONS.has(diagnostic.reason)
     ? diagnostic.reason : undefined;
   return Object.freeze({
@@ -405,17 +410,34 @@ export class BrowserSourceController {
       || nowMs > authority.reply_deadline_ms) return rejected('evidence_expired');
 
     const latest = this.latestSnapshot;
-    const binding = submit.intent.evidence.binding;
+    const targetBinding = submit.intent.evidence.binding;
+    const binding = bindingProof(targetBinding);
+    const requestedAction = submit.intent.action;
     const session = this.session;
     if (!latest || !session || !sameContext(latest.context, scope.context)
-      || latest.target_context_hash !== submit.intent.evidence.binding.target_context_hash
+      || latest.target_context_hash !== binding.target_context_hash
       || !actionSnapshotMatchesBinding(latest, binding)
       || binding.disabled !== 'false') return rejected('evidence_expired');
     const node = latest.nodes.find((candidate) => candidate.ax_node_id === binding.ax_node_id);
-    if (!node || node.ignored || node.role !== 'checkbox' || node.name !== binding.name
-      || node.backend_dom_node_id !== binding.backend_dom_node_id
-      || node.disabled !== 'false'
-      || node.checked !== (binding.checked ? 'true' : 'false')) return rejected('evidence_expired');
+    if (!node || node.ignored || node.name !== binding.name
+      || node.backend_dom_node_id !== binding.backend_dom_node_id || node.disabled !== 'false') {
+      return rejected('evidence_expired');
+    }
+    if (targetBinding.kind === 'checkbox') {
+      const checkbox = targetBinding.proof;
+      if (requestedAction.type !== 'set_checkbox' || node.role !== 'checkbox'
+        || node.checked !== (checkbox.checked ? 'true' : 'false')) return rejected('source_invalid');
+    } else {
+      const text = targetBinding.proof;
+      const matchingTextNodes = latest.nodes.filter((candidate) => !candidate.ignored
+        && candidate.role === 'textbox' && candidate.name === text.name
+        && candidate.text_input?.kind === text.text_input.kind);
+      if (requestedAction.type !== 'set_text' || node.role !== 'textbox' || matchingTextNodes.length !== 1
+        || node.text_input?.value !== text.text_input.value
+        || node.text_input.read_only !== text.text_input.read_only || text.text_input.read_only) {
+        return rejected('evidence_expired');
+      }
+    }
 
     const inputDeadlineMonotonicMs = this.options.clockOriginUnixMs + authority.command_end_ms
       - this.ports.clock.timeOriginUnixMs;
@@ -423,18 +445,16 @@ export class BrowserSourceController {
       return rejected('evidence_expired');
     }
 
-    let gestureCompleted = false;
+    let inputCompleted = false;
     try {
       this.assertFixtureUnchanged();
-      const action = await session.setCheckbox({
+      const commonAction = {
         expectedDocument: {
           frameId: scope.context.frame_id,
           loaderId: scope.context.document_loader_id,
           url: this.fixtureUrl,
         },
         backendDOMNodeId: binding.backend_dom_node_id,
-        expectedChecked: binding.checked,
-        desiredChecked: submit.intent.action.checked,
         expectedSourceSequence: latest.source_sequence,
         inputDeadlineMonotonicMs,
         isSourceActive: () => {
@@ -446,13 +466,27 @@ export class BrowserSourceController {
             return false;
           }
         },
-      });
+      } as const;
+      const action = targetBinding.kind === 'text_input' && requestedAction.type === 'set_text'
+        ? await session.setText({
+          ...commonAction,
+          expectedValue: targetBinding.proof.text_input.value,
+          desiredValue: requestedAction.value,
+        })
+        : targetBinding.kind === 'checkbox' && requestedAction.type === 'set_checkbox'
+          ? await session.setCheckbox({
+            ...commonAction,
+            expectedChecked: targetBinding.proof.checked,
+            desiredChecked: requestedAction.checked,
+          })
+          : null;
+      if (action === null) return rejected('source_invalid');
       if (action.outcome === 'rejected') {
         this.lastDiagnostic = boundedBrowserSourceDiagnostic(action.diagnostic) ?? this.lastDiagnostic;
         if (!this.active || this.phase !== 'ready') throw new BrowserSourceControllerError('stopped');
         return rejected(action.failureCode);
       }
-      gestureCompleted = true;
+      inputCompleted = true;
       if (!this.active || this.phase !== 'ready') {
         const submittedAt = this.mapMonotonicTime(action.submittedMonotonicMs, 'floor');
         const inputEnd = this.mapMonotonicTime(action.inputEndMonotonicMs, 'ceil');
@@ -469,9 +503,8 @@ export class BrowserSourceController {
       return makeBrowserControlReply(submit, 'completed', submittedAt, inputEnd, null);
     } catch (error) {
       this.lastDiagnostic = browserSourceDiagnosticFromError(error) ?? this.lastDiagnostic;
-      if (gestureCompleted) {
-        // Once CDP acknowledged the tap, a failed clock conversion cannot be
-        // reported as Rejected: the physical input may already have happened.
+      if (inputCompleted) {
+        // Once CDP acknowledges input, failed clock mapping cannot become Rejected.
         void this.retireForActionOutcome('source_unavailable').catch(() => undefined);
         throw error;
       }

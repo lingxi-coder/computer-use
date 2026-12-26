@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desktop_ipc::SharedClock;
 use desktop_ipc::link::QueuedWriter;
-use execution_core::backend::SubmitContext;
+use execution_core::backend::{OwnedFirstSaveSubmitContext, SubmitContext};
 use interaction_contracts::desktop::binding::{
     BindingProof, BindingProofScope, DeviceContextApp, DeviceContextObject, DeviceContextWitness,
 };
@@ -25,6 +25,7 @@ use interaction_contracts::desktop::ids::MAX_ID_LEN;
 use interaction_contracts::desktop::owned_registration::{
     MAX_OWNED_REGISTRATION_BYTES, OwnedDocumentRegistration,
 };
+use interaction_contracts::desktop::owned_untitled_document::OwnedUntitledDocumentRegistration;
 use interaction_contracts::desktop::primitive::Primitive;
 use interaction_contracts::desktop::source::{
     KernelProcessIdentity, ObjectIdentityContinuity, Rect,
@@ -36,10 +37,12 @@ use zeroize::Zeroizing;
 
 pub mod authority;
 mod owned_journal;
+pub mod owned_first_save;
 pub mod owned_value;
 pub mod submission;
 use authority::{NativeProbeRequest, NativeProbeResponse};
 use owned_journal::OwnedJournalBootstrap;
+use owned_first_save::{NativeOwnedFirstSaveRequest, NativeOwnedFirstSaveResponse};
 use owned_value::{NativeOwnedValueRequest, NativeOwnedValueResponse, OwnedValueBuildOptions};
 use submission::NativeSubmitResponse;
 
@@ -50,6 +53,7 @@ const DIAGNOSTIC_BYTES: usize = 16 * 1024;
 const DIAGNOSTIC_RECORDS: usize = 8;
 const STDERR_PREFIX_BYTES: usize = 4 * 1024;
 const OWNED_VALUE_REQUEST_LIMIT: u64 = 32 * 1024;
+const OWNED_FIRST_SAVE_REQUEST_LIMIT: u64 = owned_first_save::REQUEST_LIMIT;
 const OWNED_VALUE_PROOF_LIMIT: usize = 8 * 1024;
 const MAX_CANONICAL_PROCESS_START_SECONDS: u64 = 9_007_199_254_740_991;
 
@@ -1043,6 +1047,8 @@ struct Mailbox {
     submit_response: Option<NativeSubmitResponse>,
     pending_owned_submit: Option<NativeOwnedValueRequest>,
     owned_submit_response: Option<NativeOwnedValueResponse>,
+    pending_owned_first_save: Option<NativeOwnedFirstSaveRequest>,
+    owned_first_save_response: Option<NativeOwnedFirstSaveResponse>,
     phase: Option<PendingPhase>,
     key_preflight_cancelled: Option<&'static str>,
 }
@@ -1142,6 +1148,10 @@ struct OwnedValueBootstrap<'a> {
     journal: OwnedJournalBootstrap,
     dependency_validity: std::collections::BTreeMap<String, Option<bool>>,
     allow_save: bool,
+}
+
+struct OwnedFirstSaveStartup<'a> {
+    registration: &'a OwnedUntitledDocumentRegistration,
 }
 
 pub struct OwnedValueStartOptions {
@@ -1248,6 +1258,7 @@ pub struct GuardClient {
     background_ax_scope: Option<NativeBackgroundAxScope>,
     owned_value_mode: bool,
     owned_save_mode: bool,
+    owned_first_save_mode: bool,
     diagnostics: KeyDiagnostics,
     #[cfg(test)]
     health_limits: GuardHealthLimits,
@@ -1362,6 +1373,7 @@ impl GuardClient {
             diagnostics,
             None,
             Some(background_scope),
+            None,
         )
     }
 
@@ -1408,6 +1420,46 @@ impl GuardClient {
                 dependency_validity: options.dependency_validity,
                 allow_save: options.allow_save,
             }),
+            None,
+        )
+    }
+
+    /// Dedicated first-save startup. Native receives only the untitled
+    /// registration prefix; requested text remains in the Device process and
+    /// is sent only as the exact granted ActionIntent value.
+    pub fn start_owned_first_save_execution(
+        path: &Path,
+        identity: &DeviceIdentity,
+        clock: SharedClock,
+        marker: i64,
+        registration: &OwnedUntitledDocumentRegistration,
+    ) -> Result<Self, String> {
+        let now_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "first-save registration startup time unavailable")?
+            .as_millis()
+            .try_into()
+            .map_err(|_| "first-save registration startup time out of range")?;
+        registration
+            .validate_at(now_unix_ms)
+            .map_err(|_| "invalid private first-save registration")?;
+        if registration.executable_path
+            != "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit"
+            || registration.bundle_id != "com.apple.TextEdit"
+        {
+            return Err("first-save process is outside the private TextEdit scope".into());
+        }
+        Self::start_scoped_with_registration(
+            path,
+            identity,
+            clock,
+            marker,
+            Some((registration.pid, registration.bundle_id.clone())),
+            None,
+            None,
+            None,
+            None,
+            Some(OwnedFirstSaveStartup { registration }),
         )
     }
 
@@ -1455,6 +1507,7 @@ impl GuardClient {
             expected_process,
             diagnostics,
             None,
+            None,
         )
     }
 
@@ -1472,6 +1525,7 @@ impl GuardClient {
         expected_process: Option<KernelProcessIdentity>,
         diagnostics: KeyDiagnostics,
         owned_value: Option<OwnedValueBootstrap<'_>>,
+        owned_first_save: Option<OwnedFirstSaveStartup<'_>>,
     ) -> Result<Self, String> {
         Self::start_scoped_with_mode(
             path,
@@ -1484,6 +1538,7 @@ impl GuardClient {
             diagnostics,
             owned_value,
             None,
+            owned_first_save,
         )
     }
 
@@ -1499,6 +1554,7 @@ impl GuardClient {
         diagnostics: KeyDiagnostics,
         owned_value: Option<OwnedValueBootstrap<'_>>,
         background_ax_scope: Option<NativeBackgroundAxScope>,
+        owned_first_save: Option<OwnedFirstSaveStartup<'_>>,
     ) -> Result<Self, String> {
         if let Some(owned_value) = &owned_value
             && execution_scope.as_ref().is_none_or(|(pid, bundle)| {
@@ -1509,6 +1565,19 @@ impl GuardClient {
         }
         if owned_value.is_some() && execution_window.is_some() {
             return Err("owned helper does not accept a configured window id".into());
+        }
+        if let Some(first_save) = &owned_first_save
+            && (owned_value.is_some()
+                || background_ax_scope.is_some()
+                || expected_process.is_some()
+                || execution_window.is_some()
+                || execution_scope.as_ref().is_none_or(|(pid, bundle)| {
+                    *pid != first_save.registration.pid
+                        || bundle != "com.apple.TextEdit"
+                        || first_save.registration.bundle_id.as_str() != bundle.as_str()
+                }))
+        {
+            return Err("first-save startup scope differs from its private registration".into());
         }
         if let Some(process) = &expected_process {
             process.validate()?;
@@ -1570,6 +1639,9 @@ impl GuardClient {
         if background_ax_scope.is_some() {
             command.arg("--execute-background-ax");
         }
+        if owned_first_save.is_some() {
+            command.arg("--execute-owned-first-save");
+        }
         if owned_value.is_some() {
             command.arg("--execute-owned-value");
             if owned_value.as_ref().is_some_and(|value| value.allow_save) {
@@ -1618,6 +1690,28 @@ impl GuardClient {
                 {
                     let _ = child.kill();
                     return Err("private owned registration could not reach native helper".into());
+                }
+            }
+        }
+        if let Some(first_save) = &owned_first_save {
+            let Ok(payload) = serde_json::to_vec(first_save.registration) else {
+                let _ = child.kill();
+                return Err("private first-save registration could not be encoded".into());
+            };
+            let payload = Zeroizing::new(payload);
+            if payload.is_empty() || payload.len() > 16 * 1024 {
+                let _ = child.kill();
+                return Err("private first-save registration exceeds its bound".into());
+            }
+            let length = (payload.len() as u32).to_be_bytes();
+            {
+                let startup = child.stdin.as_mut().unwrap();
+                if startup.write_all(&length).is_err()
+                    || startup.write_all(&payload).is_err()
+                    || startup.flush().is_err()
+                {
+                    let _ = child.kill();
+                    return Err("private first-save registration could not reach native helper".into());
                 }
             }
         }
@@ -1786,6 +1880,40 @@ impl GuardClient {
                     inbox.owned_submit_response = Some(response);
                     continue;
                 }
+                if value.get("kind").and_then(|v| v.as_str())
+                    == Some("owned_first_save_submit")
+                {
+                    let Ok(response) =
+                        serde_json::from_value::<NativeOwnedFirstSaveResponse>(value)
+                    else {
+                        key_reader_failure(
+                            &reader_diagnostics,
+                            &incoming,
+                            "owned_first_save_shape_decode",
+                        );
+                        break;
+                    };
+                    let Ok(mut inbox) = incoming.lock() else {
+                        break;
+                    };
+                    if inbox.owned_first_save_response.is_some()
+                        || inbox.phase != Some(PendingPhase::AtomicSent)
+                        || !inbox
+                            .pending_owned_first_save
+                            .as_ref()
+                            .is_some_and(|request| response.valid_for(request, epoch))
+                    {
+                        drop(inbox);
+                        key_reader_failure(
+                            &reader_diagnostics,
+                            &incoming,
+                            "owned_first_save_phase_identity_or_receipt",
+                        );
+                        break;
+                    }
+                    inbox.owned_first_save_response = Some(response);
+                    continue;
+                }
                 if value.get("kind").and_then(|v| v.as_str()) == Some("authority_probe") {
                     let Ok(response) = serde_json::from_value::<NativeProbeResponse>(value) else {
                         key_reader_failure(&reader_diagnostics, &incoming, "probe_shape_decode");
@@ -1890,20 +2018,26 @@ impl GuardClient {
             background_ax_scope,
             owned_value_mode: owned_value.is_some(),
             owned_save_mode: owned_value.as_ref().is_some_and(|owned| owned.allow_save),
+            owned_first_save_mode: owned_first_save.is_some(),
             diagnostics,
             #[cfg(test)]
             health_limits: GuardHealthLimits::PRODUCTION,
         };
         let mut authority = json!({"protocol_version":1,"session_epoch":epoch,"command":"configure_authority",
             "clock_origin_ms":clock.origin_unix_ms(),"clock_domain":identity.clock_domain,"surface":identity.surface});
-        if client.owned_value_mode {
+        if client.owned_value_mode || client.owned_first_save_mode {
             authority["dependencies"] = json!(&identity.dependencies);
-            authority["dependency_validity"] = json!(
-                &owned_value
-                    .as_ref()
-                    .expect("owned bootstrap exists")
-                    .dependency_validity
-            );
+            let dependency_validity = owned_value
+                .as_ref()
+                .map(|owned| owned.dependency_validity.clone())
+                .unwrap_or_else(|| {
+                    identity
+                        .dependencies
+                        .keys()
+                        .map(|name| (name.clone(), Some(true)))
+                        .collect()
+                });
+            authority["dependency_validity"] = json!(dependency_validity);
         }
         client.command(authority);
         Ok(client)
@@ -1934,6 +2068,10 @@ impl GuardClient {
             == Some("owned_value_submit")
         {
             OWNED_VALUE_REQUEST_LIMIT
+        } else if command.get("command").and_then(|value| value.as_str())
+            == Some("owned_first_save_submit")
+        {
+            OWNED_FIRST_SAVE_REQUEST_LIMIT
         } else {
             RECORD_LIMIT
         };
@@ -1969,7 +2107,7 @@ impl GuardClient {
         self.command(json!({"protocol_version":1,"session_epoch":self.epoch,"command":"revoke_authority","permit":permit}));
     }
     pub fn update_dependency(&mut self, name: &str, revision: u64, valid: Option<bool>) {
-        if self.owned_value_mode
+        if (self.owned_value_mode || self.owned_first_save_mode)
             && let Some(command) =
                 owned_value::dependency_update_command(self.epoch, name, revision, valid)
         {
@@ -2189,6 +2327,8 @@ impl GuardClient {
                 || inbox.submit_response.is_some()
                 || inbox.pending_owned_submit.is_some()
                 || inbox.owned_submit_response.is_some()
+                || inbox.pending_owned_first_save.is_some()
+                || inbox.owned_first_save_response.is_some()
             {
                 return Err("native worker already pending".into());
             }
@@ -2206,6 +2346,91 @@ impl GuardClient {
         Ok(format!("owned-submit-{next}"))
     }
 
+    /// Dedicated typed first-save packet. It never constructs NativeProbe or
+    /// routes through file-backed owned-value submission.
+    pub fn submit_owned_first_save_at_revision(
+        &mut self,
+        context: &OwnedFirstSaveSubmitContext<'_>,
+        primitive: &Primitive,
+        expected_revision: u64,
+        bootstrap: &interaction_contracts::desktop::owned_first_save::OwnedFirstSaveBootstrap,
+    ) -> Result<String, String> {
+        if !self.owned_first_save_mode
+            || self.owned_value_mode
+            || self.execution_scope.as_ref().is_none_or(|(pid, bundle)| {
+                *pid != bootstrap.registration.pid || bundle != "com.apple.TextEdit"
+            })
+        {
+            return Err("native helper has no dedicated first-save startup scope".into());
+        }
+        let captured = Instant::now();
+        let record = self.latest_checked()?.ok_or("native guard not ready")?;
+        if expected_revision != record.revision() {
+            return Err("native guard changed since core reconciliation".into());
+        }
+        if !record.accessibility
+            || !record.human_input
+            || !record.startup_mouse_buttons_clear
+            || !record.authority_clock_ready
+            || !record.host_alive
+            || !record.supervisor_alive
+        {
+            return Err("native first-save guards unavailable".into());
+        }
+        let now_ms = self.clock.now_ms();
+        context.grant.validate_at(now_ms)?;
+        let authorization = bootstrap.authorization(context.grant)?;
+        let request = NativeOwnedFirstSaveRequest::build(
+            context,
+            primitive,
+            &authorization,
+            record.revision(),
+            self.epoch,
+            &format!("macos/{}/wall", self.epoch),
+        )?;
+        if !owned_first_save::request_wire_within_bounds(&request, self.epoch) {
+            return Err("typed first-save request exceeds its strict wire bound".into());
+        }
+        let remaining_ms = request
+            .owned_first_save
+            .grant
+            .expires_ms
+            .checked_sub(now_ms)
+            .ok_or("first-save authority expired before enqueue")?;
+        {
+            let mut inbox = self
+                .mailbox
+                .lock()
+                .map_err(|_| "native guard mailbox unavailable")?;
+            if inbox.pending_probe.is_some()
+                || inbox.probe_response.is_some()
+                || inbox.pending_submit.is_some()
+                || inbox.owned_submit_correlation.is_some()
+                || inbox.submit_response.is_some()
+                || inbox.pending_owned_submit.is_some()
+                || inbox.owned_submit_response.is_some()
+                || inbox.pending_owned_first_save.is_some()
+                || inbox.owned_first_save_response.is_some()
+            {
+                return Err("native worker already pending".into());
+            }
+            inbox.pending_owned_first_save = Some(request.clone());
+            inbox.phase = Some(PendingPhase::AtomicSent);
+        }
+        self.next_probe = self
+            .next_probe
+            .checked_add(1)
+            .ok_or("native request sequence exhausted")?;
+        self.submit_deadline = Some(captured + Duration::from_millis(remaining_ms + 500));
+        self.command(serde_json::json!({
+            "protocol_version": 1,
+            "session_epoch": self.epoch,
+            "command": "owned_first_save_submit",
+            "owned_first_save": request.owned_first_save,
+        }));
+        Ok(context.intent.intent_id.clone())
+    }
+
     fn enqueue_press(
         &mut self,
         context: &SubmitContext<'_>,
@@ -2213,6 +2438,9 @@ impl GuardClient {
         expected_revision: Option<u64>,
         background_ax: bool,
     ) -> Result<String, String> {
+        if self.owned_first_save_mode {
+            return Err("generic native submit is disabled for first-save sessions".into());
+        }
         if self.background_ax_scope.is_some() != background_ax {
             return Err(
                 "native helper startup mode does not authorize this submission lane".into(),
@@ -2342,6 +2570,7 @@ impl GuardClient {
             "activate_window",
             "click",
             "scroll",
+            "row_viewport_scroll_prepare",
             "pointer_move",
             "key_press",
         ]
@@ -2367,6 +2596,8 @@ impl GuardClient {
                 || inbox.submit_response.is_some()
                 || inbox.pending_owned_submit.is_some()
                 || inbox.owned_submit_response.is_some()
+                || inbox.pending_owned_first_save.is_some()
+                || inbox.owned_first_save_response.is_some()
             {
                 return Err("native worker already pending".into());
             }
@@ -2407,6 +2638,26 @@ impl GuardClient {
                 .mailbox
                 .lock()
                 .map_err(|_| "native submission outcome unknown")?;
+            if let Some(response) = inbox.owned_first_save_response.take() {
+                inbox.pending_owned_first_save = None;
+                inbox.phase = None;
+                self.submit_deadline = None;
+                return Ok(Some(NativeSubmitResponse {
+                    protocol_version: response.protocol_version as u32,
+                    kind: "atomic_submit".into(),
+                    session_epoch: response.session_epoch,
+                    request_id: response.request_id,
+                    outcome: response.outcome,
+                    reason: response.reason,
+                    submitted: response.submitted,
+                    committed_ms: response.committed_ms,
+                    returned_ms: response.returned_ms,
+                    binding_digest: None,
+                    row_trace: None,
+                    ax_trace: None,
+                    background_ax_trace: None,
+                }));
+            }
             if let Some(response) = inbox.owned_submit_response.take() {
                 inbox.pending_owned_submit = None;
                 inbox.owned_submit_correlation = None;
@@ -2708,9 +2959,14 @@ impl GuardClient {
     pub fn is_owned_save_execution(&self) -> bool {
         self.owned_save_mode
     }
+    pub fn is_owned_first_save_execution(&self) -> bool {
+        self.owned_first_save_mode
+    }
     fn clear_owned_submit_correlation(&self) {
         if let Ok(mut inbox) = self.mailbox.lock() {
             inbox.owned_submit_correlation = None;
+            inbox.pending_owned_first_save = None;
+            inbox.owned_first_save_response = None;
         }
     }
     pub fn terminate(&mut self) {
@@ -4119,6 +4375,8 @@ for line in sys.stdin:
                     verified_observed_ms: now,
                 },
             }),
+            row_popup_scope: None,
+            modal_scope: None,
         };
         let permit = PermitRef {
             id: "permit".into(),
@@ -4264,6 +4522,8 @@ for line in sys.stdin:
                 },
                 menu_scope: None,
                 focus_scope: None,
+                row_popup_scope: None,
+                modal_scope: None,
             }
         };
         let original_proof = proof(1, 90);

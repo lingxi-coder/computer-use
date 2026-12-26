@@ -2,8 +2,9 @@
 //! observations. They do not create a native snapshot, Root, or device input.
 
 use interaction_contracts::desktop::browser::{
-    BrowserObservedBool, BrowserPageNode, BrowserPageSnapshot, BrowserReadScope,
-    BrowserSourceControl, BrowserTargetContext, browser_target_context_hash,
+    BrowserObservedBool, BrowserObservedTextInput, BrowserPageNode, BrowserPageSnapshot,
+    BrowserReadScope, BrowserSourceControl, BrowserTargetContext, BrowserTextInputKind,
+    browser_target_context_hash,
 };
 use interaction_contracts::desktop::device::{BackendKind, CapabilityState};
 use interaction_contracts::desktop::domain::{DomainAction, ExecutionDomain};
@@ -66,6 +67,7 @@ fn page(
                 name: Some("Read-only fixture".into()),
                 disabled: BrowserObservedBool::Unknown,
                 checked: BrowserObservedBool::Unknown,
+                text_input: None,
             },
             BrowserPageNode {
                 ax_node_id: "checkbox".into(),
@@ -77,9 +79,44 @@ fn page(
                 name: Some("Background option".into()),
                 disabled: BrowserObservedBool::False,
                 checked: BrowserObservedBool::False,
+                text_input: None,
             },
         ],
     }
+}
+
+fn page_with_text_input(
+    sequence: u64,
+    snapshot_id: &str,
+    observed_ms: u64,
+    read_finished_ms: u64,
+    page_context: BrowserTargetContext,
+) -> BrowserPageSnapshot {
+    let mut snapshot = page(
+        sequence,
+        snapshot_id,
+        observed_ms,
+        read_finished_ms,
+        page_context,
+    );
+    snapshot.nodes[0].child_ax_node_ids.push("textbox".into());
+    snapshot.nodes.push(BrowserPageNode {
+        ax_node_id: "textbox".into(),
+        backend_dom_node_id: Some(3),
+        parent_ax_node_id: Some("root".into()),
+        child_ax_node_ids: vec![],
+        ignored: false,
+        role: Some("textbox".into()),
+        name: Some("Text entry".into()),
+        disabled: BrowserObservedBool::False,
+        checked: BrowserObservedBool::Unknown,
+        text_input: Some(BrowserObservedTextInput {
+            kind: BrowserTextInputKind::InputText,
+            value: String::new(),
+            read_only: false,
+        }),
+    });
+    snapshot
 }
 
 fn engine() -> Engine {
@@ -102,6 +139,13 @@ fn browser_engine() -> Engine {
     let mut config = EngineConfig::new(TaskConfig::new(vec![AppPack::browser_fixture()]));
     config.browser_page_profile =
         Some(interaction_contracts::desktop::browser::BrowserPageProfile::FixtureBackgroundOption);
+    Engine::new(config, Storage::open_in_memory().unwrap())
+}
+
+fn browser_text_engine() -> Engine {
+    let mut config = EngineConfig::new(TaskConfig::new(vec![AppPack::browser_fixture()]));
+    config.browser_page_profile =
+        Some(interaction_contracts::desktop::browser::BrowserPageProfile::FixtureTextInput);
     Engine::new(config, Storage::open_in_memory().unwrap())
 }
 
@@ -208,6 +252,38 @@ fn browser_page_input_projects_readonly_checkbox_without_native_state_or_input_a
             .iter()
             .all(|output| !matches!(output, Output::Device { .. }))
     );
+}
+
+#[test]
+fn browser_text_profile_keeps_generic_readonly_projection_without_checkbox_only_fields() {
+    let mut engine = browser_text_engine();
+    let page_scope = scope(2, 100);
+    install(&mut engine, page_scope.clone());
+
+    let outputs = engine.handle(
+        101,
+        Input::BrowserPage(Box::new(page_with_text_input(
+            1,
+            "text-page-read-1",
+            100,
+            100,
+            page_scope.context.clone(),
+        ))),
+    );
+
+    let view = projection(&outputs);
+    let browser = view
+        .browser_observation
+        .as_ref()
+        .expect("the text profile still publishes its generic read-only page view");
+    assert_eq!(browser.scope, page_scope);
+    assert_eq!(browser.snapshot_id, "text-page-read-1");
+    assert_eq!(browser.node_count, 3);
+    assert!(browser.readonly_binding_ref.is_none());
+    assert!(browser.readonly_checked.is_none());
+    assert!(view.validate().is_ok());
+    assert!(view.root.is_none());
+    assert!(view.observation.is_none());
 }
 
 #[test]
@@ -329,13 +405,13 @@ fn lowering_mode_preserves_browser_scope_but_requires_a_strictly_newer_read() {
 
     engine.handle(
         102,
-        Input::Operator(OperatorCommand::SetMode {
+        Input::operator(OperatorCommand::SetMode {
             mode: interaction_contracts::desktop::operator::RunMode::Execute,
         }),
     );
     let observed = engine.handle(
         103,
-        Input::Operator(OperatorCommand::SetMode {
+        Input::operator(OperatorCommand::SetMode {
             mode: interaction_contracts::desktop::operator::RunMode::Observe,
         }),
     );
@@ -385,7 +461,7 @@ fn lowering_mode_preserves_browser_scope_but_requires_a_strictly_newer_read() {
 
     let executing = engine.handle(
         104,
-        Input::Operator(OperatorCommand::SetMode {
+        Input::operator(OperatorCommand::SetMode {
             mode: interaction_contracts::desktop::operator::RunMode::Execute,
         }),
     );
@@ -504,7 +580,7 @@ fn stop_and_recovery_retire_scope_so_late_pages_cannot_restore_browser_ui() {
 
     let stopped = engine.handle(
         102,
-        Input::Operator(OperatorCommand::StopTask { root_task_id: None }),
+        Input::operator(OperatorCommand::StopTask { root_task_id: None }),
     );
     assert!(projection(&stopped).browser_observation.is_none());
 

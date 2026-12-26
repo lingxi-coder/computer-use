@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  deriveRunEvidenceValidity, hasAcceptedModelAttribution, summarizeModelAttribution, toBusinessResultRun, validateDriverReceipt, validateEvaluatorResult,
+  deriveRunEvidenceValidity, hasAcceptedModelAttribution, modelCallEvidenceMatchesDescriptor,
+  summarizeModelAttribution, toBusinessResultRun, validateDriverReceipt, validateEvaluatorResult,
 } from './business-run-receipt.mjs';
 
 const identity = { suite: 'fixture', task_id: 'SET-02', seed: 1 };
@@ -57,6 +58,25 @@ test('receipt intake binds identity and requires a typed decision before complet
   assert.throws(() => validateDriverReceipt({ ...receipt, root_id: null }, identity), /root_id/);
   assert.throws(() => validateDriverReceipt({ ...receipt, status: 'completed', system_reported_completed: true,
     typed_ledger: { ...receipt.typed_ledger, decisions: [] } }, identity), /completed Root must include at least one typed decision/);
+});
+
+test('remote call model evidence must match the frozen OpenAI profile and model ID', () => {
+  const descriptor = {
+    descriptor_version: 2, kind: 'remote', provider_profile: 'openai-chatgpt', model_id: 'gpt-6-luna', provider_revision: null,
+  };
+  const receipt = driverReceipt();
+  assert.equal(modelCallEvidenceMatchesDescriptor(receipt, descriptor), false);
+  receipt.model_call_attribution.calls[0].provider = 'open_ai_compatible:openai-chatgpt';
+  receipt.model_call_attribution.calls[0].model = 'gpt-6-luna';
+  assert.equal(modelCallEvidenceMatchesDescriptor(receipt, descriptor), true);
+  assert.deepEqual(summarizeModelAttribution(receipt).model_calls, [{
+    scope: 's1_decision', provider: 'open_ai_compatible:openai-chatgpt', model: 'gpt-6-luna', outcome: 'proposal',
+  }]);
+  assert.equal(summarizeModelAttribution(receipt).actual_network_requests, 1);
+  receipt.model_call_attribution.calls[0].model = 'gpt-6-sol';
+  assert.equal(modelCallEvidenceMatchesDescriptor(receipt, descriptor), false);
+  assert.equal(modelCallEvidenceMatchesDescriptor(receipt, { name: 'sealed local fixture', version: 'release-1' }), true,
+    'legacy local descriptors do not acquire remote revision or call-profile claims');
 });
 
 test('S2 failure is retained as a scoped request row without fabricating a DecisionBook ID', () => {

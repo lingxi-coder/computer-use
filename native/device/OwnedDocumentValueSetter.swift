@@ -48,7 +48,13 @@ struct NativeOwnedDocumentRegistration: Decodable, Sendable, Equatable {
         startupIdentityVerified = false
     }
 
-    private init(copying value: NativeOwnedDocumentRegistration, startupIdentityVerified: Bool) {
+    private init(
+        copying value: NativeOwnedDocumentRegistration,
+        startupIdentityVerified: Bool,
+        documentSHA256: String? = nil,
+        documentDev: UInt64? = nil,
+        documentIno: UInt64? = nil
+    ) {
         version = value.version
         registration_id = value.registration_id
         pid = value.pid
@@ -57,9 +63,9 @@ struct NativeOwnedDocumentRegistration: Decodable, Sendable, Equatable {
         executable_path = value.executable_path
         bundle_id = value.bundle_id
         document_path = value.document_path
-        document_sha256 = value.document_sha256
-        document_dev = value.document_dev
-        document_ino = value.document_ino
+        document_sha256 = documentSHA256 ?? value.document_sha256
+        document_dev = documentDev ?? value.document_dev
+        document_ino = documentIno ?? value.document_ino
         directory_dev = value.directory_dev
         directory_ino = value.directory_ino
         issued_unix_ms = value.issued_unix_ms
@@ -101,13 +107,22 @@ struct NativeOwnedDocumentRegistration: Decodable, Sendable, Equatable {
         try decode(data, nowUnixMS: nowUnixMS)
     }
 
+    static func isAllowedDocumentName(_ name: String) -> Bool {
+        if name == "document.txt" { return true }
+        guard name.hasPrefix("cu-mvp-textedit-"), name.hasSuffix(".txt") else { return false }
+        let digits = name.dropFirst("cu-mvp-textedit-".count).dropLast(".txt".count)
+        guard digits.count == 2, digits.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+              let index = Int(digits), (1...20).contains(index) else { return false }
+        return String(format: "cu-mvp-textedit-%02d.txt", index) == name
+    }
+
     fileprivate func validStructure() -> Bool {
         let pathParts = document_path.split(separator: "/", omittingEmptySubsequences: false)
         let normalizedAbsolutePath = document_path.hasPrefix("/")
             && document_path.utf8.count <= 4096
             && pathParts.count > 1
             && pathParts.dropFirst().allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
-            && pathParts.last == "document.txt"
+            && pathParts.last.map { Self.isAllowedDocumentName(String($0)) } == true
             && !document_path.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
         let canonicalRegistrationID = UUID(uuidString: registration_id)?.uuidString.lowercased() == registration_id
         let digestValid = ownedLowerHex(document_sha256, length: 64)
@@ -193,6 +208,61 @@ struct NativeOwnedDocumentRegistration: Decodable, Sendable, Equatable {
     }
 
     fileprivate var isStartupIdentityVerified: Bool { startupIdentityVerified }
+
+    /// Build a short-lived Native identity view from a Main file-version
+    /// proof. This is used only by the typed overwrite Save stage after Main
+    /// has observed the exact completed EditReceiver receipt. The exact file
+    /// identity and bytes are checked here before the view can be used by the
+    /// existing AX receiver verifier; no generic owned-value request can call
+    /// this method.
+    func scopedFileVersion(
+        documentSHA256: String,
+        documentByteCount: UInt32,
+        documentDev: UInt64,
+        documentIno: UInt64,
+        directoryDev: UInt64,
+        directoryIno: UInt64
+    ) -> NativeOwnedDocumentRegistration? {
+        guard startupIdentityVerified,
+              ownedLowerHex(documentSHA256, length: 64),
+              documentByteCount <= 4_096,
+              documentIno > 0,
+              directoryDev == self.directory_dev,
+              directoryIno == self.directory_ino,
+              [documentDev, documentIno, directoryDev, directoryIno]
+                .allSatisfy({ $0 <= 9_007_199_254_740_991 }),
+              let canonicalPath = ownedCanonicalPath(document_path),
+              canonicalPath == document_path,
+              let temporaryRoot = ownedCanonicalPath(NSTemporaryDirectory()),
+              canonicalPath.hasPrefix(temporaryRoot + "/") else { return nil }
+
+        var directoryStat = stat()
+        var fileStat = stat()
+        guard lstat((document_path as NSString).deletingLastPathComponent, &directoryStat) == 0,
+              lstat(document_path, &fileStat) == 0,
+              (directoryStat.st_mode & S_IFMT) == S_IFDIR,
+              (fileStat.st_mode & S_IFMT) == S_IFREG,
+              directoryStat.st_uid == getuid(), fileStat.st_uid == getuid(),
+              (directoryStat.st_mode & 0o777) == 0o700,
+              (fileStat.st_mode & 0o777) == 0o600,
+              directoryStat.st_dev >= 0, fileStat.st_dev >= 0,
+              UInt64(directoryStat.st_dev) == directoryDev,
+              UInt64(directoryStat.st_ino) == directoryIno,
+              UInt64(fileStat.st_dev) == documentDev,
+              UInt64(fileStat.st_ino) == documentIno,
+              fileStat.st_nlink == 1, fileStat.st_size >= 0,
+              UInt64(fileStat.st_size) == UInt64(documentByteCount) else { return nil }
+
+        let scoped = Self(
+            copying: self,
+            startupIdentityVerified: true,
+            documentSHA256: documentSHA256,
+            documentDev: documentDev,
+            documentIno: documentIno
+        )
+        guard scoped.verifyLiveIdentity(checkDocumentHash: true) else { return nil }
+        return scoped
+    }
 
     static let textEditBundleID = "com.apple.TextEdit"
     static let textEditExecutablePath = "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit"

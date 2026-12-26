@@ -21,6 +21,11 @@ const taskId = process.env.CU_PRODUCT_FIXTURE_TASK_ID;
 const seed = Number(process.env.CU_PRODUCT_FIXTURE_SEED);
 const catalogId = process.env.CU_PRODUCT_CATALOG_ID;
 const selector = process.env.CU_PRODUCT_SELECTOR;
+const rowScopeJson = process.env.CU_PRODUCT_ALLOWED_ROW_SCOPE;
+if (Buffer.byteLength(rowScopeJson ?? '', 'utf8') > 8 * 1024) {
+  throw new Error('Frozen row scope exceeds the normal Main harness bound.');
+}
+const expectedRowScope = rowScopeJson ? JSON.parse(rowScopeJson) : null;
 const consentDriver = process.env.CU_PRODUCT_CONSENT_DRIVER;
 const nodeRuntime = process.env.CU_PRODUCT_NODE_RUNTIME;
 const tmpRoot = process.env.TMPDIR;
@@ -39,6 +44,12 @@ const result = {
   current_ui_ready: false,
   source_target_matches_fixture: false,
   cold_start: false,
+  cold_start_knowledge: {
+    before_root: null,
+    after_root: null,
+    host_ledger_refs_match: false,
+    capture_errors: [],
+  },
   stop_confirmed: false,
   stop_status: 'not_requested',
   host_ledger_path: null,
@@ -72,8 +83,9 @@ const result = {
 if (!root || !resultPath || !finalReadPath || !hostLedgerPath
     || !Number.isSafeInteger(fixturePid) || fixturePid <= 0
     || !Number.isSafeInteger(fixtureWindowNumber) || fixtureWindowNumber <= 0
-    || !/^(?:SET-0[1-6]|FORM-0[1-7])$/.test(taskId || '') || !Number.isInteger(seed) || seed < 1 || seed > 5
+    || !/^(?:SET-0[1-6]|FORM-0[1-7]|LIST-0[12])$/.test(taskId || '') || !Number.isInteger(seed) || seed < 1 || seed > 5
     || !SHA256.test(catalogId || '') || !SHA256.test(selector || '')
+    || ((taskId === 'LIST-01' || taskId === 'LIST-02') ? !expectedRowScope : expectedRowScope !== null)
     || !consentDriver || !nodeRuntime || !tmpRoot || !path.isAbsolute(root)
     || !path.isAbsolute(nodeRuntime) || !path.isAbsolute(tmpRoot)) {
   throw new Error('Frozen fixture harness requires the bounded product-driver environment.');
@@ -251,19 +263,8 @@ function tempDirectories() {
         unclassified.push({ name: safeText(name), reason: candidate ? 'unverified_supervisor_candidate' : 'unrelated_temp_entry' });
         continue;
       }
-      const database = path.join(full, 'host.db');
-      if (!fs.existsSync(database)) {
-        unclassified.push({ name: safeText(name), reason: 'private_candidate_without_host_database' });
-        continue;
-      }
-      const databaseStat = fs.lstatSync(database);
-      if (!databaseStat.isFile() || databaseStat.isSymbolicLink() || databaseStat.nlink !== 1
-          || databaseStat.uid !== process.getuid() || (databaseStat.mode & 0o033) !== 0
-          || (databaseStat.mode & 0o400) === 0
-          || fs.realpathSync(database) !== database) {
-        unclassified.push({ name: safeText(name), reason: 'invalid_host_database_entry' });
-        continue;
-      }
+      // product-driver provides a fresh private TMPDIR for this Main process;
+      // its `cuXXXXXX` children are the Supervisor-owned transient roots.
       owned.push(full);
     } catch {
       unclassified.push({ name: safeText(name), reason: 'unavailable_temp_entry' });
@@ -282,16 +283,102 @@ function recordTempDirectories() {
   return paths;
 }
 
-function findHostDatabase() {
-  const candidates = tempDirectories().flatMap(directory => {
-    const file = path.join(directory, 'host.db');
-    return fs.existsSync(file) ? [file] : [];
-  });
-  assert.equal(candidates.length, 1, 'Expected one exact Main-owned Host database.');
-  const stat = fs.lstatSync(candidates[0]);
-  assert(stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1 && stat.uid === process.getuid());
-  assert.equal(fs.realpathSync(candidates[0]), candidates[0]);
-  return candidates[0];
+async function findHostDatabase() {
+  const { discoverMainHostDatabasePath } = await import(
+    pathToFileURL(path.join(root, 'scripts/mvp/host-ledger-evidence.mjs')).href,
+  );
+  return discoverMainHostDatabasePath({ userDataDirectory: app.getPath('userData'), mainPid: process.pid });
+}
+
+function validateColdStartKnowledgeSnapshot(snapshot, phase) {
+  assert(snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot));
+  assert.deepEqual(Object.keys(snapshot).sort(), [
+    'cold_start_eligible', 'host_memory', 'kind', 'phase', 'root_knowledge',
+    'task_workflows_empty', 'version', 'workflow_catalog',
+  ].sort());
+  assert.equal(snapshot.version, 1);
+  assert.equal(snapshot.kind, 'cold_start_knowledge_evidence');
+  assert.equal(snapshot.phase, phase);
+  assert.equal(typeof snapshot.cold_start_eligible, 'boolean');
+  assert.equal(typeof snapshot.task_workflows_empty, 'boolean');
+  const memoryKeys = [
+    'default_release', 'default_release_source', 'default_release_key_state', 'published_release_count',
+    'release_member_count', 'root_release_pin_count', 'quarantine_count', 'root_count', 'quarantine_sequence',
+  ];
+  assert(snapshot.host_memory && typeof snapshot.host_memory === 'object' && !Array.isArray(snapshot.host_memory));
+  assert.deepEqual(Object.keys(snapshot.host_memory).sort(), memoryKeys.sort());
+  if (snapshot.host_memory.default_release !== null) {
+    assert.equal(typeof snapshot.host_memory.default_release, 'string');
+    assert(Buffer.byteLength(snapshot.host_memory.default_release, 'utf8') <= 256);
+  }
+  assert(['none', 'meta', 'newest', 'invalid_meta', 'invalid_newest'].includes(snapshot.host_memory.default_release_source));
+  assert(['absent', 'empty', 'set', 'invalid', 'oversized'].includes(snapshot.host_memory.default_release_key_state));
+  for (const key of memoryKeys.slice(3)) {
+    assert(Number.isSafeInteger(snapshot.host_memory[key]) && snapshot.host_memory[key] >= 0, `invalid ${key}`);
+  }
+  assert(snapshot.workflow_catalog && typeof snapshot.workflow_catalog === 'object' && !Array.isArray(snapshot.workflow_catalog));
+  assert.deepEqual(Object.keys(snapshot.workflow_catalog).sort(), ['draft_count', 'published_version_count', 'schema_version']);
+  assert.equal(snapshot.workflow_catalog.schema_version, 3);
+  assert(Number.isSafeInteger(snapshot.workflow_catalog.draft_count) && snapshot.workflow_catalog.draft_count >= 0);
+  assert(Number.isSafeInteger(snapshot.workflow_catalog.published_version_count) && snapshot.workflow_catalog.published_version_count >= 0);
+  assert.equal(snapshot.task_workflows_empty, snapshot.workflow_catalog.published_version_count === 0,
+    'cold-start workflow emptiness tracks published runtime versions; draft count remains separately captured');
+  if (phase === 'before_root_admission') assert.equal(snapshot.root_knowledge, null);
+  else {
+    const refs = snapshot.root_knowledge;
+    assert(refs && typeof refs === 'object' && !Array.isArray(refs));
+    assert.deepEqual(Object.keys(refs).sort(), ['pinned_release', 'usable_revisions', 'quarantined_revisions', 'quarantine_sequence'].sort());
+    if (refs.pinned_release !== null) assert.equal(typeof refs.pinned_release, 'string');
+    for (const key of ['usable_revisions', 'quarantined_revisions']) {
+      assert(Array.isArray(refs[key]) && refs[key].length <= 10_000);
+      assert(refs[key].every(value => typeof value === 'string' && Buffer.byteLength(value, 'utf8') <= 256));
+    }
+    assert(Number.isSafeInteger(refs.quarantine_sequence) && refs.quarantine_sequence >= 0);
+  }
+  return snapshot;
+}
+
+function captureColdStartKnowledge(rootId, hostDbPath) {
+  const output = execFileSync(nodeRuntime, [
+    path.join(root, 'scripts/mvp/host-ledger-evidence.mjs'),
+    '--cold-start-knowledge', '--db', hostDbPath,
+    '--workflow-catalog', path.join(app.getPath('userData'), 'workflows', 'catalog.db'),
+    ...(rootId ? ['--root', rootId] : []),
+    '--max-rows', '10000', '--max-bytes', String(MAX_RESULT_BYTES),
+  ], { encoding: 'utf8', timeout: 10_000, maxBuffer: MAX_RESULT_BYTES });
+  assert(Buffer.byteLength(output, 'utf8') <= MAX_RESULT_BYTES, 'Cold-start knowledge projection exceeds its output bound.');
+  return JSON.parse(output);
+}
+
+function coldStartKnowledgeVerified(before, after, rootLedgerRefs) {
+  if (!before || !after || before.phase !== 'before_root_admission' || after.phase !== 'after_root_admission'
+      || before.cold_start_eligible !== true) return false;
+  const initiallyEmpty = before.host_memory.default_release === null
+    && ['absent', 'empty'].includes(before.host_memory.default_release_key_state)
+    && before.host_memory.published_release_count === 0
+    && before.host_memory.release_member_count === 0
+    && before.host_memory.root_release_pin_count === 0
+    && before.host_memory.quarantine_count === 0
+    && before.host_memory.root_count === 0
+    && before.host_memory.quarantine_sequence === 0
+    && before.task_workflows_empty === true;
+  const stillEmpty = after.host_memory.default_release === null
+    && ['absent', 'empty'].includes(after.host_memory.default_release_key_state)
+    && after.host_memory.published_release_count === 0
+    && after.host_memory.release_member_count === 0
+    && after.host_memory.root_release_pin_count === 0
+    && after.host_memory.quarantine_count === 0
+    && after.host_memory.root_count === 1
+    && after.host_memory.quarantine_sequence === 0
+    && after.task_workflows_empty === true
+    && after.workflow_catalog.draft_count === before.workflow_catalog.draft_count
+    && after.workflow_catalog.published_version_count === before.workflow_catalog.published_version_count;
+  const rootIsUnpinned = after.root_knowledge?.pinned_release === null
+    && after.root_knowledge?.usable_revisions?.length === 0
+    && after.root_knowledge?.quarantined_revisions?.length === 0
+    && after.root_knowledge?.quarantine_sequence === 0;
+  return initiallyEmpty && stillEmpty && rootIsUnpinned
+    && JSON.stringify(after.root_knowledge) === JSON.stringify(rootLedgerRefs);
 }
 
 function captureNativeChildren() {
@@ -351,18 +438,12 @@ const originalShowMessageBox = dialog.showMessageBox.bind(dialog);
 let dialogArgsForConsent = [];
 dialog.showMessageBox = async (...args) => {
   const options = args.at(-1);
-  const title = String(options?.title ?? '');
-  const message = String(options?.message ?? '');
   const detail = String(options?.detail ?? '');
   let kind;
-  if (message === 'Allow Computer Use to use this model for the selected purposes?') {
-    assert(modelAuthorizationPolicy, 'Model authorization policy is unavailable for native consent.');
-    assert(modelAuthorizationPolicy.productPurposeConsentMatches(detail),
-      'Native model consent must list exactly S2 and S1, without screenshot computer proposals.');
-    kind = 'model';
-  } else if (detail.includes(bundleId) && detail.includes(`Process ${fixturePid}`)) {
+  if (detail.includes(bundleId) && detail.includes(`Process ${fixturePid}`)) {
     kind = 'fixture_window';
   } else {
+    // Provider/model-purpose dialogs are no longer part of normal saved-account use.
     // Unknown dialogs stay on their default Cancel path; do not authorize them.
     return originalShowMessageBox(...args);
   }
@@ -380,81 +461,105 @@ let waitForNormalMainWindowVisible = null;
 
 async function planningAuthorization() {
   assert(modelAuthorizationPolicy, 'Model authorization policy is unavailable.');
-  let status = await js('window.desktop.modelAuthorization()');
-  result.model_authorization = modelAuthorizationPolicy.summarizeProductModelAuthorization(status);
-  if (status.phase === 'authorized') {
-    if (modelAuthorizationPolicy.productModelAuthorizationReady(status)) return status;
-    result.model_authorization.blocked = 'existing_model_authorization_lacks_exact_s2_s1_purposes';
-    return { blocked: result.model_authorization.blocked };
-  }
-  if (status.planning_available === true) {
-    result.model_authorization.blocked = 'planning_available_without_saved_product_model_authorization';
-    return { blocked: result.model_authorization.blocked };
-  }
-  if (!Array.isArray(status.saved) || status.saved.length === 0) {
-    result.model_authorization.blocked = 'product_model_not_configured';
-    return { blocked: result.model_authorization.blocked };
-  }
-  if (status.saved.length !== 1) {
-    result.model_authorization.blocked = 'multiple_saved_model_connections_require_product_selection';
-    return { blocked: result.model_authorization.blocked };
-  }
-  if (status.can_authorize !== true) {
-    result.model_authorization.blocked = 'product_model_authorization_unavailable';
-    return { blocked: result.model_authorization.blocked };
-  }
-  const selectedPurposes = await js(`(() => {
-    const s2 = document.querySelector('input[aria-label="S2 task planning purpose"]');
-    const s1 = document.querySelector('input[aria-label="S1 semantic decision purpose"]');
-    const computer = document.querySelector('input[aria-label="Computer proposals purpose"]');
-    if (!s2 || !s1 || !computer || s2.disabled || s1.disabled || computer.checked) return false;
-    if (!s2.checked) s2.click();
-    if (!s1.checked) s1.click();
-    return true;
-  })()`);
-  if (!selectedPurposes) {
-    result.model_authorization.blocked = 'required_s2_s1_purpose_controls_unavailable_or_computer_purpose_selected';
-    return { blocked: result.model_authorization.blocked };
-  }
-  const exactPurposesSelected = await until(() => js(`(() => {
-    const s2 = document.querySelector('input[aria-label="S2 task planning purpose"]');
-    const s1 = document.querySelector('input[aria-label="S1 semantic decision purpose"]');
-    const computer = document.querySelector('input[aria-label="Computer proposals purpose"]');
-    return !!s2 && !!s1 && !!computer && s2.checked && s1.checked && !computer.checked;
-  })()`), 'exact S2 and S1 purpose selection');
-  if (!exactPurposesSelected) {
-    result.model_authorization.blocked = 'required_s2_s1_purpose_selection_not_retained';
-    return { blocked: result.model_authorization.blocked };
-  }
-  const clicked = await js(`(() => {
-    const row = document.querySelector('.saved-connections .saved-connection');
-    const button = row?.querySelector('button');
-    if (!button || button.disabled || !button.textContent.includes('Use saved key')) return false;
-    button.click(); return true;
-  })()`);
-  if (!clicked) {
-    result.model_authorization.blocked = 'saved_model_authorization_control_unavailable';
-    return { blocked: result.model_authorization.blocked };
-  }
-  status = await until(async () => {
-    const current = await js('window.desktop.modelAuthorization()');
-    if (current.phase === 'authorized') {
-      return modelAuthorizationPolicy.productModelAuthorizationReady(current)
-        ? current : { blocked: 'saved_model_authorization_missing_exact_s2_s1_purposes' };
-    }
-    if (current.phase === 'unavailable') return { blocked: 'saved_model_authorization_unavailable' };
-    if (current.phase === 'not_configured' && current.reason) return { blocked: 'saved_model_authorization_unavailable' };
-    return false;
-  }, 'normal S2 and S1 model-purpose authorization', 20_000);
-  if (status.blocked) {
-    const finalStatus = await js('window.desktop.modelAuthorization()');
+  const model = 'gpt-6-luna';
+  let settings = null;
+  let status = null;
+
+  const recordState = (blocked = null) => {
+    const connectionId = savedConnection?.connectionId ?? null;
+    const connection = connectionId && settings?.connections?.find(item => item.id === connectionId);
+    const selectedConnectionMatches = connectionId !== null
+      && settings?.selected?.connection_id === connectionId;
+    const knownPurposes = ['s2_planning', 's1_teacher', 'computer_proposals'];
     result.model_authorization = {
-      ...modelAuthorizationPolicy.summarizeProductModelAuthorization(finalStatus),
-      blocked: status.blocked,
+      ...modelAuthorizationPolicy.summarizeProductModelAuthorization(status),
+      provider_id: 'openai-chatgpt',
+      keychain_connection_present: connection !== undefined,
+      connection_storage: connection?.storage === 'keychain' ? 'keychain' : null,
+      connection_available: connection?.available === true,
+      connection_purposes: Array.isArray(connection?.purposes)
+        ? connection.purposes.filter(purpose => knownPurposes.includes(purpose)) : [],
+      gpt_6_luna_selectable: Array.isArray(connection?.models)
+        && connection.models.some(item => item?.id === model && item.selectable === true),
+      selected_connection_matches: selectedConnectionMatches,
+      selected_model_matches: selectedConnectionMatches && settings.selected.model === model,
+      authorization_ready: modelAuthorizationPolicy.productOpenAiAuthorizationReady(status),
+      ...(blocked ? { blocked } : {}),
     };
-    return status;
+  };
+
+  let savedConnection = null;
+  try {
+    settings = await until(async () => {
+      const current = await js('window.desktop.providerSettings()');
+      return current && !current.busy
+        && (Array.isArray(current.providers) && current.providers.length > 0 || current.reason !== null)
+        ? current : false;
+    }, 'provider settings initialization', 20_000);
+    status = await js('window.desktop.modelAuthorization()');
+  } catch {
+    recordState('provider_settings_unavailable');
+    return { blocked: result.model_authorization.blocked };
   }
-  result.model_authorization = modelAuthorizationPolicy.summarizeProductModelAuthorization(status);
+
+  savedConnection = modelAuthorizationPolicy.savedOpenAiConnection(settings);
+  if (!savedConnection.ok) {
+    recordState(savedConnection.blocked);
+    return { blocked: savedConnection.blocked };
+  }
+  const connectionId = savedConnection.connectionId;
+
+  if (!modelAuthorizationPolicy.savedOpenAiConnectionReady(settings, connectionId)) {
+    if (settings.selected?.connection_id === connectionId) {
+      recordState('saved_openai_connection_selected_but_not_ready');
+      return { blocked: result.model_authorization.blocked };
+    }
+    if (settings.keychain_available !== true || settings.can_configure !== true) {
+      recordState('saved_openai_connection_reuse_unavailable');
+      return { blocked: result.model_authorization.blocked };
+    }
+    const request = modelAuthorizationPolicy.savedOpenAiConfigureRequest();
+    try {
+      await js(`window.desktop.configureProvider(${JSON.stringify(request)})`);
+      settings = await until(async () => {
+        const current = await js('window.desktop.providerSettings()');
+        return modelAuthorizationPolicy.savedOpenAiConnectionReady(current, connectionId) ? current : false;
+      }, 'saved OpenAI account reuse', 20_000);
+    } catch {
+      try {
+        settings = await js('window.desktop.providerSettings()');
+        status = await js('window.desktop.modelAuthorization()');
+      } catch { /* Keep the last safe public snapshot. */ }
+      recordState('saved_openai_account_reuse_failed');
+      return { blocked: result.model_authorization.blocked };
+    }
+  }
+
+  try {
+    await js(`window.desktop.selectTaskModel(${JSON.stringify({ connection_id: connectionId, model })})`);
+    const ready = await until(async () => {
+      const [currentSettings, currentStatus] = await Promise.all([
+        js('window.desktop.providerSettings()'),
+        js('window.desktop.modelAuthorization()'),
+      ]);
+      if (modelAuthorizationPolicy.savedOpenAiSelectionReady(currentSettings, connectionId)
+          && modelAuthorizationPolicy.productOpenAiAuthorizationReady(currentStatus)) {
+        return { settings: currentSettings, status: currentStatus };
+      }
+      return false;
+    }, 'explicit gpt-6-luna selection and exact OpenAI authorization', 20_000);
+    settings = ready.settings;
+    status = ready.status;
+  } catch {
+    try {
+      settings = await js('window.desktop.providerSettings()');
+      status = await js('window.desktop.modelAuthorization()');
+    } catch { /* Keep the last safe public snapshot. */ }
+    recordState('gpt_6_luna_selection_not_confirmed');
+    return { blocked: result.model_authorization.blocked };
+  }
+
+  recordState();
   return status;
 }
 
@@ -505,7 +610,10 @@ async function listCatalog() {
   const selected = matches[0];
   assert.equal(selected.selector, selector, 'normal Main selector differs from the frozen goal catalog');
   const expectedFamily = fixtureScopeFamilyForTaskId(taskId);
-  assert(expectedFamily === 'control' || expectedFamily === 'form', 'requested task has no driver-supported fixture scope');
+  assert(expectedFamily === 'control' || expectedFamily === 'form'
+    || ((taskId === 'LIST-01' || taskId === 'LIST-02') && expectedFamily === 'list')
+    || (taskId.startsWith('MODAL-') && expectedFamily === 'modal'),
+  'requested task has no driver-supported fixture scope');
   assert.equal(selected.scope_family, expectedFamily, 'normal Main scope family differs from the frozen task identity');
   result.selection_verified = true;
   if (!selected.scope_compatible) return { blocked: selected.unsupported_reason ?? 'frozen_scope_not_compatible' };
@@ -567,9 +675,8 @@ async function waitForAdmissionOrRefusal(admissionState) {
 
 async function exportRootHostLedger(rootId, taskRevision) {
   captureNativeChildren();
-  const tempDirs = recordTempDirectories();
-  assert.equal(tempDirs.length, 1, 'Expected one active Main-owned supervisor directory for the exact Root ledger.');
-  const hostDb = path.join(tempDirs[0], 'host.db');
+  recordTempDirectories();
+  const hostDb = await findHostDatabase();
   const { reuseOrExportRootLedger } = await import(
     pathToFileURL(path.join(root, 'scripts/mvp/root-ledger-reuse.mjs')).href,
   );
@@ -586,6 +693,22 @@ async function exportRootHostLedger(rootId, taskRevision) {
       encoding: 'utf8', timeout: 10_000, maxBuffer: 16 * 1024,
     }),
   });
+  try {
+    const afterRoot = validateColdStartKnowledgeSnapshot(
+      captureColdStartKnowledge(rootId, hostDb), 'after_root_admission',
+    );
+    result.cold_start_knowledge.after_root = afterRoot;
+    result.cold_start_knowledge.host_ledger_refs_match = JSON.stringify(afterRoot.root_knowledge)
+      === JSON.stringify(hostEvidence.root?.knowledge_refs ?? null);
+    result.cold_start = coldStartKnowledgeVerified(
+      result.cold_start_knowledge.before_root, afterRoot, hostEvidence.root?.knowledge_refs ?? null,
+    ) && result.cold_start_knowledge.host_ledger_refs_match;
+  } catch (error) {
+    result.cold_start = false;
+    result.cold_start_knowledge.capture_errors = [...result.cold_start_knowledge.capture_errors, {
+      phase: 'after_root_admission', code: typeof error?.code === 'string' ? error.code : 'projection_unavailable',
+    }].slice(-2);
+  }
   result.host_ledger_path = path.basename(hostLedgerPath);
   result.host_ledger_export_failure = null;
   return hostEvidence;
@@ -628,7 +751,17 @@ async function runProductFlow() {
   recordTempDirectories();
   assert.equal(initialProjection.mode, 'observe', 'normal product must begin in observe mode');
   assert.equal(initialProjection.root ?? null, null, 'fresh product session already has a Root');
-  result.cold_start = initialProjection.mode === 'observe' && initialProjection.root == null;
+  result.cold_start = false;
+  try {
+    const hostDb = await findHostDatabase();
+    result.cold_start_knowledge.before_root = validateColdStartKnowledgeSnapshot(
+      captureColdStartKnowledge(null, hostDb), 'before_root_admission',
+    );
+  } catch (error) {
+    result.cold_start_knowledge.capture_errors = [{
+      phase: 'before_root_admission', code: typeof error?.code === 'string' ? error.code : 'projection_unavailable',
+    }];
+  }
 
   const planning = await planningAuthorization();
   if (planning.blocked) {
@@ -690,7 +823,7 @@ async function runProductFlow() {
   result.goal_confirmation_received = true;
   const goalText = prompt.kind.goal?.user_text ?? prompt.kind.goal?.text ?? null;
   assert.equal(typeof goalText, 'string', 'normal Goal confirmation does not expose its user text');
-  const confirmedScope = validateFixtureGoalPrompt(prompt.kind.goal, taskId);
+  const confirmedScope = validateFixtureGoalPrompt(prompt.kind.goal, taskId, expectedRowScope, seed);
   assert.equal(result.selection.scope_family, confirmedScope.family,
     'Goal confirmation scope family differs from the selected frozen task');
   const goalTextSha256 = crypto.createHash('sha256').update(goalText).digest('hex');
@@ -710,6 +843,8 @@ async function runProductFlow() {
     scope_family: confirmedScope.family,
     allowed_scope_canonical: confirmedScope.allowed_scope,
     allowed_scope_wire: confirmedScope.allowed_scope_wire,
+    allowed_row_scope: confirmedScope.allowed_row_scope ?? null,
+    row_target: confirmedScope.row ?? null,
     application: prompt.kind.goal.app,
     target_label: prompt.kind.goal.target_label,
     visible_text: String(promptDom.text ?? '').slice(0, 2048),

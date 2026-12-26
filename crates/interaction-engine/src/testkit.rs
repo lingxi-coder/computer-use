@@ -141,6 +141,9 @@ pub fn goal(scope: ConfirmationScope, max: EffectClass) -> GoalSpec {
         ConfirmationScope::Commit => Predicate::CommitConfirmed {
             target: target.clone(),
         },
+        ConfirmationScope::ModalCompletion => {
+            unreachable!("ordinary test goals do not use MODAL completion")
+        }
     });
     GoalSpec {
         root_task_id: RootTaskId::new("root-1").unwrap(),
@@ -153,6 +156,9 @@ pub fn goal(scope: ConfirmationScope, max: EffectClass) -> GoalSpec {
             account: None,
         },
         allowed_scope: None,
+        allowed_row_edit_scope: None,
+        allowed_modal_scope: None,
+        allowed_owned_document_scope: None,
         scoped_revisit: None,
         scoped_commit: None,
         target: TargetSpec {

@@ -16,11 +16,16 @@ interface AxNodeFixture {
   nodeId: string;
   ignored: boolean;
   role: { type: string; value: string };
+  name?: { type: string; value: string };
+  value?: { type: string; value: string };
+  frameId?: string;
   backendDOMNodeId: number;
 }
 
 interface FakePeerScenario {
   axNodes?: AxNodeFixture[];
+  /** If present, a native text input is included with this DOMSnapshot value. */
+  nativeTextValue?: string;
   stateOverrides?: Record<string, Partial<{
     disabled: boolean;
     checked: boolean;
@@ -115,6 +120,13 @@ function domDocument() {
   const bodyNodeId = 100003;
   const inputNodeId = 100051;
   const customNodeId = 100052;
+  const textNodeId = 100053;
+  const includesTextInput = Object.hasOwn(scenario, 'nativeTextValue');
+  const bodyChildren = [
+    { nodeId: inputNodeId, backendNodeId: 51, parentId: bodyNodeId, nodeType: 1, nodeName: 'INPUT', childNodeCount: 0, children: [] },
+    { nodeId: customNodeId, backendNodeId: 52, parentId: bodyNodeId, nodeType: 1, nodeName: 'DIV', childNodeCount: 0, children: [] },
+    ...(includesTextInput ? [{ nodeId: textNodeId, backendNodeId: 53, parentId: bodyNodeId, nodeType: 1, nodeName: 'INPUT', childNodeCount: 0, children: [] }] : []),
+  ];
   return { root: {
     nodeId: documentNodeId,
     backendNodeId: 200000,
@@ -131,10 +143,7 @@ function domDocument() {
       childNodeCount: 2,
       children: [
         { nodeId: headNodeId, backendNodeId: 200002, parentId: htmlNodeId, nodeType: 1, nodeName: 'HEAD', childNodeCount: 0, children: [] },
-        { nodeId: bodyNodeId, backendNodeId: 200003, parentId: htmlNodeId, nodeType: 1, nodeName: 'BODY', childNodeCount: 2, children: [
-          { nodeId: inputNodeId, backendNodeId: 51, parentId: bodyNodeId, nodeType: 1, nodeName: 'INPUT', childNodeCount: 0, children: [] },
-          { nodeId: customNodeId, backendNodeId: 52, parentId: bodyNodeId, nodeType: 1, nodeName: 'DIV', childNodeCount: 0, children: [] },
-        ] },
+        { nodeId: bodyNodeId, backendNodeId: 200003, parentId: htmlNodeId, nodeType: 1, nodeName: 'BODY', childNodeCount: bodyChildren.length, children: bodyChildren },
       ],
     }],
   } };
@@ -142,6 +151,11 @@ function domDocument() {
 
 function backendIdsForSelector(selector) {
   const kind = selector.toLowerCase();
+  if (kind.includes('input[type="text" i]') || kind.includes('textarea')) {
+    if (!Object.hasOwn(scenario, 'nativeTextValue') || kind.includes(':disabled')
+      || kind.includes('[readonly]') || kind.includes('aria-disabled') || kind.includes('inert')) return [];
+    return kind.includes('input[type="text" i]') ? [53] : [];
+  }
   return [51, 52].filter((backendDOMNodeId) => {
     const state = stateFor(backendDOMNodeId);
     if (kind.includes(':disabled')) return state.nativeCheckbox && state.disabled;
@@ -152,6 +166,36 @@ function backendIdsForSelector(selector) {
     }
     return state.nativeCheckbox;
   });
+}
+
+function textSnapshot() {
+  const strings = [];
+  const stringIndex = (value) => {
+    let index = strings.indexOf(value);
+    if (index < 0) { index = strings.length; strings.push(value); }
+    return index;
+  };
+  const styleIndexes = [stringIndex('block'), stringIndex('visible'), stringIndex('1'), stringIndex('auto')];
+  return {
+    documents: [{
+      documentURL: stringIndex(fixtureURL),
+      nodes: {
+        backendNodeId: [200000, 200001, 200003, 53],
+        nodeType: [9, 1, 1, 1],
+        parentIndex: [-1, 0, 1, 2],
+        nodeName: ['#document', 'HTML', 'BODY', 'INPUT'].map(stringIndex),
+        attributes: [[], [], [], [stringIndex('type'), stringIndex('text')]],
+        shadowRootType: { index: [], value: [] },
+        inputValue: { index: [3], value: [stringIndex(scenario.nativeTextValue)] },
+      },
+      layout: {
+        nodeIndex: [0, 1, 2, 3],
+        bounds: [[0, 0, 800, 1200], [0, 0, 800, 1200], [32, 32, 736, 1136], [32, 300, 300, 40]],
+        styles: [[], styleIndexes, styleIndexes, styleIndexes],
+      },
+    }],
+    strings,
+  };
 }
 
 async function handle(command) {
@@ -202,6 +246,10 @@ async function handle(command) {
     case 'Accessibility.getFullAXTree':
       reply(command, { nodes: scenario.axNodes ?? ${JSON.stringify(checkboxNodes([51, 52]))} });
       return;
+    case 'DOMSnapshot.captureSnapshot':
+      if (!Object.hasOwn(scenario, 'nativeTextValue')) throw new Error('Unexpected text snapshot request');
+      reply(command, textSnapshot());
+      return;
     case 'DOM.getDocument':
       reply(command, domDocument());
       return;
@@ -210,7 +258,7 @@ async function handle(command) {
       if (scenario.delayQueryIndex === selectorQueryCalls && (scenario.delayMs ?? 0) > 0) {
         await new Promise((resolve) => setTimeout(resolve, scenario.delayMs));
       }
-      const nodeIdByBackendId = { 51: 100051, 52: 100052 };
+      const nodeIdByBackendId = { 51: 100051, 52: 100052, 53: 100053 };
       const nodeIds = backendIdsForSelector(command.params.selector).map((backendDOMNodeId) => nodeIdByBackendId[backendDOMNodeId]);
       reply(command, { nodeIds });
       return;
@@ -364,6 +412,44 @@ test('owned observation brackets DOM-native checkbox reads and returns provenanc
 
   await harness.session.close();
   assert.deepEqual(readdirSync(harness.profileParent), [], 'closing removes the owned temporary profile');
+});
+
+test('owned observation uses a DOMSnapshot native empty value when the AX textbox omits value', async (t) => {
+  const harness = await launchFakePeer(t, {
+    nativeTextValue: '',
+    axNodes: [{
+      nodeId: 'text-input-ax',
+      ignored: false,
+      role: { type: 'role', value: 'textbox' },
+      name: { type: 'computedString', value: 'Text entry' },
+      frameId: DOCUMENT_FRAME_ID,
+      backendDOMNodeId: 53,
+    }],
+  });
+
+  const observation = await harness.session.observe();
+  assert.deepEqual(observation.textInputStates?.map((state) => ({
+    backendDOMNodeId: state.backendDOMNodeId,
+    kind: state.kind,
+    value: state.value,
+    disabled: state.disabled,
+    readOnly: state.readOnly,
+    nativeTextInput: state.nativeTextInput,
+    blockedByAriaOrInert: state.blockedByAriaOrInert,
+  })), [{
+    backendDOMNodeId: 53,
+    kind: 'input_text',
+    value: '',
+    disabled: false,
+    readOnly: false,
+    nativeTextInput: true,
+    blockedByAriaOrInert: false,
+  }]);
+  assert.equal(commandEntries(harness).filter((entry) => entry.method === 'DOMSnapshot.captureSnapshot').length, 1,
+    'native value evidence comes from a bounded top-document DOMSnapshot');
+
+  await harness.session.close();
+  assert.deepEqual(readdirSync(harness.profileParent), [], 'closing removes the owned profile');
 });
 
 test('owned observation rejects a mismatched complete DOM document before selector queries', async (t) => {

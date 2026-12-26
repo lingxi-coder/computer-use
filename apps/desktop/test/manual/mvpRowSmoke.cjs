@@ -5,6 +5,7 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { spawn, execFileSync, execFile } = require('node:child_process');
+const { pathToFileURL } = require('node:url');
 const { app, dialog, globalShortcut } = require('electron');
 
 const root = process.env.CU_MVP_ROW_ROOT;
@@ -52,7 +53,26 @@ let sourcePolling;
 let sourceArchiveBytes = 0;
 let sourceArchiveCount = 0;
 const sourceHistory = new Map();
+let sourceWatchArchiveBytes = 0;
+let sourceWatchArchiveCount = 0;
+const sourceWatchManifestPaths = new Set();
+const sourceWatchArchivedHashes = new Set();
+const sourceWatchArchiveEntries = [];
+const sourceWatchObservationDiagnostics = [];
+const sourceWatchArchiveLimits = { bytes: 16 * 1024 * 1024, files: 32, fileBytes: 2 * 1024 * 1024 };
 let finalProjection;
+const rootTimelineKeys = new Set();
+function retainRootTimeline(projection) {
+  proof.root_timeline_prefix ??= [];
+  for (const item of projection?.timeline ?? []) {
+    if (proof.root_timeline_prefix.length >= 128) break;
+    const key = JSON.stringify(item);
+    if (!rootTimelineKeys.has(key)) {
+      rootTimelineKeys.add(key);
+      proof.root_timeline_prefix.push(item);
+    }
+  }
+}
 let dialogCount = 0;
 const observationRefreshLabels = new Set();
 let fixtureStdoutBuffer = '';
@@ -60,14 +80,123 @@ let fixtureStderr = '';
 const stderrWrite = process.stderr.write.bind(process.stderr);
 process.stderr.write = (...args) => {
   const text = Buffer.isBuffer(args[0]) ? args[0].toString('utf8') : String(args[0]);
-  const matches = [...text.matchAll(/cu-source: native watch manifest ([^\n]+)\/native-assets\//g)];
-  if (matches.length) sessionDirectory = matches[matches.length - 1][1];
+  for (const match of text.matchAll(/cu-source: native watch manifest ([^\r\n]+)/g)) {
+    const manifest = match[1].trim();
+    const marker = `${path.sep}native-assets${path.sep}`;
+    const markerIndex = manifest.lastIndexOf(marker);
+    if (markerIndex <= 0) continue;
+    const session = manifest.slice(0, markerIndex);
+    const relative = manifest.slice(markerIndex + marker.length);
+    if (!/^watch-[a-f0-9]{32}\/watch-manifest\.json$/i.test(relative)) continue;
+    sessionDirectory = session;
+    if (sourceWatchManifestPaths.size < 64) sourceWatchManifestPaths.add(manifest);
+  }
   sourceErrorTail = (sourceErrorTail + text).slice(-8192);
   return stderrWrite(...args);
 };
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+function retainCandidateDiagnostic(records, diagnostic) {
+  if (JSON.stringify(records.at(-1)) === JSON.stringify(diagnostic)) return;
+  if (records.length < 32) {
+    records.push(diagnostic);
+    return;
+  }
+  const first = records.slice(0, 8);
+  const recent = [...records.slice(8), diagnostic].slice(-24);
+  records.splice(0, records.length, ...first, ...recent);
+}
+function boundedDiagnosticText(value, limit = 240) {
+  if (typeof value !== 'string') return null;
+  return value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ')
+    .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
+    .replace(/((?:access|refresh|session|account|oauth)[ _-]?(?:token|key|secret|credential|password|id)|api[ _-]?key|password|secret|credential|cookie)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
+    .slice(0, limit);
+}
+function safeFixtureTarget(value) {
+  if (!value || typeof value !== 'object') return null;
+  const isFixture = value.app === bundleId && value.pid === fixture?.pid;
+  if (!isFixture) return { present: true, fixture_match: false };
+  return {
+    present: true,
+    fixture_match: true,
+    app: bundleId,
+    pid: fixture.pid,
+    window_id: boundedDiagnosticText(value.window_id, 96),
+    window_title: boundedDiagnosticText(value.window_title, 160),
+  };
+}
+function safeNativeAuthorization(value) {
+  if (!value || typeof value !== 'object') return null;
+  return {
+    phase: boundedDiagnosticText(value.phase, 32),
+    candidate: safeFixtureTarget(value.candidate),
+    candidate_domain: boundedDiagnosticText(value.candidate_domain, 32),
+    authorized: safeFixtureTarget(value.authorized),
+    authorized_domain: boundedDiagnosticText(value.authorized_domain, 32),
+    can_authorize: value.can_authorize === true,
+    can_refresh_observation: value.can_refresh_observation === true,
+    reason: boundedDiagnosticText(value.reason),
+  };
+}
+function safeNativeProjection(value) {
+  if (!value || typeof value !== 'object') return null;
+  const observation = value.observation && typeof value.observation === 'object' ? value.observation : {};
+  const scoped = observation.scoped_window_target && typeof observation.scoped_window_target === 'object'
+    ? observation.scoped_window_target : null;
+  const scopedTarget = scoped?.target && typeof scoped.target === 'object' ? scoped.target : scoped;
+  const sourceNames = new Set(['accessibility', 'screenshot', 'ocr', 'native', 'window_server']);
+  return {
+    revision: Number.isSafeInteger(value.revision) ? value.revision : null,
+    input: boundedDiagnosticText(value.capabilities?.input, 24),
+    session_epoch: Number.isSafeInteger(value.capabilities?.identity?.session_epoch)
+      ? value.capabilities.identity.session_epoch : null,
+    scoped_window_target: safeFixtureTarget(scopedTarget),
+    scoped_target_session_epoch: Number.isSafeInteger(scoped?.session_epoch) ? scoped.session_epoch : null,
+    scoped_target_structure_sequence: Number.isSafeInteger(scoped?.structure_sequence) ? scoped.structure_sequence : null,
+    sources: (Array.isArray(observation.sources) ? observation.sources : []).slice(0, 12).map(source => ({
+      source: sourceNames.has(source?.source) ? source.source : 'other',
+      state: boundedDiagnosticText(source?.state, 24),
+      reason: boundedDiagnosticText(source?.reason),
+      source_sequence: Number.isSafeInteger(source?.provenance?.source_sequence)
+        ? source.provenance.source_sequence : null,
+      session_epoch: Number.isSafeInteger(source?.provenance?.session_epoch) ? source.provenance.session_epoch : null,
+    })),
+  };
+}
+async function captureNativeAuthorizationDiagnostics(stage, includeUiErrors = false) {
+  if (!['post_allow_dialog_response', 'post_allow_state_change', 'failure_before_stop'].includes(stage)) return;
+  const diagnostic = { stage, captured_unix_ms: Date.now(), authorization: null, projection: null };
+  try {
+    if (!window || window.isDestroyed()) throw new Error('window_unavailable');
+    const [authorization, projection] = await Promise.all([
+      window.webContents.executeJavaScript('window.desktop.nativeAuthorization()'),
+      window.webContents.executeJavaScript('window.desktop.snapshot()'),
+    ]);
+    diagnostic.authorization = safeNativeAuthorization(authorization);
+    diagnostic.projection = safeNativeProjection(projection);
+    if (includeUiErrors) {
+      diagnostic.ui_errors = await window.webContents.executeJavaScript(`(() => {
+        const text = (selector) => {
+          const node = document.querySelector(selector);
+          return node ? String(node.textContent || '').trim() : null;
+        };
+        return {
+          authorization_reason: text('.native-authorization .source-reason'),
+          authorization_error: text('.native-authorization [role="alert"]'),
+          app_error: text('.banner.warning[role="alert"]')
+        };
+      })()`).then(errors => Object.fromEntries(Object.entries(errors || {})
+        .map(([key, text]) => [key, boundedDiagnosticText(text)]).filter(([, text]) => text)));
+    }
+  } catch {
+    diagnostic.capture = 'unavailable';
+  }
+  proof.native_authorization_diagnostics ??= [];
+  proof.native_authorization_diagnostics.push(diagnostic);
+  if (proof.native_authorization_diagnostics.length > 4) proof.native_authorization_diagnostics.shift();
+}
 async function until(read, label, timeoutMs = 15000) {
   const end = Date.now() + timeoutMs;
   let lastError;
@@ -89,6 +218,70 @@ function readStable(file, maximum, privateFile = false) {
     throw new Error('file changed while being read');
   }
   return { data, sha256: hash(data) };
+}
+function privateOwnedDirectory(directory) {
+  const absolute = path.resolve(directory);
+  const before = fs.lstatSync(absolute);
+  if (!before.isDirectory() || before.isSymbolicLink() || before.uid !== process.getuid()
+      || (before.mode & 0o777) !== 0o700) throw new Error('private owned directory unavailable');
+  const real = fs.realpathSync(absolute);
+  const canonical = fs.lstatSync(real);
+  if (!canonical.isDirectory() || canonical.isSymbolicLink() || canonical.uid !== process.getuid()
+      || canonical.dev !== before.dev || canonical.ino !== before.ino
+      || (canonical.mode & 0o777) !== 0o700) throw new Error('private directory identity changed during canonicalization');
+  return real;
+}
+function readStableWithin(rootDirectory, file, maximum) {
+  const rootReal = privateOwnedDirectory(rootDirectory);
+  const absolute = path.resolve(file);
+  if (!absolute.startsWith(rootReal + path.sep)) throw new Error('source asset escaped its Main session root');
+  const relative = path.relative(rootReal, absolute);
+  const components = relative.split(path.sep);
+  let current = rootReal;
+  for (const component of components.slice(0, -1)) {
+    current = path.join(current, component);
+    const directory = fs.lstatSync(current);
+    if (!directory.isDirectory() || directory.isSymbolicLink() || directory.uid !== process.getuid()
+        || (directory.mode & 0o777) !== 0o700) throw new Error('source asset parent is not a private owned directory');
+    if (fs.realpathSync(current) !== current) throw new Error('source asset parent is not canonical');
+  }
+  const real = fs.realpathSync(absolute);
+  if (real !== absolute) throw new Error('source asset path is not canonical');
+  return readStable(real, maximum, true);
+}
+function resolveSourceAssetPath(assetRoot, candidate) {
+  const absolute = path.resolve(candidate);
+  const canonicalRoot = path.resolve(assetRoot);
+  const lexicalRoot = path.resolve(sessionDirectory, 'native-assets');
+  for (const root of new Set([canonicalRoot, lexicalRoot])) {
+    const relative = path.relative(root, absolute);
+    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+    const resolved = path.resolve(canonicalRoot, relative);
+    if (resolved.startsWith(canonicalRoot + path.sep)) return resolved;
+  }
+  return null;
+}
+function latestSourceManifest(assetRoot) {
+  const pointerPath = path.join(assetRoot, 'latest.json');
+  let pointer;
+  let read;
+  try {
+    read = readStableWithin(assetRoot, pointerPath, 4096);
+    pointer = JSON.parse(read.data.toString('utf8'));
+  } catch { return null; }
+  if (!pointer || Array.isArray(pointer) || typeof pointer !== 'object'
+      || Object.keys(pointer).length !== 1 || typeof pointer.manifest !== 'string'
+      || pointer.manifest.length < 1 || pointer.manifest.length > 4096) return null;
+  const target = path.isAbsolute(pointer.manifest)
+    ? pointer.manifest : path.resolve(assetRoot, pointer.manifest);
+  const manifest = resolveSourceAssetPath(assetRoot, target);
+  if (!manifest || !['watch-manifest.json', 'manifest.json'].includes(path.basename(manifest))) return null;
+  proof.source_watch_latest_pointer = {
+    sha256: read.sha256,
+    bytes: read.data.length,
+    manifest_relative_path: path.relative(assetRoot, manifest),
+  };
+  return manifest;
 }
 function parseTarget() {
   const { data, sha256 } = readStable(targetPath, 64 * 1024, true);
@@ -123,6 +316,79 @@ function activateFixture() {
     encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'pipe'],
   });
 }
+function sourceSnapshotBelongsToStream(snapshotId, structureSequence, verifiedSourceSequence, streamId) {
+  if (typeof snapshotId !== 'string' || typeof streamId !== 'string' || streamId.trim().length === 0
+      || !Number.isSafeInteger(structureSequence) || structureSequence <= 0
+      || verifiedSourceSequence !== structureSequence) return false;
+  const prefix = `${streamId}-tree-`;
+  if (!snapshotId.startsWith(prefix)) return false;
+  const treeIndexText = snapshotId.slice(prefix.length);
+  if (!/^[1-9]\d*$/.test(treeIndexText)) return false;
+  return Number.isSafeInteger(Number(treeIndexText));
+}
+function hasCurrentConsentSource(state, projection, expected = {
+  app: bundleId,
+  pid: fixture?.pid,
+  windowId: `window-${fixtureReady?.window_number}`,
+}) {
+  if (state?.phase !== 'observing' || state.can_authorize !== true) return false;
+  const observation = projection?.observation;
+  const scoped = observation?.scoped_window_target;
+  const target = scoped?.target;
+  const sourceWindow = scoped?.source;
+  const frame = observation?.frame;
+  const streamId = frame?.stream_id;
+  const sessionEpoch = projection?.capabilities?.identity?.session_epoch;
+  const screenshot = Array.isArray(observation?.sources)
+    ? observation.sources.find(source => source?.source === 'screenshot') : null;
+  const sourceStamp = screenshot?.provenance;
+  if (target?.app !== expected.app || target?.pid !== expected.pid
+      || target?.window_id !== expected.windowId
+      || state.candidate?.app !== target.app || state.candidate?.pid !== target.pid
+      || state.candidate?.window_id !== target.window_id
+      || typeof streamId !== 'string' || streamId.trim().length === 0
+      || typeof target.snapshot_id !== 'string' || !Number.isSafeInteger(target.structure_sequence)
+      || target.structure_sequence <= 0
+      || !sourceSnapshotBelongsToStream(target.snapshot_id, target.structure_sequence,
+        sourceWindow?.verified_source_sequence, streamId)
+      || sourceWindow?.session_epoch !== sessionEpoch || target.session_epoch !== sessionEpoch
+      || frame?.healthy !== true || !['complete', 'idle'].includes(frame.status)
+      || typeof frame.frame_id !== 'string' || frame.frame_id.length === 0
+      || screenshot?.state !== 'available'
+      || sourceStamp?.stream_id !== streamId || sourceStamp?.session_epoch !== sessionEpoch
+      || !Number.isSafeInteger(sourceStamp?.source_sequence) || sourceStamp.source_sequence <= 0) return false;
+  return state.candidate.snapshot_id === target.snapshot_id;
+}
+function assertConsentSourcePredicateSelfCheck() {
+  const expected = { app: 'owned-fixture', pid: 42, windowId: 'window-9' };
+  const target = {
+    app: expected.app, pid: expected.pid, window_id: expected.windowId,
+    snapshot_id: 'watch-current-tree-1', structure_sequence: 3, session_epoch: 8,
+  };
+  const state = { phase: 'observing', can_authorize: true, candidate: { ...target } };
+  const projection = { capabilities: { identity: { session_epoch: 8 } }, observation: {
+    scoped_window_target: { target, source: { session_epoch: 8, verified_source_sequence: 3 } },
+    frame: { stream_id: 'watch-current', healthy: true, status: 'complete', frame_id: 'frame-1' },
+    sources: [{ source: 'screenshot', state: 'available', provenance: {
+      stream_id: 'watch-current', session_epoch: 8, source_sequence: 5,
+    } }],
+  } };
+  assert.equal(hasCurrentConsentSource(state, projection, expected), true,
+    'the current stream tree index remains valid when outer Source provenance is rebased');
+  assert.equal(hasCurrentConsentSource(state, { ...projection, observation: { ...projection.observation,
+    frame: { ...projection.observation.frame, status: 'idle' },
+  } }, expected), true, 'a healthy idle status can retain the same complete-backed frame reference');
+  assert.equal(hasCurrentConsentSource(state, { ...projection, observation: { ...projection.observation,
+    frame: { ...projection.observation.frame, status: 'stopped' },
+  } }, expected), false, 'a stopped stream cannot satisfy current consent readiness');
+  assert.equal(hasCurrentConsentSource(state, { ...projection, observation: { ...projection.observation,
+    frame: { ...projection.observation.frame, stream_id: 'watch-other' },
+  } }, expected), false, 'a tree snapshot from another stream cannot authorize');
+  assert.equal(hasCurrentConsentSource(state, { ...projection, observation: { ...projection.observation,
+    scoped_window_target: { target, source: { session_epoch: 8, verified_source_sequence: 2 } },
+  } }, expected), false, 'outer structure and verified Source sequences must still match');
+}
+assertConsentSourcePredicateSelfCheck();
 async function freshNativeCandidate(read, label, timeoutMs = 25000) {
   try { return await until(read, label, timeoutMs); }
   catch (error) {
@@ -140,10 +406,13 @@ async function freshNativeCandidate(read, label, timeoutMs = 25000) {
       button.click(); return true;
     })()`);
     assert.equal(clicked, true, 'the idle observation refresh uses its actual product button');
+    activateFixture();
     await until(async () => {
-      activateFixture();
-      const next = await window.webContents.executeJavaScript('window.desktop.nativeAuthorization()');
-      return next.phase === 'observing' && next.can_authorize ? next : false;
+      const [next, nextProjection] = await Promise.all([
+        window.webContents.executeJavaScript('window.desktop.nativeAuthorization()'),
+        window.webContents.executeJavaScript('window.desktop.snapshot()'),
+      ]);
+      return hasCurrentConsentSource(next, nextProjection) ? next : false;
     }, 'fresh read-only candidate after explicit observation refresh', 20000);
     entry.after = await window.webContents.executeJavaScript('window.desktop.snapshot()');
     assert.equal(entry.after?.capabilities?.input, 'unavailable', 'refreshing observations grants no input authority');
@@ -375,10 +644,27 @@ async function waitForFixtureSourceReadiness(target) {
   proof.fixture_source_readiness.strict_read = strictRead;
   proof.fixture_source_readiness.ok = true;
 }
-function readLedger() {
-  if (!sessionDirectory) return { status: 'unknown', reason: 'host_session_directory_not_observed' };
-  const db = path.join(sessionDirectory, 'host.db');
-  if (!fs.existsSync(db)) return { status: 'unknown', reason: 'host_database_not_found' };
+async function resolveMainHostDatabasePath() {
+  try {
+    const helperPath = pathToFileURL(path.join(root, 'scripts/mvp/host-ledger-evidence.mjs')).href;
+    const { discoverMainHostDatabasePath } = await import(helperPath);
+    const database = discoverMainHostDatabasePath({
+      userDataDirectory: app.getPath('userData'),
+      mainPid: process.pid,
+    });
+    proof.host_database_discovery = { status: 'available', method: 'direct_main_child_open_database' };
+    return database;
+  } catch (cause) {
+    proof.host_database_discovery = {
+      status: 'unknown',
+      reason: cause?.code === 'MAIN_HOST_DISCOVERY_FAILED' ? cause.code : 'main_host_database_discovery_failed',
+    };
+    return null;
+  }
+}
+async function readLedger() {
+  const db = await resolveMainHostDatabasePath();
+  if (!db) return { status: 'unknown', reason: 'main_host_database_not_discovered' };
   const script = [
     'import sqlite3,json,sys',
     'c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True)',
@@ -388,8 +674,12 @@ function readLedger() {
     'for r in d["effect_results"]: r["result"]=json.loads(r.pop("json"))',
     'print(json.dumps(d))',
   ].join('\n');
-  const output = execFileSync('python3', ['-c', script, db], { encoding: 'utf8', timeout: 2000, maxBuffer: 2 * 1024 * 1024 });
-  return { status: 'available', ...JSON.parse(output) };
+  try {
+    const output = execFileSync('python3', ['-c', script, db], { encoding: 'utf8', timeout: 2000, maxBuffer: 2 * 1024 * 1024 });
+    return { status: 'available', ...JSON.parse(output) };
+  } catch {
+    return { status: 'unknown', reason: 'main_host_ledger_read_failed' };
+  }
 }
 function readNativeReceipts(category) {
   if (!['row-submit-receipt', 'ax-press-submit-receipt', 'click-submit-receipt', 'window-activation-submit-receipt'].includes(category)) throw new Error('unsupported receipt category');
@@ -542,6 +832,129 @@ function sourceManifest(session) {
     snapshot: item.value.snapshot,
   })) };
 }
+function sourceRecordMatchesFixture(value) {
+  const apps = [
+    value?.snapshot?.app,
+    value?.record?.structure?.app,
+    value?.record?.app,
+    value?.app,
+  ];
+  return apps.some(candidate => candidate?.bundle_id === bundleId && candidate?.pid === fixture?.pid);
+}
+function archiveSourceWatchJson(assetRoot, file, sourceKind, stage) {
+  if (sourceWatchArchiveCount >= sourceWatchArchiveLimits.files) {
+    proof.source_watch_archive_truncated = true;
+    return null;
+  }
+  let read;
+  try { read = readStableWithin(assetRoot, file, sourceWatchArchiveLimits.fileBytes); }
+  catch { return null; }
+  let parsed;
+  try { parsed = JSON.parse(read.data.toString('utf8')); }
+  catch { return null; }
+
+  // Only retain manifests tied to this exact spawned fixture. The bounded
+  // archive contains JSON source records only; image files are never read.
+  if (!sourceRecordMatchesFixture(parsed)) return null;
+  if (sourceKind === 'watch_manifest'
+      && (parsed?.record?.kind !== 'observation'
+        || parsed?.record?.structure?.app?.bundle_id !== bundleId
+        || parsed?.record?.structure?.app?.pid !== fixture?.pid)) return null;
+  const canonicalFile = resolveSourceAssetPath(assetRoot, file);
+  if (!canonicalFile) throw new Error('Source asset reference left its canonical Main session root');
+  const relative = path.relative(assetRoot, canonicalFile);
+
+  if (sourceWatchArchivedHashes.has(read.sha256)) return { sha256: read.sha256 };
+  if (sourceWatchArchiveBytes + read.data.length > sourceWatchArchiveLimits.bytes) {
+    proof.source_watch_archive_truncated = true;
+    return null;
+  }
+  const archiveDirectory = path.join(privateOwnedDirectory(scratch), 'source-watch-records');
+  try {
+    if (!fs.existsSync(archiveDirectory)) fs.mkdirSync(archiveDirectory, { mode: 0o700 });
+    privateOwnedDirectory(archiveDirectory);
+    const filename = `record-${String(sourceWatchArchiveCount).padStart(2, '0')}-${read.sha256.slice(0, 20)}.json`;
+    const destination = path.join(archiveDirectory, filename);
+    const fd = fs.openSync(destination, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+    try { fs.fchmodSync(fd, 0o600); fs.writeFileSync(fd, read.data); } finally { fs.closeSync(fd); }
+    const archived = readStable(destination, sourceWatchArchiveLimits.fileBytes, true);
+    if (archived.sha256 !== read.sha256 || !archived.data.equals(read.data)) throw new Error('archived Source JSON hash mismatch');
+    sourceWatchArchivedHashes.add(read.sha256);
+    sourceWatchArchiveBytes += read.data.length;
+    sourceWatchArchiveCount += 1;
+    const entry = {
+      stage,
+      source_kind: sourceKind,
+      source_relative_path: relative,
+      archive_file: destination,
+      sha256: read.sha256,
+      bytes: read.data.length,
+      stream_id: typeof parsed?.stream_id === 'string' ? parsed.stream_id.slice(0, 128) : null,
+      sequence: Number.isSafeInteger(parsed?.record?.sequence) ? parsed.record.sequence : null,
+    };
+    sourceWatchArchiveEntries.push(entry);
+    if (sourceWatchArchiveEntries.length > sourceWatchArchiveLimits.files) sourceWatchArchiveEntries.shift();
+    if (sourceKind === 'watch_manifest' && Array.isArray(parsed?.record?.errors)) {
+      sourceWatchObservationDiagnostics.push({
+        source_relative_path: relative,
+        sha256: read.sha256,
+        stream_id: entry.stream_id,
+        sequence: entry.sequence,
+        errors: parsed.record.errors.slice(0, 8).map(error => boundedDiagnosticText(error, 320)),
+        incomplete_reason: boundedDiagnosticText(parsed.record.structure?.incomplete_reason, 320),
+      });
+      if (sourceWatchObservationDiagnostics.length > 32) sourceWatchObservationDiagnostics.shift();
+    }
+    sourceWatchArchiveBytes = Math.min(sourceWatchArchiveBytes, sourceWatchArchiveLimits.bytes);
+    proof.source_watch_archive_status = 'available';
+    proof.source_watch_archive_bytes = sourceWatchArchiveBytes;
+    proof.source_watch_archive_count = sourceWatchArchiveCount;
+    proof.source_watch_archive = sourceWatchArchiveEntries.slice();
+    proof.source_watch_observation_diagnostics = sourceWatchObservationDiagnostics.slice();
+    return { sha256: read.sha256 };
+  } catch (error) {
+    proof.source_watch_archive_error = boundedDiagnosticText(error instanceof Error ? error.message : String(error), 320);
+    return null;
+  }
+}
+function captureSourceWatchArtifacts(stage) {
+  proof.source_watch_archive_policy = 'fixture-scoped Main Source JSON only; screenshot and image files are never copied';
+  proof.source_watch_archive_image_files_copied = 0;
+  if (!sessionDirectory) {
+    proof.source_watch_archive_status ??= 'unavailable';
+    return;
+  }
+  let assetRoot;
+  try {
+    const session = privateOwnedDirectory(sessionDirectory);
+    assetRoot = privateOwnedDirectory(path.join(session, 'native-assets'));
+    const expectedRoot = path.resolve(session, 'native-assets');
+    if (assetRoot !== expectedRoot) throw new Error('Main Source asset root changed');
+  } catch (error) {
+    proof.source_watch_archive_status ??= 'unavailable';
+    proof.source_watch_archive_error = boundedDiagnosticText(error instanceof Error ? error.message : String(error), 320);
+    return;
+  }
+
+  const pending = [];
+  const pointedManifest = latestSourceManifest(assetRoot);
+  if (pointedManifest) pending.push([pointedManifest, path.basename(pointedManifest) === 'watch-manifest.json'
+    ? 'watch_manifest' : 'snapshot_manifest']);
+  for (const manifest of [...sourceWatchManifestPaths].reverse()) {
+    const canonical = resolveSourceAssetPath(assetRoot, manifest);
+    if (!canonical) continue;
+    const relative = path.relative(assetRoot, canonical);
+    if (!/^watch-[a-f0-9]{32}\/watch-manifest\.json$/i.test(relative)) continue;
+    pending.push([canonical, 'watch_manifest']);
+  }
+  const visited = new Set();
+  for (const [file, kind] of pending) {
+    const canonical = path.resolve(file);
+    if (visited.has(canonical)) continue;
+    visited.add(canonical);
+    archiveSourceWatchJson(assetRoot, canonical, kind, stage);
+  }
+}
 function valueMatches(actual, expected) {
   return Boolean(actual && actual.type === expected.type && Object.is(actual.value, expected.value));
 }
@@ -632,6 +1045,7 @@ function rememberSourceSnapshots(source) {
   while (sourceHistory.size > 128) sourceHistory.delete(sourceHistory.keys().next().value);
 }
 function captureSourceHistory() {
+  captureSourceWatchArtifacts('source_poll');
   const current = sourceManifest(sessionDirectory);
   rememberSourceSnapshots(current);
   const archiveDirectory = path.join(scratch, 'source-snapshots');
@@ -664,9 +1078,9 @@ function sourceHistoryForRoot(rootEffect) {
   const evidence = ordered.filter(item => evidenceIds.has(item.snapshot_id));
   return { status: ordered.length ? 'available' : current.status, candidates: (evidence.length ? evidence : ordered).slice(0, 128) };
 }
-function backupHostDatabase() {
-  if (!sessionDirectory) return { status: 'unknown', reason: 'host_session_directory_not_observed' };
-  const database = path.join(sessionDirectory, 'host.db');
+async function backupHostDatabase() {
+  const database = await resolveMainHostDatabasePath();
+  if (!database) return { status: 'unknown', reason: 'main_host_database_not_discovered' };
   try {
     const metadata = fs.lstatSync(database);
     if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.nlink !== 1 || metadata.uid !== process.getuid()
@@ -683,7 +1097,10 @@ function backupHostDatabase() {
     execFileSync('python3', ['-c', script, database, destination], { timeout: 5000, maxBuffer: 1024 * 1024 });
     const copied = readStable(destination, 64 * 1024 * 1024, true);
     return { status: 'available', path: destination, sha256: copied.sha256, bytes: copied.data.length, source_size: metadata.size };
-  } catch (error) { return { status: 'unknown', reason: `read_only_sqlite_backup_failed:${String(error)}` }; }
+  } catch (cause) {
+    const code = typeof cause?.code === 'string' && /^[A-Z0-9_-]{1,48}$/.test(cause.code) ? cause.code : 'backup_failed';
+    return { status: 'unknown', reason: `read_only_sqlite_backup_failed:${code}` };
+  }
 }
 function archiveDeviceInputJournalIfPresent() {
   if (!sessionDirectory) return { status: 'unknown', reason: 'host_session_directory_not_observed' };
@@ -727,7 +1144,12 @@ async function finish(error) {
   if (finished) return;
   finished = true;
   if (sourcePolling) clearInterval(sourcePolling);
-  if (error) { proof.error = error?.stack || String(error); await requestStop('diagnostic_failure_or_cancel'); }
+  captureSourceWatchArtifacts(error ? 'failure_before_stop' : 'completion_before_cleanup');
+  if (error) {
+    proof.error = error?.stack || String(error);
+    await captureNativeAuthorizationDiagnostics('failure_before_stop', true);
+    await requestStop('diagnostic_failure_or_cancel');
+  }
   proof.fixture_stderr = fixtureStderr;
   proof.fixture_stdout_tail = fixtureStdoutBuffer.slice(-4096);
   try { if (window && !window.isDestroyed()) finalProjection = await window.webContents.executeJavaScript('window.desktop.snapshot()'); }
@@ -738,7 +1160,7 @@ async function finish(error) {
   try { proof.final_fixture_snapshot ??= fixtureSummary(readFixtureSnapshot()); }
   catch (diagnostic) { proof.fixture_snapshot_error = String(diagnostic); }
   try { proof.row_receipts ??= readRowReceipts(); } catch (diagnostic) { proof.row_receipt_error = String(diagnostic); }
-  try { proof.ledger ??= readLedger(); } catch (diagnostic) { proof.ledger_error = String(diagnostic); }
+  try { proof.ledger ??= await readLedger(); } catch (diagnostic) { proof.ledger_error = String(diagnostic); }
   try { captureRowReceiptProof(proof.ledger, finalProjection ?? proof.stop_request?.last_projection); }
   catch (diagnostic) { proof.native_row_receipt_error = String(diagnostic); }
   try {
@@ -769,6 +1191,7 @@ async function finish(error) {
       ? 'verified' : 'incomplete', applied_request_count: checks.filter(item => item.ok).length, os_event_count: 'unknown' };
   } catch (diagnostic) { proof.click_receipt_error = String(diagnostic); }
   try {
+    captureSourceWatchArtifacts('final_source_capture');
     const source = sourceHistoryForRoot(proof.goal_effect);
     proof.native_source ??= compactSource(source);
     proof.source_observation_history = [...sourceHistory.values()].map(item => ({
@@ -780,11 +1203,16 @@ async function finish(error) {
       sha256: item.sha256,
     }));
   } catch (diagnostic) { proof.native_source_error = String(diagnostic); }
+  proof.source_watch_archive_status ??= sourceWatchArchiveCount ? 'available' : 'unavailable';
+  proof.source_watch_archive_bytes = sourceWatchArchiveBytes;
+  proof.source_watch_archive_count = sourceWatchArchiveCount;
+  proof.source_watch_archive = sourceWatchArchiveEntries.slice();
+  proof.source_watch_observation_diagnostics = sourceWatchObservationDiagnostics.slice();
   proof.source_session_directory_observed = Boolean(sessionDirectory);
   proof.source_stderr_tail = sourceErrorTail;
   // Supervisor.close removes its private session directory. Preserve a
   // read-only SQLite backup and any applicable device journal before revoke.
-  proof.host_database_backup = backupHostDatabase();
+  proof.host_database_backup = await backupHostDatabase();
   proof.device_input_journal = archiveDeviceInputJournalIfPresent();
   try {
     const archiveDirectory = path.join(scratch, 'source-snapshots');
@@ -892,6 +1320,14 @@ async function run() {
     if (action === 'cancel') proof.window_permission_cancel_path_verified = response.response === 0;
     else proof.window_permission_allow_path_verified = response.response !== 0;
     proof.native_permission_dialogs = (proof.native_permission_dialogs || []).concat([{ action, response: response.response, driver }]);
+    if (action === 'allow') {
+      await captureNativeAuthorizationDiagnostics('post_allow_dialog_response');
+      // The native confirmation dialog can leave Electron frontmost. Restore
+      // only the exact owned fixture process before NativeSession re-reads its
+      // same-session scoped Source proof; this is window setup, not task input.
+      activateFixture();
+      proof.fixture_activated_after_allow = true;
+    }
     return response;
   };
   await import(path.join(root, 'apps/desktop/out/main/index.js'));
@@ -902,7 +1338,6 @@ async function run() {
   sourcePolling.unref();
   activateFixture();
   const candidate = await freshNativeCandidate(async () => {
-    activateFixture();
     const state = await window.webContents.executeJavaScript('window.desktop.nativeAuthorization()');
     const projection = await window.webContents.executeJavaScript('window.desktop.snapshot()');
     const observation = projection?.observation;
@@ -911,10 +1346,7 @@ async function run() {
       sources: observation?.sources ?? [], frame: observation?.frame ?? null,
       timeline: (projection?.timeline ?? []).slice(-4) };
     proof.candidate_diagnostics ??= [];
-    if (JSON.stringify(proof.candidate_diagnostics.at(-1)) !== JSON.stringify(diagnostic)) {
-      proof.candidate_diagnostics.push(diagnostic);
-      if (proof.candidate_diagnostics.length > 32) proof.candidate_diagnostics.shift();
-    }
+    retainCandidateDiagnostic(proof.candidate_diagnostics, diagnostic);
     const screenshotReady = observation?.frame
       && observation.sources?.some(source => source.source === 'screenshot' && source.state === 'available');
     return state?.can_authorize && screenshotReady ? state : false;
@@ -934,14 +1366,32 @@ async function run() {
     if (!button || button.disabled) return false;
     button.click(); return true;
   })()`);
-  await until(clickPermissionButton, 'native window permission action');
+  const clickPermissionWhenReady = async () => {
+    const [state, projection] = await Promise.all([
+      window.webContents.executeJavaScript('window.desktop.nativeAuthorization()'),
+      window.webContents.executeJavaScript('window.desktop.snapshot()'),
+    ]);
+    return hasCurrentConsentSource(state, projection) ? clickPermissionButton() : false;
+  };
+  await freshNativeCandidate(clickPermissionWhenReady, 'native window permission action', 5000);
   await until(() => proof.native_permission_dialogs?.length === 1, 'real Cancel dialog');
   assert.equal((await window.webContents.executeJavaScript('window.desktop.nativeAuthorization()')).phase, 'observing');
   activateFixture();
-  await freshNativeCandidate(async () => (await window.webContents.executeJavaScript('window.desktop.nativeAuthorization()')).can_authorize, 'fresh candidate after Cancel', 5000);
-  await freshNativeCandidate(clickPermissionButton, 'second window permission action', 5000);
+  await freshNativeCandidate(async () => {
+    const [state, projection] = await Promise.all([
+      window.webContents.executeJavaScript('window.desktop.nativeAuthorization()'),
+      window.webContents.executeJavaScript('window.desktop.snapshot()'),
+    ]);
+    return hasCurrentConsentSource(state, projection) ? state : false;
+  }, 'fresh candidate after Cancel', 5000);
+  await freshNativeCandidate(clickPermissionWhenReady, 'second window permission action', 5000);
+  let postAllowStateCaptured = false;
   const authorized = await until(async () => {
     const state = await window.webContents.executeJavaScript('window.desktop.nativeAuthorization()');
+    if (!postAllowStateCaptured && state.phase !== 'authorizing') {
+      postAllowStateCaptured = true;
+      await captureNativeAuthorizationDiagnostics('post_allow_state_change');
+    }
     return state.phase === 'authorized' ? state : false;
   }, 'Allow scoped to exact window', 20000);
   assert.equal(proof.window_permission_cancel_path_verified, true, 'Cancel leaves observation only');
@@ -976,15 +1426,20 @@ async function run() {
   proof.source_before_execute_initial = compactSource(preTaskSource);
 
   await window.webContents.executeJavaScript(`(() => {
-    const field = document.querySelector('textarea[aria-label="Task"]');
+    const composer = document.querySelector('section[aria-label="Compose task"]');
+    const field = composer?.querySelector('textarea[aria-label="Task"]');
     if (!field || field.disabled) throw new Error('task field unavailable');
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, ${JSON.stringify(proof.operator_text)});
     field.dispatchEvent(new Event('input', { bubbles: true }));
-    const start = [...document.querySelectorAll('button.primary')].find(button => button.textContent.trim() === 'Start');
-    if (!start || start.disabled) throw new Error('Start is unavailable');
-    start.click();
   })()`);
   proof.operator_text_sent = true;
+  await until(() => window.webContents.executeJavaScript(`(() => {
+    const composer = document.querySelector('section[aria-label="Compose task"]');
+    const runTask = composer?.querySelector('button.task-run-button');
+    if (!runTask || runTask.disabled || runTask.textContent.replace('↗', '').trim() !== 'Run task') return false;
+    runTask.click();
+    return true;
+  })()`), 'enabled Run task button after React updates the composer');
   await until(() => window.webContents.executeJavaScript('!!document.querySelector(".prompt[role=alertdialog]")'), 'typed row-goal confirmation');
   const prompt = await window.webContents.executeJavaScript('document.querySelector(".prompt").innerText');
   proof.goal_confirmation_text = prompt;
@@ -999,9 +1454,9 @@ async function run() {
     return projection?.root && ['ready', 'waiting_plan', 'running'].includes(projection.root.state) ? projection : false;
   }, 'confirmed Root before Execute', 25000);
   proof.root_before_execute = ready.root;
-  const readyLedger = await until(() => {
+  const readyLedger = await until(async () => {
     try {
-      const ledger = readLedger();
+      const ledger = await readLedger();
       return ledger.status === 'available' && ledger.root_tasks.some(item => item.root_id === ready.root.root_task_id && item.goal_json) ? ledger : false;
     } catch { return false; }
   }, 'durable confirmed Root goal', 10000);
@@ -1039,8 +1494,8 @@ async function run() {
   proof.execute_selected = true;
   await until(async () => (await window.webContents.executeJavaScript('window.desktop.presentation()')) === 'indicator', 'execution indicator', 10000);
   if (activationOnly) {
-    const verified = await until(() => {
-      const ledger = readLedger();
+    const verified = await until(async () => {
+      const ledger = await readLedger();
       if (ledger.status !== 'available') return false;
       const effect = ledger.effect_results.map(item => item.result).find(item => item.root_task_id === rootTask.root_id
         && item.predicate === 'window.active@1' && item.status === 'satisfied' && item.confirmation_scope === 'current_ui');
@@ -1078,7 +1533,7 @@ async function run() {
     proof.window_activation_source_proof = sourceProof;
     proof.window_activation_source_snapshot_id = snapshot.snapshot_id;
     assert.equal(proof.window_activation.ok, true, proof.window_activation.reason);
-    const currentRoot = readLedger().root_tasks?.find(item => item.root_id === rootTask.root_id);
+    const currentRoot = (await readLedger()).root_tasks?.find(item => item.root_id === rootTask.root_id);
     assert.ok(currentRoot, 'the activation phase retains its durable Root');
     proof.activation_root_state = currentRoot.state;
     proof.activation_root_goal_complete = currentRoot.state === 'completed';
@@ -1088,6 +1543,7 @@ async function run() {
   }
   const terminalProjection = await until(async () => {
     finalProjection = await window.webContents.executeJavaScript('window.desktop.snapshot()');
+    retainRootTimeline(finalProjection);
     return ['completed', 'failed', 'suspended', 'unverified', 'cancelled'].includes(finalProjection?.root?.state)
       ? finalProjection : false;
   }, 'row selection and independent revisit completion', 60000);
@@ -1097,7 +1553,7 @@ async function run() {
   proof.root_completed = true;
   proof.stop_shortcut_registered = globalShortcut.isRegistered('CommandOrControl+Shift+Escape');
 
-  const ledger = readLedger();
+  const ledger = await readLedger();
   proof.ledger = ledger;
   assert.equal(ledger.status, 'available');
   const completedRoot = ledger.root_tasks.find(item => item.root_id === rootTask.root_id);

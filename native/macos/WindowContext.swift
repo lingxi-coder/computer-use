@@ -127,7 +127,20 @@ final class WindowContextReader {
               let origin = focusOriginWindow(request: reader.request, app: reader.app),
               structure.windows.filter({ $0.window_id == origin }).count == 1,
               let window = structure.windows.first(where: { $0.window_id == origin }),
-              windowContextReadEligible(read, origin: origin, window: window, process: process),
+              (windowContextReadEligible(read, origin: origin, window: window, process: process)
+                || (reader.request.row_revisit_scope != nil
+                    && structure.row_revisit != nil
+                    && structure.active_layer == origin
+                    && structure.menu_context == nil
+                    && structure.modal_context == nil
+                    && structure.modal_completion_context == nil
+                    && structure.modal_parent_activation_context == nil
+                    && !structure.objects.contains(where: { $0.secure })
+                    && !structure.objects.contains(where: {
+                        [kAXMenuRole, kAXMenuItemRole, kAXMenuBarRole, kAXSheetRole,
+                         "AXDialog", "AXPopover"].contains($0.role)
+                    }))
+              ),
               reader.secureFrames.isEmpty, let epoch = reader.request.session_epoch, epoch > 0,
               !window.modal, window.kind == "window",
               window.frame == before.frame, window.owner_bundle_id == reader.app.bundle_id,

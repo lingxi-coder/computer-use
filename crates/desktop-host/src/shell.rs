@@ -21,14 +21,18 @@ use interaction_contracts::desktop::decision::{
 };
 use interaction_contracts::desktop::device::{BackendKind, CapabilityState, CommandAck};
 use interaction_contracts::desktop::handshake::{Configure, PeerRole, Ready};
+use interaction_contracts::desktop::ids::MessageId;
 use interaction_contracts::desktop::message::Message;
+use interaction_contracts::desktop::operator::OperatorCommand;
 use interaction_contracts::desktop::source::{
     SourceCommand, SourceHealth, SourceKind, SourceState,
 };
 use interaction_engine::engine::owned_revisit::{
     OwnedRevisitChallenge, OwnedRevisitCompletion, OwnedRevisitError, OwnedRevisitStatus,
 };
-use interaction_engine::engine::{BrowserPageAdmissionError, Engine, EngineConfig, Input, Output};
+use interaction_engine::engine::{
+    BrowserPageAdmissionError, Engine, EngineConfig, Input, Output, TaskAdmissionOutcome,
+};
 use interaction_engine::environment::pack::AppPack;
 use interaction_engine::infrastructure::storage::Storage;
 use interaction_engine::tasks::TaskConfig;
@@ -65,11 +69,14 @@ const OWNED_REVISIT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 #[path = "shell/teacher_observation_tests.rs"]
 mod teacher_observation_tests;
 
+mod owned_first_save;
+
 enum Event {
     Supervisor(Inbound),
     Device(u64, Inbound),
     Source(u64, Inbound),
     OwnedRevisit(Result<OwnedRevisitRequest<OwnedRevisitCompletion>, String>),
+    OwnedFirstSave(Result<crate::owned_first_save_control::MainMessage, String>),
 }
 
 #[cfg(test)]
@@ -107,12 +114,101 @@ struct Shell<W: Write> {
     teacher_observation: Option<TeacherObservationWriter>,
     teacher_observation_terminal: bool,
     pending_supervisor_decisions: std::collections::BTreeSet<(String, u64)>,
-    queue: VecDeque<Input>,
+    queue: ShellQueue,
     owned_revisit: Option<OwnedRevisitSession>,
+    first_save: Option<owned_first_save::Session>,
     suppress_model_results: std::collections::BTreeSet<(String, u64)>,
     owned_diagnostic_last: Option<(Option<u64>, bool)>,
     owned_diagnostic_count: u8,
     exit: bool,
+}
+
+enum ShellQueueItem {
+    Input(Input),
+    TaskAdmission {
+        request_id: MessageId,
+        command: Box<OperatorCommand>,
+    },
+}
+
+#[derive(Default)]
+struct ShellQueue(VecDeque<ShellQueueItem>);
+
+impl ShellQueue {
+    fn push_back(&mut self, input: Input) {
+        self.0.push_back(ShellQueueItem::Input(input));
+    }
+
+    fn push_front(&mut self, input: Input) {
+        self.0.push_front(ShellQueueItem::Input(input));
+    }
+
+    fn push_admission(&mut self, request_id: MessageId, command: OperatorCommand) {
+        self.0.push_back(ShellQueueItem::TaskAdmission {
+            request_id,
+            command: Box::new(command),
+        });
+    }
+
+    fn extend(&mut self, inputs: impl IntoIterator<Item = Input>) {
+        self.0.extend(inputs.into_iter().map(ShellQueueItem::Input));
+    }
+
+    fn pop_front(&mut self) -> Option<ShellQueueItem> {
+        self.0.pop_front()
+    }
+
+    #[cfg(test)]
+    fn front(&self) -> Option<&Input> {
+        match self.0.front()? {
+            ShellQueueItem::Input(input) => Some(input),
+            ShellQueueItem::TaskAdmission { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &Input> {
+        self.0.iter().filter_map(|entry| match entry {
+            ShellQueueItem::Input(input) => Some(input),
+            ShellQueueItem::TaskAdmission { .. } => None,
+        })
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Input) -> bool) {
+        self.0.retain(|entry| match entry {
+            ShellQueueItem::Input(input) => keep(input),
+            // A task request arrived from the current supervisor and is not
+            // derived from a device/source session being fenced.
+            ShellQueueItem::TaskAdmission { .. } => true,
+        });
+    }
+
+    fn has_pending_stop(&self) -> bool {
+        self.0.iter().any(|entry| {
+            matches!(
+                entry,
+                ShellQueueItem::Input(Input::Operator(command))
+                    if matches!(command.as_ref(), OperatorCommand::StopTask { .. })
+            )
+        })
+    }
+
+    fn cancel_admissions(&mut self) -> Vec<MessageId> {
+        let mut requests = Vec::new();
+        self.0.retain(|entry| match entry {
+            ShellQueueItem::TaskAdmission { request_id, .. } => {
+                requests.push(request_id.clone());
+                false
+            }
+            ShellQueueItem::Input(_) => true,
+        });
+        requests
+    }
 }
 
 struct OwnedRevisitSession {
@@ -270,6 +366,7 @@ where
         .zip(computer_images)
         .map(|(worker, pixels)| ComputerSession::new(worker, pixels));
     if owned_revisit_control.is_some()
+        && config.owned_first_save_bootstrap.is_none()
         && (!config.allow_owned_document_save || config.owned_document_registration.is_none())
     {
         return Err("private owned revisit needs owned Save authorization".into());
@@ -293,9 +390,12 @@ where
     }
     engine_config.computer_proposals_enabled = computer.is_some();
     engine_config.initial_mode = config.initial_mode;
+    engine_config.owned_first_save_bootstrap = config.owned_first_save_bootstrap.clone();
     engine_config.native_window_scope = config.native_window_scope.clone();
     engine_config.native_background_window_scope = config.native_background_window_scope.clone();
     engine_config.owned_document_registration = config.owned_document_registration.clone();
+    engine_config.owned_untitled_document_registration =
+        config.owned_untitled_document_registration.clone();
     engine_config.allow_owned_document_save = config.allow_owned_document_save;
     let engine = Engine::new(engine_config, storage);
 
@@ -306,6 +406,15 @@ where
         tx.clone(),
         Event::Supervisor,
     );
+    let (first_save_control, owned_revisit_control) = if config.owned_first_save_bootstrap.is_some()
+    {
+        (owned_revisit_control, None)
+    } else {
+        (None, owned_revisit_control)
+    };
+    let first_save = first_save_control
+        .map(|stream| owned_first_save::Session::new(stream, tx.clone()))
+        .transpose()?;
     let owned_revisit = if let Some(stream) = owned_revisit_control {
         let reader = stream
             .try_clone()
@@ -344,8 +453,9 @@ where
         teacher_observation,
         teacher_observation_terminal: false,
         pending_supervisor_decisions: std::collections::BTreeSet::new(),
-        queue: VecDeque::new(),
+        queue: ShellQueue::default(),
         owned_revisit,
+        first_save,
         suppress_model_results: std::collections::BTreeSet::new(),
         owned_diagnostic_last: None,
         owned_diagnostic_count: 0,
@@ -379,6 +489,7 @@ where
             shell.queue.push_back(Input::Tick);
         }
         shell.check_owned_revisit_timeout();
+        shell.check_first_save_timeout();
         shell.drain();
         shell.refresh_owned_revisit_phase();
         shell.poll_model();
@@ -460,8 +571,10 @@ impl<W: Write> Shell<W> {
         }
         // Preserve usage in completions queued before shutdown, without
         // installing their payloads or pumping another device action.
-        while let Some(input) = self.queue.pop_front() {
-            self.account_closing_computer_input(input);
+        while let Some(item) = self.queue.pop_front() {
+            if let ShellQueueItem::Input(input) = item {
+                self.account_closing_computer_input(input);
+            }
         }
     }
 
@@ -1142,15 +1255,41 @@ impl<W: Write> Shell<W> {
                     self.queue.push_back(Input::Tick);
                 }
                 Message::OperatorCommand(command) => {
-                    if matches!(command, interaction_contracts::desktop::operator::OperatorCommand::StopTask { .. }
-                        | interaction_contracts::desktop::operator::OperatorCommand::PauseTask { .. }) {
+                    if matches!(
+                        &command,
+                        OperatorCommand::CreateTask { .. }
+                            | OperatorCommand::CreateScopedTask { .. }
+                            | OperatorCommand::CreateFrozenTask { .. }
+                            | OperatorCommand::CreateFrozenRowTask { .. }
+                            | OperatorCommand::CreateFrozenRowEditTask { .. }
+                            | OperatorCommand::CreateFrozenModalTask { .. }
+                            | OperatorCommand::CreateFrozenOwnedDocumentTask { .. }
+                    ) {
+                        if self.queue.has_pending_stop() {
+                            self.reject_task_admission(envelope.message_id);
+                        } else {
+                            self.queue.push_admission(envelope.message_id, command);
+                        }
+                    } else if matches!(
+                        &command,
+                        OperatorCommand::StopTask { .. } | OperatorCommand::PauseTask { .. }
+                    ) {
+                        if matches!(&command, OperatorCommand::StopTask { .. }) {
+                            for request_id in self.queue.cancel_admissions() {
+                                self.reject_task_admission(request_id);
+                            }
+                        }
                         self.close_computer();
-                        self.queue.push_front(Input::Operator(command));
+                        if self.first_save.is_some() {
+                            self.fail_first_save("operator stopped or paused first-save");
+                        }
+                        self.queue.push_front(Input::operator(command));
                     } else {
-                        if matches!(command, interaction_contracts::desktop::operator::OperatorCommand::SetMode { mode } if mode != interaction_contracts::desktop::operator::RunMode::Execute) {
+                        if matches!(&command, OperatorCommand::SetMode { mode } if *mode != interaction_contracts::desktop::operator::RunMode::Execute)
+                        {
                             self.close_computer();
                         }
-                        self.queue.push_back(Input::Operator(command));
+                        self.queue.push_back(Input::operator(command));
                     }
                 }
                 Message::DecisionProposal(proposal) => {
@@ -1169,6 +1308,15 @@ impl<W: Write> Shell<W> {
             },
             Event::Supervisor(Inbound::Closed | Inbound::Broken(_)) => self.exit = true,
             Event::Device(id, Inbound::Frame(envelope)) => {
+                if self.device.as_ref().is_some_and(|peer| peer.id == id)
+                    && self.first_save_handoff_stop(&envelope.message)
+                {
+                    // Main is retiring this exact old peer after the verified
+                    // Save As chain. Operator and human Stops remain ordinary
+                    // cancellation; this settled supervisor Stop only gates
+                    // the private transition to the new observe-only peer.
+                    return;
+                }
                 if let Message::Receipt(receipt) = &envelope.message
                     && !matches!(
                         receipt.status,
@@ -1186,6 +1334,15 @@ impl<W: Write> Shell<W> {
                     );
                 }
                 if self.device.as_ref().is_some_and(|peer| peer.id == id)
+                    && let Message::Receipt(receipt) = &envelope.message
+                    && self.first_save_receipt(receipt)
+                {
+                    // Main gates delivery to Engine, but the ordinary wire
+                    // correlation must still be retired on the first reply.
+                    let _ = self.bridge.device_input(&envelope);
+                    return;
+                }
+                if self.device.as_ref().is_some_and(|peer| peer.id == id)
                     && let Some(input) = self.bridge.device_input(&envelope)
                 {
                     self.queue.push_back(input);
@@ -1193,7 +1350,11 @@ impl<W: Write> Shell<W> {
             }
             Event::Device(id, Inbound::Closed | Inbound::Broken(_)) => {
                 if self.device.as_ref().is_some_and(|peer| peer.id == id) {
-                    self.device_lost("the connection closed");
+                    if self.first_save_expected_disconnect() {
+                        self.device = None;
+                    } else {
+                        self.device_lost("the connection closed");
+                    }
                 }
             }
             Event::Source(id, Inbound::Frame(envelope)) => {
@@ -1211,6 +1372,13 @@ impl<W: Write> Shell<W> {
             }
             Event::Source(id, Inbound::Closed | Inbound::Broken(_)) => {
                 if self.source.as_ref().is_some_and(|peer| peer.id == id) {
+                    if self.first_save_expected_disconnect() {
+                        self.source = None;
+                        return;
+                    }
+                    if self.first_save.is_some() {
+                        self.fail_first_save("first-save Source connection was lost");
+                    }
                     self.close_computer();
                     self.source = None;
                     self.source_refresh.clear();
@@ -1232,10 +1400,14 @@ impl<W: Write> Shell<W> {
                 }
             }
             Event::OwnedRevisit(message) => self.handle_owned_revisit_event(message),
+            Event::OwnedFirstSave(message) => self.first_save_main(message),
         }
     }
 
     fn device_lost(&mut self, reason: &str) {
+        if self.first_save.is_some() && !self.first_save_expected_disconnect() {
+            self.fail_first_save("first-save Device connection was lost");
+        }
         self.close_computer();
         self.device = None;
         self.bridge.forget_all();
@@ -1246,7 +1418,7 @@ impl<W: Write> Shell<W> {
 
     /// The supervisor started a new device and says how to reach it.
     fn reconfigure(&mut self, configure: &Configure) {
-        if self.owned_revisit.is_some() {
+        if self.owned_revisit.is_some() || self.first_save.is_some() {
             // The private planned transition is the sole authority for peer
             // replacement when this process has an owned revisit channel.
             return;
@@ -1314,14 +1486,23 @@ impl<W: Write> Shell<W> {
 
     /// Give the engine everything queued, and send out everything it says.
     fn drain(&mut self) {
-        while let Some(input) = self.queue.pop_front() {
+        while let Some(item) = self.queue.pop_front() {
             if self.exit {
-                self.account_closing_computer_input(input);
+                if let ShellQueueItem::Input(input) = item {
+                    self.account_closing_computer_input(input);
+                }
                 continue;
             }
-            let now = self.clock.now_ms();
-            let outputs = self.engine.handle(now, input);
-            self.carry_all(outputs);
+            match item {
+                ShellQueueItem::Input(input) => {
+                    let outputs = self.engine.handle(self.clock.now_ms(), input);
+                    self.carry_all(outputs);
+                }
+                ShellQueueItem::TaskAdmission {
+                    request_id,
+                    command,
+                } => self.process_task_admission(request_id, *command),
+            }
         }
         if self.config.owned_document_registration.is_some() && self.owned_diagnostic_count < 8 {
             let binding = self.engine.owned_document_binding();
@@ -1350,6 +1531,68 @@ impl<W: Write> Shell<W> {
                 });
                 eprintln!("{diagnostic}");
             }
+        }
+    }
+
+    fn process_task_admission(&mut self, request_id: MessageId, command: OperatorCommand) {
+        let result = self.engine.admit_task(self.clock.now_ms(), command);
+        match result.outcome {
+            TaskAdmissionOutcome::Accepted(root_task_id) => {
+                let projection = result.outputs.iter().find_map(|output| match output {
+                    Output::Ui(projection)
+                        if projection
+                            .root
+                            .as_ref()
+                            .is_some_and(|root| root.root_task_id == root_task_id) =>
+                    {
+                        Some((**projection).clone())
+                    }
+                    _ => None,
+                });
+                let Some(projection) = projection else {
+                    // The root committed, but the Host cannot provide the
+                    // exact response Main needs to bind its journal. Closing
+                    // the channel lets Main preserve the submission as unknown.
+                    self.carry_all(result.outputs);
+                    self.exit = true;
+                    return;
+                };
+                if self
+                    .supervisor
+                    .reply(&request_id, Message::UiProjection(Box::new(projection)))
+                    .is_err()
+                {
+                    self.exit = true;
+                    return;
+                }
+                // Keep the ordinary projection stream as well as the
+                // correlated admission result for existing UI subscribers.
+                self.carry_all(result.outputs);
+            }
+            TaskAdmissionOutcome::Rejected => {
+                self.reject_task_admission(request_id);
+                self.carry_all(result.outputs);
+            }
+            TaskAdmissionOutcome::Unknown => {
+                // Never send a negative acknowledgement if admission may have
+                // committed. The supervisor treats EOF as an unconfirmed
+                // submission and fences further work.
+                self.carry_all(result.outputs);
+                self.exit = true;
+            }
+        }
+    }
+
+    fn reject_task_admission(&mut self, request_id: MessageId) {
+        if self
+            .supervisor
+            .reply(
+                &request_id,
+                Message::CommandAck(CommandAck::rejected(None, "task_admission_rejected")),
+            )
+            .is_err()
+        {
+            self.exit = true;
         }
     }
 
@@ -1695,7 +1938,20 @@ impl<W: Write> Shell<W> {
                     self.queue.extend(inputs);
                 }
             }
+            Output::OwnedFirstSavePromotionChallenge(challenge) => {
+                self.promote_first_save(challenge)
+            }
+            Output::OwnedFirstSaveWatchHandoff(registration) => {
+                self.handoff_first_save(registration)
+            }
+            Output::OwnedFirstSaveRevisitChallenge(challenge) => self.revisit_first_save(challenge),
             Output::Device { corr, command } => {
+                if let interaction_engine::execution::DeviceCommand::OwnedFirstSave(request) =
+                    command.as_ref()
+                {
+                    self.authorize_first_save(corr, request.clone());
+                    return;
+                }
                 let Some(peer) = self.device.as_mut() else {
                     // No device: the engine's own command timeout notices.
                     return;
@@ -1784,6 +2040,46 @@ impl<W: Write> Shell<W> {
                 self.source_capture.cancel(request_id, watch_id);
                 if let Some(peer) = self.source.as_mut() {
                     let _ = peer.link.send(Message::SourceCommand(command));
+                }
+            }
+            Output::Source {
+                generation,
+                command:
+                    command @ (SourceCommand::ObserveOwnedFirstSaveStage { .. }
+                    | SourceCommand::ObserveOwnedFirstSaveSavedDocument { .. }),
+            } => {
+                let scope = match &command {
+                    SourceCommand::ObserveOwnedFirstSaveStage { scope, .. }
+                    | SourceCommand::ObserveOwnedFirstSaveSavedDocument { scope } => scope,
+                    _ => unreachable!(),
+                };
+                let authorized = self
+                    .config
+                    .owned_untitled_document_registration
+                    .as_deref()
+                    .is_some_and(|registration| {
+                        scope
+                            .validate_for_untitled_registration(registration)
+                            .is_ok()
+                    })
+                    && self.engine.view().is_some_and(|root| {
+                        root.root_task_id == scope.root_task_id
+                            && root.task_revision == scope.task_revision
+                            && root.root_epoch == scope.root_epoch
+                    });
+                if !authorized {
+                    self.fail_first_save(
+                        "typed Source request differs from the active private Root",
+                    );
+                } else if let Some(peer) = self.source.as_mut() {
+                    match peer.link.send(Message::SourceCommand(command)) {
+                        Ok(id) => self.source_refresh.sent(id, generation),
+                        Err(_) => self.fail_first_save(
+                            "typed first-save Source request could not be delivered",
+                        ),
+                    }
+                } else {
+                    self.fail_first_save("typed first-save Source peer is unavailable");
                 }
             }
             Output::Decision(request) => self.start_teacher_decision(*request),

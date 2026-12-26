@@ -4,14 +4,21 @@ use crate::guard::owned_value::owned_action_value_is_valid;
 use crate::guard::submission::NativeSubmitResponse;
 use crate::guard::{GuardClient, GuardSnapshot};
 use execution_core::backend::{
-    HitTestOutcome, HitTestRequest, SubmitCompletion, SubmitContext, SubmitOutcome,
+    HitTestOutcome, HitTestRequest, OwnedFirstSaveSubmitContext, SubmitCompletion, SubmitContext,
+    SubmitOutcome,
 };
 use interaction_contracts::desktop::binding::{
-    FocusedKeyProfile, LayoutIndependentSpecialKey, MenuBindingScope,
+    BindingProofScope, DeviceContextWitness, FocusedKeyProfile, LayoutIndependentSpecialKey,
+    MenuBindingScope, RowRevisitNavigationBindingScope,
 };
 use interaction_contracts::desktop::device::{ObservationPurpose, PermitRef};
 use interaction_contracts::desktop::error::FailureCode;
+use interaction_contracts::desktop::modal_activation_binding::ModalParentActivationBindingScope;
 use interaction_contracts::desktop::owned_registration::OwnedDocumentRegistration;
+use interaction_contracts::desktop::owned_first_save::{
+    OwnedFirstSaveBootstrap, OwnedFirstSaveDeviceAuthorization,
+    OwnedFirstSaveExecutionRequest, OwnedFirstSaveOneShotGrant,
+};
 use interaction_contracts::desktop::primitive::{AxActionKind, Modifiers, Primitive};
 
 pub struct NativeAxBackend {
@@ -26,6 +33,108 @@ pub struct NativeAxBackend {
     preflight_rejection: Option<NativeSubmitResponse>,
     owned_registration: Option<Box<OwnedDocumentRegistration>>,
     owned_save_enabled: bool,
+    owned_first_save_bootstrap: Option<Box<OwnedFirstSaveBootstrap>>,
+}
+
+fn modal_parent_activation_proof(proof: &interaction_contracts::desktop::binding::BindingProof) -> bool {
+    matches!(
+        &proof.continuity.scope,
+        BindingProofScope::ModalParentActivationV1 { .. }
+    ) || matches!(
+        &proof.device_context,
+        DeviceContextWitness::ModalParentActivationV1 { .. }
+    )
+}
+
+pub(crate) fn modal_parent_activation_matches_configured_target(
+    proof: &interaction_contracts::desktop::binding::BindingProof,
+    target: &(u32, String),
+    configured_parent_window: &str,
+) -> bool {
+    let (
+        BindingProofScope::ModalParentActivationV1 {
+            allowed_scope,
+            parent_window_id,
+        },
+        DeviceContextWitness::ModalParentActivationV1 { context },
+    ) = (&proof.continuity.scope, &proof.device_context)
+    else {
+        return false;
+    };
+    let scope = ModalParentActivationBindingScope {
+        allowed_scope: allowed_scope.clone(),
+        parent_window_id: parent_window_id.clone(),
+    };
+    parent_window_id.as_str() == configured_parent_window
+        && context.validate(&scope).is_ok()
+        && context.parent.window_id.as_str() == configured_parent_window
+        && context.app.pid == target.0
+        && context.app.bundle_id.as_str() == target.1.as_str()
+        && context.process.pid == target.0
+        && proof.fingerprint.app_pid == target.0
+        && proof.fingerprint.app.as_str() == target.1.as_str()
+        && proof.fingerprint.window_id.as_str() == configured_parent_window
+        && proof.supports_window_activation()
+        && proof.menu_scope.is_none()
+        && proof.focus_scope.is_none()
+        && proof.row_popup_scope.is_none()
+        && proof.modal_scope.is_none()
+}
+
+fn row_revisit_navigation_proof(proof: &interaction_contracts::desktop::binding::BindingProof) -> bool {
+    matches!(
+        &proof.continuity.scope,
+        BindingProofScope::RowRevisitNavigationV1 { .. }
+    ) || matches!(
+        &proof.device_context,
+        DeviceContextWitness::RowRevisitNavigationV1 { .. }
+    )
+}
+
+pub(crate) fn row_revisit_navigation_matches_configured_target(
+    proof: &interaction_contracts::desktop::binding::BindingProof,
+    target: &(u32, String),
+    configured_window: &str,
+) -> bool {
+    let (
+        BindingProofScope::RowRevisitNavigationV1 { scope },
+        DeviceContextWitness::RowRevisitNavigationV1 {
+            app,
+            window,
+            source,
+            children,
+            target_child_index,
+            ..
+        },
+    ) = (&proof.continuity.scope, &proof.device_context)
+    else {
+        return false;
+    };
+    let static_scope = RowRevisitNavigationBindingScope {
+        profile_id: scope.profile_id.clone(),
+        target: scope.target.clone(),
+        transition: scope.transition,
+    };
+    let Some(target_child) = children.get(usize::from(*target_child_index)) else {
+        return false;
+    };
+    scope.validate().is_ok()
+        && static_scope.destination_semantic().ok()
+            == proof.row_revisit_navigation_target_semantic()
+        && app.bundle_id.as_str() == target.1.as_str()
+        && app.pid == target.0
+        && window.owner_bundle_id.as_str() == target.1.as_str()
+        && window.window_id.as_str() == configured_window
+        && source.process.pid == target.0
+        && source.origin_window_id.as_str() == configured_window
+        && source.verified_source_sequence == proof.continuity.source_sequence
+        && target_child.object.frame == proof.display_frame
+        && proof.binding.as_str() == proof.row_revisit_navigation_target_semantic().unwrap_or_default()
+        && proof.supports_row_revisit_navigation()
+        && proof.menu_scope.is_none()
+        && proof.focus_scope.is_none()
+        && proof.row_popup_scope.is_none()
+        && proof.modal_scope.is_none()
 }
 
 impl NativeAxBackend {
@@ -42,6 +151,7 @@ impl NativeAxBackend {
             preflight_rejection: None,
             owned_registration: None,
             owned_save_enabled: false,
+            owned_first_save_bootstrap: None,
         }
     }
     pub fn new_owned_value(
@@ -54,12 +164,31 @@ impl NativeAxBackend {
         backend.owned_save_enabled = owned_save_enabled;
         backend
     }
+    pub fn new_owned_first_save(
+        target: (u32, String),
+        bootstrap: Box<OwnedFirstSaveBootstrap>,
+    ) -> Self {
+        let mut backend = Self::new(target, None);
+        backend.owned_first_save_bootstrap = Some(bootstrap);
+        backend
+    }
+    pub fn owned_first_save_authorization(
+        &self,
+        grant: &OwnedFirstSaveOneShotGrant,
+    ) -> Result<OwnedFirstSaveDeviceAuthorization, String> {
+        self.owned_first_save_bootstrap
+            .as_deref()
+            .ok_or("private first-save startup bootstrap unavailable")?
+            .authorization(grant)
+    }
     pub fn attach(&mut self, guard: GuardClient) -> Result<(), String> {
         if self.guard.is_some()
             || guard.execution_target() != Some((self.target.0, self.target.1.as_str()))
             || guard.execution_window() != self.window.as_deref()
             || guard.is_owned_value_execution() != self.owned_registration.is_some()
             || guard.is_owned_save_execution() != self.owned_save_enabled
+            || guard.is_owned_first_save_execution()
+                != self.owned_first_save_bootstrap.is_some()
         {
             return Err("native guard scope mismatch or already attached".into());
         }
@@ -103,14 +232,95 @@ impl NativeAxBackend {
                     action: AxActionKind::SetSelectedTrue
                 }
             );
+        let row_viewport_scroll = context.authority.evidence.purpose
+            == ObservationPurpose::RowViewportScroll
+            && matches!(primitive, Primitive::Scroll { dx: 0, dy } if (-120..=-1).contains(dy));
+        let row_viewport_scroll_prepare = context.authority.evidence.purpose
+            == ObservationPurpose::RowViewportScrollPrepare
+            && matches!(primitive, Primitive::PointerPosition { .. });
+        let row_popup_edit_open = context.authority.evidence.purpose
+            == ObservationPurpose::RowPopupEditOpen
+            && matches!(
+                primitive,
+                Primitive::AxAction {
+                    action: AxActionKind::ShowMenu
+                }
+            );
+        let row_popup_edit_choice = context.authority.evidence.purpose
+            == ObservationPurpose::RowPopupEditChoice
+            && matches!(
+                primitive,
+                Primitive::AxAction {
+                    action: AxActionKind::Press
+                }
+            );
+        let row_revisit_navigation = context.authority.evidence.purpose
+            == ObservationPurpose::RowRevisitNavigation
+            && matches!(
+                primitive,
+                Primitive::AxAction {
+                    action: AxActionKind::Press
+                }
+            );
+        let row_revisit_navigation_claim = context
+            .intent
+            .binding_proof
+            .as_ref()
+            .is_some_and(row_revisit_navigation_proof)
+            || context
+                .authority
+                .evidence
+                .binding_proof
+                .as_ref()
+                .is_some_and(row_revisit_navigation_proof);
+        if row_revisit_navigation_claim != row_revisit_navigation {
+            return false;
+        }
         let window_activation = context.authority.evidence.purpose
             == ObservationPurpose::WindowActivation
             && matches!(primitive, Primitive::ActivateWindow { .. });
+        let modal_parent_activation = window_activation
+            && (context
+                .intent
+                .binding_proof
+                .as_ref()
+                .is_some_and(modal_parent_activation_proof)
+                || context
+                    .authority
+                    .evidence
+                    .binding_proof
+                    .as_ref()
+                    .is_some_and(modal_parent_activation_proof));
+        let modal = matches!(
+            context.authority.evidence.purpose,
+            ObservationPurpose::ModalButton
+                | ObservationPurpose::ModalCategoryOpen
+                | ObservationPurpose::ModalCategoryChoice
+        );
         let proof_supported =
             |proof: Option<&interaction_contracts::desktop::binding::BindingProof>| {
                 proof.is_some_and(|proof| {
                     if row_selection {
                         proof.supports_row_selection()
+                    } else if row_viewport_scroll || row_viewport_scroll_prepare {
+                        proof.supports_row_viewport_scroll()
+                    } else if row_popup_edit_open {
+                        proof.supports_row_popup_edit_open()
+                    } else if row_popup_edit_choice {
+                        proof.supports_row_popup_edit_choice()
+                    } else if row_revisit_navigation {
+                        proof.supports_row_revisit_navigation()
+                    } else if modal {
+                        match context.authority.evidence.purpose {
+                            ObservationPurpose::ModalButton => proof.supports_modal_button(),
+                            ObservationPurpose::ModalCategoryOpen => {
+                                proof.supports_modal_category_open()
+                            }
+                            ObservationPurpose::ModalCategoryChoice => {
+                                proof.supports_modal_category_choice()
+                            }
+                            _ => false,
+                        }
                     } else if window_activation {
                         proof.supports_window_activation()
                     } else {
@@ -126,6 +336,26 @@ impl NativeAxBackend {
         self.ready()
             && self.pending.is_none()
             && match primitive {
+                Primitive::AxAction { action } if modal => {
+                    let correct_action = match context.authority.evidence.purpose {
+                        ObservationPurpose::ModalCategoryOpen => *action == AxActionKind::ShowMenu,
+                        ObservationPurpose::ModalButton
+                        | ObservationPurpose::ModalCategoryChoice => *action == AxActionKind::Press,
+                        _ => false,
+                    };
+                    correct_action
+                        && self.window.is_some()
+                        && context
+                            .intent
+                            .attempt_id
+                            .as_deref()
+                            .is_some_and(|id| !id.is_empty())
+                        && context.intent.binding_proof == context.authority.evidence.binding_proof
+                        && context
+                            .intent
+                            .validate_against_observation(&context.authority.evidence)
+                            .is_ok()
+                }
                 Primitive::KeyPress { key, modifiers } => {
                     self.keyboard_ready
                         && self.window.is_some()
@@ -140,6 +370,69 @@ impl NativeAxBackend {
                                         && key == focus.key.canonical_name()
                                 })
                         })
+                }
+                Primitive::AxAction {
+                    action: AxActionKind::ShowMenu,
+                } if row_popup_edit_open => {
+                    self.window.is_some()
+                        && context
+                            .intent
+                            .attempt_id
+                            .as_deref()
+                            .is_some_and(|attempt| !attempt.is_empty())
+                        && context.intent.binding_proof == context.authority.evidence.binding_proof
+                        && context.intent.binding_proof.as_ref().is_some_and(|proof| {
+                            proof.menu_scope.is_none()
+                                && proof.focus_scope.is_none()
+                                && proof.row_popup_edit_open_point().is_some()
+                                && proof.row_popup_edit_target_semantic()
+                                    == Some(context.intent.target_ref.as_str())
+                        })
+                }
+                Primitive::AxAction {
+                    action: AxActionKind::Press,
+                } if row_popup_edit_choice => {
+                    self.window.is_some()
+                        && context
+                            .intent
+                            .attempt_id
+                            .as_deref()
+                            .is_some_and(|attempt| !attempt.is_empty())
+                        && context.intent.binding_proof == context.authority.evidence.binding_proof
+                        && context.intent.binding_proof.as_ref().is_some_and(|proof| {
+                            proof.menu_scope.is_none()
+                                && proof.focus_scope.is_none()
+                                && proof.row_popup_edit_choice_point().is_some()
+                                && proof.row_popup_edit_target_semantic()
+                                    == Some(context.intent.target_ref.as_str())
+                        })
+                }
+                Primitive::AxAction {
+                    action: AxActionKind::Press,
+                } if row_revisit_navigation => {
+                    self.window.as_deref().is_some_and(|window| {
+                        context.intent.attempt_id.as_deref().is_some_and(|attempt| !attempt.is_empty())
+                            && context.intent.binding_proof == context.authority.evidence.binding_proof
+                            && context.intent.validate_against_observation(&context.authority.evidence).is_ok()
+                            && context.intent.binding_proof.as_ref().is_some_and(|proof| {
+                                row_revisit_navigation_matches_configured_target(
+                                    proof,
+                                    &self.target,
+                                    window,
+                                )
+                            })
+                            && context.authority.evidence.binding_proof.as_ref().is_some_and(
+                                |proof| {
+                                    matches!(
+                                        &proof.device_context,
+                                        DeviceContextWitness::RowRevisitNavigationV1 { source, .. }
+                                            if source.session_epoch == context.authority.evidence.session_epoch
+                                                && source.verified_source_sequence == context.authority.evidence.source_sequence
+                                                && source.verified_observed_ms == context.authority.evidence.observed_ms
+                                    )
+                                },
+                            )
+                    })
                 }
                 Primitive::AxAction {
                     action: AxActionKind::Press,
@@ -163,22 +456,67 @@ impl NativeAxBackend {
                         AxActionKind::Press | AxActionKind::SetValue { .. } | AxActionKind::ShowMenu,
                 }
                 | Primitive::Click { .. }
-                | Primitive::Scroll { .. }
                 | Primitive::PointerPosition { .. } => {
-                    context.authority.evidence.purpose == ObservationPurpose::TargetInput
-                        && context.intent.binding_proof.as_ref().is_some_and(|p| {
-                            p.focus_scope.is_none()
-                                && match &p.menu_scope {
-                                    None => true,
-                                    Some(MenuBindingScope::Opener { .. }) => matches!(
-                                        primitive,
-                                        Primitive::AxAction {
-                                            action: AxActionKind::ShowMenu
-                                        }
-                                    ),
-                                    Some(MenuBindingScope::Item { .. }) => false,
-                                }
-                        })
+                    if row_viewport_scroll_prepare {
+                        let expected = context
+                            .intent
+                            .binding_proof
+                            .as_ref()
+                            .and_then(|proof| proof.row_viewport_scroll_prepare_point());
+                        self.window.is_some()
+                            && context
+                                .intent
+                                .attempt_id
+                                .as_deref()
+                                .is_some_and(|attempt| !attempt.is_empty())
+                            && expected.is_some_and(|point| {
+                                matches!(primitive,
+                                    Primitive::PointerPosition { x, y } if (*x, *y) == point
+                                )
+                            })
+                            && context.intent.binding_proof.as_ref().is_some_and(|proof| {
+                                proof.menu_scope.is_none()
+                                    && proof.focus_scope.is_none()
+                                    && proof.row_viewport_scroll_target_semantic()
+                                        == Some(context.intent.target_ref.as_str())
+                            })
+                    } else {
+                        context.authority.evidence.purpose == ObservationPurpose::TargetInput
+                            && context.intent.binding_proof.as_ref().is_some_and(|p| {
+                                p.focus_scope.is_none()
+                                    && match &p.menu_scope {
+                                        None => true,
+                                        Some(MenuBindingScope::Opener { .. }) => matches!(
+                                            primitive,
+                                            Primitive::AxAction {
+                                                action: AxActionKind::ShowMenu
+                                            }
+                                        ),
+                                        Some(MenuBindingScope::Item { .. }) => false,
+                                    }
+                            })
+                    }
+                }
+                Primitive::Scroll { dx, dy } => {
+                    if row_viewport_scroll {
+                        self.window.is_some()
+                            && *dx == 0
+                            && (-120..=-1).contains(dy)
+                            && context.intent.attempt_id.is_some()
+                            && context.intent.binding_proof.as_ref().is_some_and(|proof| {
+                                proof.menu_scope.is_none() && proof.focus_scope.is_none()
+                            })
+                    } else {
+                        context.authority.evidence.purpose == ObservationPurpose::TargetInput
+                            && context.intent.binding_proof.as_ref().is_some_and(|proof| {
+                                proof.focus_scope.is_none()
+                                    && match &proof.menu_scope {
+                                        None => true,
+                                        Some(MenuBindingScope::Opener { .. }) => false,
+                                        Some(MenuBindingScope::Item { .. }) => false,
+                                    }
+                            })
+                    }
                 }
                 Primitive::ActivateWindow { app } => {
                     app == &self.target.1
@@ -190,6 +528,27 @@ impl NativeAxBackend {
                             .binding_proof
                             .as_ref()
                             .is_some_and(|p| p.menu_scope.is_none() && p.focus_scope.is_none())
+                        && (!modal_parent_activation
+                            || (context.intent.binding_proof
+                                == context.authority.evidence.binding_proof
+                                && context
+                                    .intent
+                                    .attempt_id
+                                    .as_deref()
+                                    .is_some_and(|attempt| !attempt.is_empty())
+                                && context
+                                    .intent
+                                    .validate_against_observation(&context.authority.evidence)
+                                    .is_ok()
+                                && context.intent.binding_proof.as_ref().is_some_and(|proof| {
+                                    self.window.as_deref().is_some_and(|parent| {
+                                        modal_parent_activation_matches_configured_target(
+                                            proof,
+                                            &self.target,
+                                            parent,
+                                        )
+                                    })
+                                })))
                 }
                 _ => false,
             }
@@ -198,10 +557,83 @@ impl NativeAxBackend {
             && context.intent.binding_proof.as_ref().is_some_and(|p| {
                 p.fingerprint.app_pid == self.target.0
                     && p.fingerprint.app == self.target.1
-                    && self
-                        .window
-                        .as_ref()
-                        .is_none_or(|w| &p.fingerprint.window_id == w)
+                    && if modal {
+                        match (
+                            &p.continuity.scope,
+                            &p.device_context,
+                            p.modal_scope.as_ref(),
+                            self.window.as_deref(),
+                        ) {
+                            (
+                                BindingProofScope::ModalV1 { allowed_scope },
+                                DeviceContextWitness::ModalSheetV1 { context },
+                                Some(stage),
+                                Some(parent),
+                            ) => {
+                                context.sheet.window.window_id == p.fingerprint.window_id
+                                    && context
+                                        .validate_against_scope(allowed_scope, parent, stage)
+                                        .is_ok()
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        self.window
+                            .as_ref()
+                            .is_none_or(|w| &p.fingerprint.window_id == w)
+                    }
+                    && (!modal_parent_activation
+                        || (context.intent.binding_proof
+                            == context.authority.evidence.binding_proof
+                            && context
+                                .intent
+                                .attempt_id
+                                .as_deref()
+                                .is_some_and(|attempt| !attempt.is_empty())
+                            && context
+                                .intent
+                                .validate_against_observation(&context.authority.evidence)
+                                .is_ok()
+                            && context.authority.evidence.binding_proof.as_ref().is_some_and(
+                                |current| {
+                                    self.window.as_deref().is_some_and(|parent| {
+                                        modal_parent_activation_matches_configured_target(
+                                            current,
+                                            &self.target,
+                                            parent,
+                                        )
+                                    }) && matches!(
+                                        &current.device_context,
+                                        DeviceContextWitness::ModalParentActivationV1 { context: modal_context }
+                                            if modal_context.session_epoch == context.authority.evidence.session_epoch
+                                                && modal_context.verified_source_sequence == context.authority.evidence.source_sequence
+                                                && modal_context.verified_observed_ms == context.authority.evidence.observed_ms
+                                    )
+                                },
+                            )))
+                    && (!row_revisit_navigation
+                        || (context.intent.binding_proof
+                            == context.authority.evidence.binding_proof
+                            && context
+                                .intent
+                                .attempt_id
+                                .as_deref()
+                                .is_some_and(|attempt| !attempt.is_empty())
+                            && context
+                                .intent
+                                .validate_against_observation(&context.authority.evidence)
+                                .is_ok()
+                            && self.window.as_deref().is_some_and(|window| {
+                                context.authority.evidence.binding_proof.as_ref().is_some_and(
+                                    |proof| {
+                                        row_revisit_navigation_matches_configured_target(
+                                            proof,
+                                            &self.target,
+                                            window,
+                                        )
+                                    },
+                                )
+                            })))
             })
     }
     fn supported_owned_value(&self, primitive: &Primitive, context: &SubmitContext<'_>) -> bool {
@@ -247,7 +679,7 @@ impl NativeAxBackend {
             && original.receiver.process == registration.process_identity()
     }
     pub fn hit_test(&mut self, request: &HitTestRequest<'_>) -> HitTestOutcome {
-        if self.owned_registration.is_some() {
+        if self.owned_registration.is_some() || self.owned_first_save_bootstrap.is_some() {
             HitTestOutcome::Unresolved
         } else if self.supported(request.primitive, request.context) {
             HitTestOutcome::CheckedDuringSubmit
@@ -256,6 +688,9 @@ impl NativeAxBackend {
         }
     }
     pub fn submit(&mut self, primitive: &Primitive, context: &SubmitContext<'_>) -> SubmitOutcome {
+        if self.owned_first_save_bootstrap.is_some() {
+            return SubmitOutcome::Rejected;
+        }
         if self.owned_registration.is_some() {
             if !self.supported_owned_value(primitive, context) {
                 return SubmitOutcome::Rejected;
@@ -312,6 +747,69 @@ impl NativeAxBackend {
             reply_deadline_ms: context.authority.valid_until_ms.saturating_add(500),
         }
     }
+
+    pub fn submit_owned_first_save(
+        &mut self,
+        primitive: &Primitive,
+        context: &OwnedFirstSaveSubmitContext<'_>,
+    ) -> SubmitOutcome {
+        let Some(bootstrap) = self.owned_first_save_bootstrap.as_deref() else {
+            return SubmitOutcome::Rejected;
+        };
+        if !self.ready()
+            || self.pending.is_some()
+            || self.owned_registration.is_some()
+            || self.target.0 != bootstrap.registration.pid
+            || self.target.1 != bootstrap.registration.bundle_id
+        {
+            return SubmitOutcome::Rejected;
+        }
+        let Ok(authorization) = bootstrap.authorization(context.grant) else {
+            return SubmitOutcome::Rejected;
+        };
+        let request = OwnedFirstSaveExecutionRequest {
+            grant: Box::new(context.grant.clone()),
+            intent: Box::new(context.intent.clone()),
+            acked_stop_seq: context.stop_seq,
+        };
+        if request.validate_for_authorization(&authorization).is_err()
+            || context.intent.binding_proof.is_some()
+            || context.intent.binding_fingerprint.is_some()
+            || context.intent.owned_document_proof.is_some()
+        {
+            return SubmitOutcome::Rejected;
+        }
+        let Some(sequence) = self.sequence.checked_add(1) else {
+            return SubmitOutcome::Rejected;
+        };
+        let Some(guard_revision) = self.guard_revision else {
+            return SubmitOutcome::Rejected;
+        };
+        self.preflight_rejection = None;
+        let Some(guard) = self.guard.as_mut() else {
+            return SubmitOutcome::Rejected;
+        };
+        if let Err(error) = guard.submit_owned_first_save_at_revision(
+            context,
+            primitive,
+            guard_revision,
+            bootstrap,
+        ) {
+            eprintln!("typed first-save submission could not enqueue: {error}");
+            return SubmitOutcome::Rejected;
+        }
+        self.sequence = sequence;
+        self.pending = Some((
+            sequence,
+            context.intent.session_epoch,
+            context.intent.intent_id.clone(),
+        ));
+        SubmitOutcome::Pending {
+            sequence,
+            reply_deadline_ms: context.valid_until_ms.saturating_add(500),
+        }
+    }
+
     pub fn poll_completion(&mut self) -> Option<SubmitCompletion> {
         let (sequence, session_epoch, intent_id) = self.pending.as_ref()?.clone();
         let polled = self

@@ -7,17 +7,61 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { fixtureTaskIds, textEditTaskIds } from './business-results.mjs';
-import { assignTaskVariants, canonicalSha256, sha256 } from './task-profiles.mjs';
+import {
+  buildTaskProfileBundle,
+  canonicalSha256,
+  projectTaskRequestForModel,
+  sha256,
+  stableJson,
+} from './task-profiles.mjs';
 import { runBusinessSuite, selectSuiteIdentities, validateFrozenSuiteFiles } from './run-business-suite.mjs';
 
 const fixtureApp = { name: 'Interaction Fixture', bundle_id: 'com.lingxi.computer-user.mvp-fixture', version: '1.0.0' };
 const textEditApp = { name: 'TextEdit', bundle_id: 'com.apple.TextEdit', version: '2.0.0' };
 const nodeExecutablePath = realpathSync(process.execPath);
 const nodeExecutableSha256 = sha256(readFileSync(nodeExecutablePath));
+const syntheticProgramSha256 = sha256(Buffer.from('synthetic program artifact 6\n'));
 
-function createProfileFiles(root) {
+function createProfileFiles(root, { emptyKnowledge = false } = {}) {
   const textEditOutputDirectory = join(root, 'textedit-output');
+  const assetRoot = join(root, 'assets');
+  mkdirSync(assetRoot, { mode: 0o700 });
+  const assetNames = ['app', 'textedit_app', 'model', 'graph', 'preprocess', 'program', 'knowledge'];
+  const model = {
+    descriptor_version: 2,
+    kind: 'remote',
+    provider_profile: 'openai-chatgpt',
+    model_id: 'gpt-6-luna',
+    provider_revision: null,
+  };
+  const coldStartEvidence = {
+    version: 1,
+    kind: 'cold_start_knowledge_evidence',
+    phase: 'before_root_admission',
+    host_memory: {
+      default_release: null,
+      default_release_source: 'none',
+      default_release_key_state: 'absent',
+      published_release_count: 0,
+      release_member_count: 0,
+      root_release_pin_count: 0,
+      quarantine_count: 0,
+      root_count: 0,
+      quarantine_sequence: 0,
+    },
+    workflow_catalog: { schema_version: 3, draft_count: 3, published_version_count: 0 },
+    task_workflows_empty: true,
+    root_knowledge: null,
+    cold_start_eligible: true,
+  };
+  const artifactAssets = Object.fromEntries(assetNames.map((name, index) => {
+    const relativePath = `${name}.bin`;
+    const bytes = name === 'model' ? Buffer.from(stableJson(model))
+      : name === 'knowledge' && emptyKnowledge ? Buffer.from(stableJson(coldStartEvidence))
+        : Buffer.from(`synthetic ${name} artifact ${index + 1}\n`);
+    writeFileSync(join(assetRoot, relativePath), bytes, { mode: 0o600 });
+    return [name, { relative_path: relativePath, sha256: sha256(bytes), max_bytes: bytes.length }];
+  }));
   const environment = {
     version: 1,
     os: { name: 'macOS', build: '24A100' },
@@ -26,75 +70,28 @@ function createProfileFiles(root) {
     hardware: { model: 'Apple M2 Max', architecture: 'arm64', memory_gib: 64 },
     app: fixtureApp,
     textedit_app: textEditApp,
-    model: { name: 'Laya local', version: 'release-1' },
+    model,
     graph: { release: 'graph-1' },
     preprocess: { release: 'preprocess-1' },
     program: { release: 'program-1' },
-    knowledge: { release: 'generic-interaction-1', task_workflows_included: false },
-    artifact_hashes: Object.fromEntries(['app', 'textedit_app', 'model', 'graph', 'preprocess', 'program', 'knowledge']
-      .map((name, index) => [name, String(index + 1).repeat(64)])),
+    knowledge: { release: emptyKnowledge ? null : 'generic-interaction-1', task_workflows_included: false },
+    asset_root: assetRoot,
+    artifact_assets: artifactAssets,
   };
-  const records = [
-    ...fixtureTaskIds.flatMap((task_id, taskIndex) => [1, 2, 3, 4, 5].map(seed => ({
-      suite: 'fixture', task_id, seed,
-      task_request: {
-        objective: `Perform ${task_id} seed ${seed}.`,
-        allowed_scope: { application: fixtureApp.name, targets: [{ control: task_id }], no_unrelated_controls: true },
-        initial_state: { application: fixtureApp, variant: assignTaskVariants(taskIndex, seed) },
-      },
-    }))),
-    ...textEditTaskIds.map(task_id => ({
-      suite: 'textedit', task_id, seed: 1,
-      task_request: {
-        objective: `Save requested TextEdit file ${task_id}.`,
-        allowed_scope: {
-          application: 'TextEdit', output_directory: textEditOutputDirectory,
-          file_name: `cu-mvp-${task_id.toLowerCase()}.txt`, document_format: 'plain_text',
-          operations: ['write_requested_contents', 'save', 'close', 'reopen_and_read_back'], no_other_files: true,
-        },
-        initial_state: {
-          application: textEditApp,
-          variant: { language: 'en-US', theme: 'light', layout: 'compact' },
-          output_directory: textEditOutputDirectory,
-          file_name: `cu-mvp-${task_id.toLowerCase()}.txt`,
-          document_format: 'plain_text',
-          file_state: Number(task_id.slice(-2)) >= 11 ? 'existing_disposable_test_file' : 'target_file_absent',
-          document_state: Number(task_id.slice(-2)) >= 11 ? 'existing_file_open' : 'new_untitled_document',
-          initial_contents: Number(task_id.slice(-2)) >= 11 ? `Disposable initial fixture content for ${task_id}.\n` : null,
-          save_dialog_variant: Number(task_id.slice(-2)) >= 11 ? 'existing_file_overwrite_confirmation' : 'first_save_native_dialog',
-        },
-      },
-    })),
-  ];
-  const requests = { format_version: 1, task_profile_version: 1, records };
-  const truths = {
-    format_version: 1,
-    task_profile_version: 1,
-    audience: 'independent_evaluator_only',
-    not_for_online_model: true,
-    records: records.map(({ suite, task_id, seed }) => ({ suite, task_id, seed, evaluator_truth: { expected_case: `${suite}/${task_id}/${seed}` } })),
-  };
-  const requestBytes = Buffer.from(JSON.stringify(requests));
-  const truthBytes = Buffer.from(JSON.stringify(truths));
-  const freezeBase = {
-    format_version: 1,
-    task_profile_version: 1,
-    plan_only: true,
-    execution_started: false,
-    business_results: 'not_run',
-    environment,
-    environment_sha256: canonicalSha256(environment),
-    denominators: { fixture_tasks: 20, fixture_seeds_per_task: 5, fixture_runs: 100, textedit_runs: 20, total_records: 120 },
-    export_hashes: { online_requests_sha256: sha256(requestBytes), evaluator_truth_sha256: sha256(truthBytes) },
-  };
-  const freeze = { ...freezeBase, freeze_content_sha256: canonicalSha256(freezeBase) };
+  const bundle = buildTaskProfileBundle({ environment, taskOutputDirectory: textEditOutputDirectory });
   const requestFile = join(root, 'task-requests.json');
   const truthFile = join(root, 'evaluator-truth.json');
   const freezeFile = join(root, 'task-profile-freeze.json');
-  writeFileSync(requestFile, requestBytes, { mode: 0o600 });
-  writeFileSync(truthFile, truthBytes, { mode: 0o600 });
-  writeFileSync(freezeFile, JSON.stringify(freeze), { mode: 0o600 });
-  return { requestFile, truthFile, freezeFile, records, truths };
+  writeFileSync(requestFile, bundle.files['task-requests.json'], { mode: 0o600 });
+  writeFileSync(truthFile, bundle.files['evaluator-truth.json'], { mode: 0o600 });
+  writeFileSync(freezeFile, bundle.files['task-profile-freeze.json'], { mode: 0o600 });
+  return {
+    requestFile,
+    truthFile,
+    freezeFile,
+    records: bundle.onlineRequests.records,
+    truths: bundle.evaluatorTruth.records,
+  };
 }
 
 function temporaryRoot(t) {
@@ -137,7 +134,7 @@ function writeCommandManifest(root, kind, entryPath, launchArgvPrefix = [realpat
   const content = {
     version: 1,
     kind,
-    frozen_product_decision_program_sha256: kind === 'driver' ? '6'.repeat(64) : null,
+    frozen_product_decision_program_sha256: kind === 'driver' ? syntheticProgramSha256 : null,
     launch_executable_sha256: nodeExecutableSha256,
     launch_argv_prefix: launchArgvPrefix,
     declared_artifacts: [{ role: 'entry', path: realpathSync(entryPath), sha256: sha256(readFileSync(entryPath)) }],
@@ -154,15 +151,27 @@ import { join } from 'node:path';
 const value = key => { const index = process.argv.indexOf(key); if (index < 0) throw new Error('missing ' + key); return process.argv[index + 1]; };
 if (process.argv.some(arg => /truth-file|evaluator-truth|oracle-file|task-requests\.json|task-profile-freeze\.json/i.test(arg))) throw new Error('truth or aggregate export leaked to driver');
 if (process.env.EVALUATOR_TRUTH_FILE || process.env.OPENAI_API_KEY) throw new Error('sensitive environment leaked to driver');
+const identity = { suite: value('--suite'), task_id: value('--task-id'), seed: Number(value('--seed')) };
 const request = JSON.parse(readFileSync(value('--request'), 'utf8'));
-if (Object.keys(request).sort().join(',') !== 'allowed_scope,objective') throw new Error('model request included reset or evaluator data');
+const rowTask = identity.suite === 'fixture'
+  && (identity.task_id === 'LIST-01' || identity.task_id === 'LIST-02' || identity.task_id === 'LIST-03');
+const rowEditTask = identity.suite === 'fixture' && identity.task_id === 'LIST-04';
+const modalTask = identity.suite === 'fixture' && /^MODAL-0[1-3]$/.test(identity.task_id);
+const requestKeys = Object.keys(request).sort().join(',');
+if (requestKeys !== (rowTask ? 'allowed_row_scope,objective'
+  : rowEditTask ? 'allowed_row_edit_scope,objective'
+    : modalTask ? 'allowed_modal_scope,objective' : 'allowed_scope,objective')) throw new Error('model request included reset or evaluator data');
+if (rowTask && (!request.allowed_row_scope || request.allowed_row_scope.no_unrelated_rows !== true)) throw new Error('typed row scope is missing');
+if (rowEditTask && (!request.allowed_row_edit_scope || request.allowed_row_edit_scope.no_unrelated_rows !== true
+  || request.allowed_row_edit_scope.no_unrelated_controls !== true)) throw new Error('typed row-edit scope is missing');
+if (modalTask && (!request.allowed_modal_scope || request.allowed_modal_scope.no_unrelated_controls !== true
+  || !['dismiss_notice', 'set_reminder_category', 'keep_preferences'].includes(request.allowed_modal_scope.kind))) throw new Error('typed modal scope is missing');
 const reset = JSON.parse(readFileSync(value('--launcher-reset-file'), 'utf8'));
 if (!reset.initial_state || !reset.task_id) throw new Error('separate reset input missing');
 const runDir = value('--output-dir');
 mkdirSync(join(runDir, 'evidence'), { mode: 0o700 });
 const evidence = Buffer.from(JSON.stringify({ diagnostic: true }));
 writeFileSync(join(runDir, 'evidence', 'final.json'), evidence, { flag: 'wx', mode: 0o600 });
-const identity = { suite: value('--suite'), task_id: value('--task-id'), seed: Number(value('--seed')) };
 const receipt = {
   version: 1, ...identity, root_id: 'diagnostic-root', admission: { accepted: true, rejection_reason: null },
   status: 'unknown', system_reported_completed: false, cold_start: true,
@@ -190,17 +199,41 @@ if (process.argv.includes('--leave-group-child') && identity.task_id === 'SET-01
 
 const fakeEvaluatorSource = String.raw`
 import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 const value = key => { const index = process.argv.indexOf(key); if (index < 0) throw new Error('missing ' + key); return process.argv[index + 1]; };
 const phase = JSON.parse(readFileSync(value('--driver-phase-complete-file'), 'utf8'));
-if (phase.all_driver_children_terminated !== true || phase.all_owned_resources_cleanup_self_reported_clean !== true || phase.all_group_cleanup_probes_passed !== true || phase.coordinator_scope_cleanup_probe_complete !== true || phase.product_owned_resource_coverage_verified !== false || phase.driver_declared_command_artifact_set_matches_hashes_after_phase !== true || phase.evaluator_declared_command_artifact_set_matches_hashes_before_truth_load !== true || phase.driver_child_count !== 20) throw new Error('evaluator started before the full driver phase ended');
+if (phase.all_driver_children_terminated !== true || phase.all_owned_resources_cleanup_self_reported_clean !== true || phase.all_group_cleanup_probes_passed !== true || phase.coordinator_scope_cleanup_probe_complete !== true || phase.product_owned_resource_coverage_verified !== false || phase.driver_declared_command_artifact_set_matches_hashes_after_phase !== true || phase.evaluator_declared_command_artifact_set_matches_hashes_before_truth_load !== true || phase.driver_child_count !== phase.selected_identity_count) throw new Error('evaluator started before the full driver phase ended');
 const truth = JSON.parse(readFileSync(value('--truth-file'), 'utf8'));
 const input = JSON.parse(readFileSync(value('--evaluation-input-file'), 'utf8'));
-if (truth.task_id !== value('--task-id') || input.task_id !== truth.task_id) throw new Error('evaluator identity mismatch');
+const suite = value('--suite');
+const taskId = value('--task-id');
+if (truth.task_id !== taskId || input.task_id !== truth.task_id) throw new Error('evaluator identity mismatch');
+const documentOutputIndex = process.argv.indexOf('--document-output-directory');
+let documentOutputEvidence = 'document-output-directory:absent';
+if (suite === 'textedit') {
+  if (documentOutputIndex < 0) throw new Error('TextEdit document output directory is missing');
+  const documentOutputDirectory = process.argv[documentOutputIndex + 1];
+  const reset = JSON.parse(readFileSync(join(value('--run-directory'), 'launcher-reset.json'), 'utf8'));
+  if (documentOutputDirectory !== reset.initial_state.output_directory) throw new Error('pinned TextEdit output directory differs from the frozen reset');
+  documentOutputEvidence = 'document-output-directory:' + documentOutputDirectory;
+} else if (documentOutputIndex >= 0) {
+  throw new Error('fixture evaluator received a TextEdit document output directory');
+}
+const baseline = input.model_baseline;
+const callEvidence = input.model_call_evidence;
+if (!baseline || !callEvidence || !Array.isArray(callEvidence.calls)) throw new Error('frozen model evidence boundary is missing');
+if (baseline.descriptor?.descriptor_version === 2) {
+  const expectedProvider = 'open_ai_compatible:' + baseline.descriptor.provider_profile;
+  if (baseline.model_revision_unpinned !== (baseline.descriptor.provider_revision === null)
+      || !callEvidence.calls.every(call => call.provider === expectedProvider && call.model === baseline.descriptor.model_id)) {
+    throw new Error('receipt call models differ from the frozen remote profile');
+  }
+}
 const result = {
   version: 1, suite: value('--suite'), task_id: value('--task-id'), seed: Number(value('--seed')),
   verdict: 'unknown', evidence_validity: 'unknown',
   auditors: { independent_truth: 'unknown', trace: 'unknown', current_ui: 'unknown', scope: 'unknown', stop_cleanup: 'unknown' },
-  reason_codes: ['synthetic_child_test_only'],
+  reason_codes: ['synthetic_child_test_only', documentOutputEvidence],
 };
 writeFileSync(value('--result-file'), JSON.stringify(result), { flag: 'wx', mode: 0o600 });
 `;
@@ -227,7 +260,7 @@ const receipt = {
   evidence_refs: [{ path: 'evidence/final.json', sha256: createHash('sha256').update(evidence).digest('hex'), bytes: evidence.length }],
   model_call_attribution: first
     ? { admitted_remote_call_rows: 1, actual_network_requests: 1, calls: [{ scope: 's1_decision', root_id: 'diagnostic-root', request_id: null, decision_id: 'decision-1', generation: 1,
-      provider: 'test-provider', model: 'test-model', provider_response_id: 'call-1', started_ms: 0, finished_ms: 1, outcome: 'proposal',
+      provider: 'open_ai_compatible:openai-chatgpt', model: 'gpt-6-luna', provider_response_id: 'call-1', started_ms: 0, finished_ms: 1, outcome: 'proposal',
       usage: { input_tokens: null, output_tokens: null, cost_micros: null }, cost_usd: 0 }] }
     : { admitted_remote_call_rows: 0, actual_network_requests: null, calls: [] },
   stop_cleanup: first
@@ -246,10 +279,61 @@ test('frozen inputs require exact full identities and diagnostic selection canno
   const files = createProfileFiles(root);
   const validated = validateFrozenSuiteFiles(files);
   assert.equal(validated.expected.length, 120);
+  assert.equal(validated.freeze.model_revision_unpinned, true);
+  assert.deepEqual(validated.freeze.environment.model, {
+    descriptor_version: 2, kind: 'remote', provider_profile: 'openai-chatgpt', model_id: 'gpt-6-luna', provider_revision: null,
+  });
   const subset = selectSuiteIdentities(validated.expected, 'm3-fixture-diagnostic', 1);
   assert.equal(subset.length, 20);
   assert.ok(subset.every(identity => identity.suite === 'fixture' && identity.seed === 1));
   assert.throws(() => selectSuiteIdentities(validated.expected, 'm3-fixture-diagnostic', 6), /diagnostic seed/);
+});
+
+test('coordinator accepts an absent knowledge release only with the frozen cold-start evidence hash', t => {
+  const root = temporaryRoot(t);
+  const files = createProfileFiles(root, { emptyKnowledge: true });
+  const validated = validateFrozenSuiteFiles(files);
+  assert.equal(validated.freeze.environment.knowledge.release, null);
+  assert.match(validated.freeze.environment.artifact_hashes.knowledge, /^[a-f0-9]{64}$/);
+
+  const freeze = JSON.parse(readFileSync(files.freezeFile, 'utf8'));
+  delete freeze.environment.artifact_hashes.knowledge;
+  freeze.environment_sha256 = canonicalSha256(freeze.environment);
+  const { freeze_content_sha256: _oldHash, ...base } = freeze;
+  freeze.freeze_content_sha256 = canonicalSha256(base);
+  writeFileSync(files.freezeFile, stableJson(freeze), { mode: 0o600 });
+  assert.throws(() => validateFrozenSuiteFiles(files), /absent knowledge release requires a hash/);
+});
+
+test('LIST synthetic exports retain canonical typed row scopes without oracle data or cross-seed reuse', t => {
+  const root = temporaryRoot(t);
+  const files = createProfileFiles(root);
+  validateFrozenSuiteFiles(files);
+
+  for (const taskId of ['LIST-01', 'LIST-02', 'LIST-03']) {
+    for (const record of files.records.filter(item => item.suite === 'fixture' && item.task_id === taskId)) {
+      const projection = projectTaskRequestForModel(record);
+      assert.deepEqual(Object.keys(projection).sort(), ['allowed_row_scope', 'objective']);
+      assert.equal(projection.allowed_row_scope.no_unrelated_rows, true);
+      assert.doesNotMatch(JSON.stringify(projection), /initial_state|evaluator_truth|expected_case|same_named_rows|unchanged_other_row/);
+      const wrongSeed = record.seed % 2
+        ? (record.seed === 5 ? 4 : record.seed + 1)
+        : record.seed - 1;
+      assert.throws(() => projectTaskRequestForModel({ ...record, seed: wrongSeed }), /seed|row label|row owner|row status/,
+        `${taskId} public scope from seed ${record.seed} must not project as seed ${wrongSeed}`);
+    }
+  }
+});
+
+test('coordinator rejects a remote revision flag that was not derived from the frozen descriptor', t => {
+  const root = temporaryRoot(t);
+  const files = createProfileFiles(root);
+  const freeze = JSON.parse(readFileSync(files.freezeFile, 'utf8'));
+  freeze.model_revision_unpinned = false;
+  const { freeze_content_sha256: _previousHash, ...base } = freeze;
+  freeze.freeze_content_sha256 = canonicalSha256(base);
+  writeFileSync(files.freezeFile, stableJson(freeze), { mode: 0o600 });
+  assert.throws(() => validateFrozenSuiteFiles(files), /model revision flag differs from the frozen descriptor/);
 });
 
 test('invalid preflight leaves an existing output untouched', async t => {
@@ -370,6 +454,61 @@ test('a changed driver command artifact stops the suite before truth staging or 
   assert.equal(result.business_gate_passed, false);
 });
 
+test('TextEdit evaluator receives only the coordinator-pinned output directory after the full driver phase', async t => {
+  const root = temporaryRoot(t);
+  const files = createProfileFiles(root);
+  const driverScript = writeScript(join(root, 'textedit-output-driver.mjs'), fakeDriverSource);
+  const evaluatorScript = writeScript(join(root, 'textedit-output-evaluator.mjs'), fakeEvaluatorSource);
+  const outDirectory = join(root, 'textedit-output-pinning');
+  const result = await runBusinessSuite({
+    ...files,
+    outDirectory,
+    driverPath: realpathSync(process.execPath),
+    driverCommandManifest: writeCommandManifest(root, 'driver', driverScript),
+    driverArgs: [driverScript],
+    evaluatorPath: realpathSync(process.execPath),
+    evaluatorCommandManifest: writeCommandManifest(root, 'evaluator', evaluatorScript),
+    evaluatorArgs: [evaluatorScript],
+    scope: 'm5-full',
+    timeoutMs: 15_000,
+  });
+
+  assert.equal(result.driver_phase.selected_identity_count, 120);
+  assert.equal(result.driver_phase.driver_child_count, 120);
+  assert.equal(result.driver_phase.all_driver_children_terminated, true);
+  assert.equal(result.acceptance_boundary.independent_truth_loaded_after_all_driver_children_exited, true);
+  const textEditRuns = result.runs.filter(run => run.identity.suite === 'textedit');
+  assert.equal(textEditRuns.length, 20);
+  for (const run of textEditRuns) {
+    assert.equal(run.evaluator.status, 'completed', run.identity.task_id);
+    const reset = JSON.parse(readFileSync(join(outDirectory, 'runs', `textedit-${run.identity.task_id.toLowerCase()}-1`, 'launcher-reset.json'), 'utf8'));
+    assert.ok(run.evaluator.result.reason_codes.includes(`document-output-directory:${reset.initial_state.output_directory}`),
+      `${run.identity.task_id} did not receive the exact coordinator-frozen document directory`);
+  }
+  assert.equal(result.business_gate_passed, false);
+});
+
+test('caller cannot duplicate or override the coordinator-pinned TextEdit output directory option', async t => {
+  const root = temporaryRoot(t);
+  const files = createProfileFiles(root);
+  const driverScript = writeScript(join(root, 'unused-textedit-driver.mjs'), 'process.exit(0);\n');
+  const evaluatorScript = writeScript(join(root, 'unused-textedit-evaluator.mjs'), 'process.exit(0);\n');
+  const override = join(root, 'untrusted-textedit-output');
+  const evaluatorArgs = [evaluatorScript, '--document-output-directory', override];
+  const outDirectory = join(root, 'textedit-override-output');
+  await assert.rejects(runBusinessSuite({
+    ...files,
+    outDirectory,
+    driverPath: realpathSync(process.execPath),
+    driverCommandManifest: writeCommandManifest(root, 'driver', driverScript),
+    driverArgs: [driverScript],
+    evaluatorPath: realpathSync(process.execPath),
+    evaluatorCommandManifest: writeCommandManifest(root, 'evaluator', evaluatorScript, evaluatorArgs),
+    evaluatorArgs,
+  }), /contains a reserved data route/);
+  assert.equal(existsSync(outDirectory), false);
+});
+
 test('M3 diagnostic uses one seed per fixture, runs all drivers before truth evaluation, and stays ineligible', async t => {
   const root = temporaryRoot(t);
   const files = createProfileFiles(root);
@@ -424,7 +563,16 @@ test('M3 diagnostic uses one seed per fixture, runs all drivers before truth eva
   assert.equal(result.acceptance_boundary.product_owned_resource_coverage_verified, false);
   assert.equal(result.acceptance_boundary.product_owned_resource_coverage_status, 'unknown');
   assert.equal(result.acceptance_boundary.runner_direct_truth_routing_to_statecore_s1_harness_knowledge, false);
-  assert.equal(result.source_pins.frozen_product_decision_program_sha256, '6'.repeat(64));
+  assert.deepEqual(result.model_provenance.descriptor, {
+    descriptor_version: 2, kind: 'remote', provider_profile: 'openai-chatgpt', model_id: 'gpt-6-luna', provider_revision: null,
+  });
+  assert.equal(result.model_provenance.model_revision_unpinned, true);
+  assert.deepEqual(result.model_provenance.call_model_evidence[0].model_calls, []);
+  assert.equal(result.model_provenance.call_model_evidence[0].actual_network_requests, null);
+  const suiteStart = JSON.parse(readFileSync(join(root, 'diagnostic-output', 'suite-start.json'), 'utf8'));
+  assert.deepEqual(suiteStart.model_descriptor, result.model_provenance.descriptor);
+  assert.equal(suiteStart.model_revision_unpinned, true);
+  assert.equal(result.source_pins.frozen_product_decision_program_sha256, syntheticProgramSha256);
   assert.notEqual(result.source_pins.driver_declared_command_artifact_set.declared_artifact_set[0].sha256,
     result.source_pins.frozen_product_decision_program_sha256);
   assert.equal(result.source_pins.driver_declared_command_artifact_set.declared_artifact_set_matches_hashes, true);
@@ -439,9 +587,48 @@ test('M3 diagnostic uses one seed per fixture, runs all drivers before truth eva
   assert.equal(firstRun.evaluator.status, 'completed');
   const driverRequest = JSON.parse(readFileSync(join(root, 'diagnostic-output', 'runs', 'fixture-set-01-1', 'request.json'), 'utf8'));
   assert.deepEqual(Object.keys(driverRequest).sort(), ['allowed_scope', 'objective']);
+  for (const taskId of ['LIST-01', 'LIST-02', 'LIST-03']) {
+    const rowRecord = files.records.find(record => record.suite === 'fixture' && record.task_id === taskId && record.seed === 1);
+    const observedRowRequest = JSON.parse(readFileSync(join(root, 'diagnostic-output', 'runs', `fixture-${taskId.toLowerCase()}-1`, 'request.json'), 'utf8'));
+    assert.deepEqual(observedRowRequest, projectTaskRequestForModel(rowRecord));
+    assert.deepEqual(Object.keys(observedRowRequest).sort(), ['allowed_row_scope', 'objective']);
+    assert.doesNotMatch(JSON.stringify(observedRowRequest), /initial_state|evaluator_truth|expected_case/);
+  }
   const reset = JSON.parse(readFileSync(join(root, 'diagnostic-output', 'runs', 'fixture-set-01-1', 'launcher-reset.json'), 'utf8'));
   assert.ok(reset.initial_state);
   assert.equal('evaluator_truth' in reset, false);
+});
+
+test('remote call rows that mismatch the frozen provider/model stop before evaluation and truth staging', async t => {
+  const root = temporaryRoot(t);
+  const files = createProfileFiles(root);
+  const mismatchedDriver = writeScript(join(root, 'mismatched-model-driver.mjs'),
+    cleanupGateDriverSource.replace('open_ai_compatible:openai-chatgpt', 'open_ai_compatible:other-profile'));
+  const evaluatorScript = writeScript(join(root, 'must-not-evaluate-model-mismatch.mjs'), fakeEvaluatorSource);
+  const outDirectory = join(root, 'model-mismatch-output');
+  const result = await runBusinessSuite({
+    ...files,
+    outDirectory,
+    driverPath: realpathSync(process.execPath),
+    driverCommandManifest: writeCommandManifest(root, 'driver', mismatchedDriver),
+    driverArgs: [mismatchedDriver],
+    evaluatorPath: realpathSync(process.execPath),
+    evaluatorCommandManifest: writeCommandManifest(root, 'evaluator', evaluatorScript),
+    evaluatorArgs: [evaluatorScript],
+    scope: 'm3-fixture-diagnostic',
+    diagnosticSeed: 1,
+    timeoutMs: 10_000,
+  });
+
+  assert.equal(result.executed_driver_count, 1);
+  assert.equal(result.runs[0].status, 'MODEL_CALL_PROFILE_MISMATCH');
+  assert.equal(result.runs[0].evaluator.status, 'not_run');
+  assert.equal(result.driver_phase.stopped_reason,
+    'validated Host model-call rows differ from the frozen remote provider profile or model ID');
+  assert.equal(result.acceptance_boundary.independent_truth_loaded_after_all_driver_children_exited, false);
+  assert.deepEqual(readdirSync(join(outDirectory, 'evaluation')), []);
+  assert.equal(result.unrun.pending_identities.length, 19);
+  assert.equal(result.business_gate_passed, false);
 });
 
 test('a descendant left in the coordinator process group blocks the next task and truth phase', async t => {
@@ -553,6 +740,13 @@ test('truth stays quarantined when an exited driver has unknown owned-resource c
   assert.equal(result.driver_phase.all_owned_resources_cleanup_self_reported_clean, false);
   assert.equal(result.runs[1].driver_process.exit_confirmed, true);
   assert.equal(result.runs[1].driver_process.timed_out, false);
+  assert.deepEqual(result.model_provenance.call_model_evidence[0].model_calls, [{
+    scope: 's1_decision', provider: 'open_ai_compatible:openai-chatgpt', model: 'gpt-6-luna', outcome: 'proposal',
+  }]);
+  assert.equal(result.model_provenance.call_model_evidence[0].actual_network_requests, 1);
+  assert.deepEqual(result.model_provenance.call_model_evidence[1].model_calls, []);
+  assert.equal(result.model_provenance.call_model_evidence[1].actual_network_requests, null,
+    'no receipt rows do not imply zero provider requests');
   assert.equal(result.runs[0].evaluator.status, 'not_run');
   assert.equal(result.runs[1].evaluator.status, 'not_run');
   assert.equal(result.acceptance_boundary.independent_truth_loaded_after_all_driver_children_exited, false);

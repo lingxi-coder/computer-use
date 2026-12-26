@@ -15,7 +15,7 @@ struct MenuDrawingWindow: Encodable, Sendable, Equatable {
     let frame: Rect
 }
 
-enum MenuAnchorContinuity: String, Encodable, Sendable { case directRead = "direct_read", observedLifetime = "observed_lifetime" }
+enum MenuAnchorContinuity: String, Encodable, Sendable, Equatable { case directRead = "direct_read", observedLifetime = "observed_lifetime" }
 
 /// Same field projection and root-first ancestry as Rust instance_fingerprint.
 /// The digest is still calculated by the Rust contracts from this typed value.
@@ -30,7 +30,7 @@ struct MenuFingerprint: Encodable, Sendable, Equatable {
     let label: String
     let sibling_index: UInt32
     let frame: [Int64]
-    let scroll_container: String? = nil
+    let scroll_container: String?
 }
 
 struct MenuOpenerAnchor: Encodable, Sendable {
@@ -62,7 +62,8 @@ func menuNormalizeLabel(_ text: String) -> String {
     text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").lowercased()
 }
 
-func menuFingerprint(object: UiObject, structure: Structure) -> MenuFingerprint? {
+func menuFingerprint(object: UiObject, structure: Structure,
+                     scrollContainer: String? = nil) -> MenuFingerprint? {
     var ancestors: [String] = []
     var seen = Set<String>()
     var cursor = object.parent
@@ -79,7 +80,8 @@ func menuFingerprint(object: UiObject, structure: Structure) -> MenuFingerprint?
     return MenuFingerprint(app: structure.app.bundle_id, app_pid: structure.app.pid, window_id: object.window_id,
         ancestor_roles: ancestors.reversed(), group: object.group.map(menuNormalizeLabel), role: object.role,
         subrole: object.subrole, label: menuNormalizeLabel(object.title ?? object.description ?? ""),
-        sibling_index: UInt32(index), frame: frame.map { Int64($0.rounded()) })
+        sibling_index: UInt32(index), frame: frame.map { Int64($0.rounded()) },
+        scroll_container: scrollContainer)
 }
 
 /// Only trusted, previously registered fixed PID/window policy enables this

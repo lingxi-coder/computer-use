@@ -1,5 +1,5 @@
 use interaction_contracts::desktop::browser::{
-    BrowserPageProfile, BrowserSourceControl, BrowserSourceInvalidation,
+    BrowserPageProfile, BrowserSourceControl, BrowserSourceInvalidation, BrowserTargetBinding,
 };
 use interaction_contracts::desktop::browser_execution::BrowserExecutionObservation;
 use interaction_contracts::desktop::device::SourceFreshness;
@@ -41,10 +41,17 @@ impl Engine {
             .unwrap_or(BrowserPageProfile::FixtureBackgroundOption);
         let target = SemanticTargetRef::new(profile.semantic_target())
             .map_err(|_| BrowserPageAdmissionError::Rejected)?;
-        self.browser_read_binding_ref = self
-            .state
-            .browser_checkbox_binding(target, profile.label(), self.now_ms, 2_000)
-            .map(|binding| binding.binding_ref);
+        self.browser_read_binding_ref = match profile {
+            BrowserPageProfile::FixtureBackgroundOption => {
+                self.state
+                    .browser_checkbox_binding(target, profile.label(), self.now_ms, 2_000)
+            }
+            BrowserPageProfile::FixtureTextInput => {
+                self.state
+                    .browser_text_input_binding(target, profile.label(), self.now_ms, 2_000)
+            }
+        }
+        .map(|binding| binding.binding_ref);
         Ok(())
     }
 
@@ -131,9 +138,18 @@ impl Engine {
             return None;
         }
         let target = SemanticTargetRef::new(profile.semantic_target()).ok()?;
-        let binding =
-            self.state
-                .browser_checkbox_binding(target, profile.label(), self.now_ms, 2_000)?;
+        let binding = match profile {
+            BrowserPageProfile::FixtureBackgroundOption => {
+                self.state
+                    .browser_checkbox_binding(target, profile.label(), self.now_ms, 2_000)?
+            }
+            BrowserPageProfile::FixtureTextInput => self.state.browser_text_input_binding(
+                target,
+                profile.label(),
+                self.now_ms,
+                2_000,
+            )?,
+        };
         let valid_until_ms = latest.snapshot.observed_ms.checked_add(2_000)?;
         let observation = BrowserExecutionObservation {
             observation_id: latest.snapshot.snapshot_id.clone(),
@@ -192,12 +208,39 @@ impl Engine {
             && latest.snapshot.read_finished_ms <= self.now_ms
             && self.now_ms.saturating_sub(latest.snapshot.observed_ms) < 2_000
             && binding.semantic_target.as_str() == profile.semantic_target()
-            && binding.proof.snapshot_id == latest.snapshot.snapshot_id
-            && binding.proof.role == profile.role()
-            && binding.proof.name == profile.label()
-            && binding.proof.disabled
+            && binding.proof.snapshot_id() == latest.snapshot.snapshot_id
+            && binding.proof.role() == profile.role()
+            && binding.proof.name() == profile.label()
+            && BrowserTargetBinding::profile_binding(profile, &binding.proof)
+            && binding.proof.disabled()
                 == interaction_contracts::desktop::browser::BrowserObservedBool::False
             && binding.proof.validate().is_ok()
+    }
+
+    /// Recovery evidence is accepted only from the exact page scope captured
+    /// when this fixed-profile Root was first admitted, and only when the
+    /// complete read started after the explicit Resume boundary.
+    pub(super) fn browser_revalidation_source_ready(&self, floor_ms: u64) -> bool {
+        let Some(run) = self.run.as_ref() else {
+            return false;
+        };
+        let Some(original_scope) = run.original_browser_scope.as_ref() else {
+            return false;
+        };
+        let Some(scope) = self.state.browser_scope() else {
+            return false;
+        };
+        let Some(latest) = self.state.browser_latest() else {
+            return false;
+        };
+        original_scope == scope
+            && latest.scope_id == original_scope.scope_id
+            && latest.generation == original_scope.generation
+            && latest.snapshot.context == original_scope.context
+            && latest.snapshot.clock_domain == original_scope.clock_domain
+            && latest.snapshot.observed_ms > floor_ms
+            && latest.snapshot.validate().is_ok()
+            && self.browser_goal_evidence_usable()
     }
 
     pub(super) fn browser_observation_view(&self) -> Option<BrowserObservationView> {
@@ -222,8 +265,14 @@ impl Engine {
             read_finished_ms: snapshot.read_finished_ms,
             target_context_hash: snapshot.target_context_hash.clone(),
             node_count: snapshot.nodes.len() as u64,
-            readonly_binding_ref: binding.as_ref().map(|binding| binding.binding_ref.clone()),
-            readonly_checked: binding.as_ref().map(|binding| binding.proof.checked),
+            readonly_binding_ref: binding.as_ref().and_then(|binding| match &binding.proof {
+                BrowserTargetBinding::Checkbox(_) => Some(binding.binding_ref.clone()),
+                BrowserTargetBinding::TextInput(_) => None,
+            }),
+            readonly_checked: binding.as_ref().and_then(|binding| match &binding.proof {
+                BrowserTargetBinding::Checkbox(proof) => Some(proof.checked),
+                BrowserTargetBinding::TextInput(_) => None,
+            }),
         };
         view.validate().ok()?;
         Some(view)

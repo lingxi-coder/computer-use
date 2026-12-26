@@ -20,6 +20,7 @@ pub fn command_message(command: DeviceCommand) -> Message {
         DeviceCommand::Observe(observation) => Message::Observation(observation),
         DeviceCommand::GrantPermit(request) => Message::GrantPermit(request),
         DeviceCommand::Submit(request) => Message::SubmitIntent(request),
+        DeviceCommand::OwnedFirstSave(request) => Message::OwnedFirstSaveExecute(request),
         DeviceCommand::Revoke(request) => Message::RevokeExecution(request),
         DeviceCommand::QueryReceipt(query) => Message::QueryReceipt(query),
         DeviceCommand::UpdateDependency(update) => Message::DependencyUpdate(update),
@@ -119,6 +120,7 @@ pub fn source_input(message: Message) -> Option<Input> {
     match message {
         Message::StructureSnapshot(snapshot) => Some(Input::Structure(snapshot)),
         Message::SourceHealth(health) => Some(Input::SourceHealth(health)),
+        Message::OwnedFirstSaveSourceEvent(event) => Some(Input::OwnedFirstSaveSourceEvent(event)),
         Message::FrameMeta(meta) => Some(Input::Frame(Box::new(meta))),
         _ => None,
     }

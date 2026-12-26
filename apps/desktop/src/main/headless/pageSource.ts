@@ -4,6 +4,7 @@ import {
   browserTargetContextHash,
   validateBrowserPageSnapshot,
   type BrowserObservedBool,
+  type BrowserObservedTextInput,
   type BrowserPageNode,
   type BrowserPageSnapshot,
   type BrowserTargetContext,
@@ -13,10 +14,12 @@ import {
   HeadlessBrowserError,
   type CdpAXNode,
   type HeadlessCheckboxState,
+  type HeadlessTextInputState,
   type HeadlessObservation,
 } from './cdpPipe.js';
 
 const MAX_CHECKBOX_STATES = 32;
+const MAX_TEXT_INPUT_STATES = 32;
 const MAX_CHECKBOX_DOCUMENT_URL_BYTES = 4_096;
 const CHECKBOX_STATE_KEYS = new Set([
   'backendDOMNodeId',
@@ -27,6 +30,18 @@ const CHECKBOX_STATE_KEYS = new Set([
   'connected',
   'topDocument',
   'nativeCheckbox',
+  'blockedByAriaOrInert',
+]);
+const TEXT_INPUT_STATE_KEYS = new Set([
+  'backendDOMNodeId',
+  'kind',
+  'value',
+  'disabled',
+  'readOnly',
+  'documentUrl',
+  'connected',
+  'topDocument',
+  'nativeTextInput',
   'blockedByAriaOrInert',
 ]);
 
@@ -112,15 +127,30 @@ function fromBoolean(value: boolean): BrowserObservedBool {
   return value ? 'true' : 'false';
 }
 
-function mapNode(node: CdpAXNode, checkboxStates: ReadonlyMap<number, HeadlessCheckboxState>): BrowserPageNode {
+function mapNode(
+  node: CdpAXNode,
+  checkboxStates: ReadonlyMap<number, HeadlessCheckboxState>,
+  textInputStates: ReadonlyMap<number, HeadlessTextInputState>,
+): BrowserPageNode {
   const backendId = node.backendDOMNodeId;
   if (backendId !== undefined
     && (!Number.isInteger(backendId) || backendId < -2_147_483_648 || backendId > 2_147_483_647)) {
     return protocolError();
   }
   const checkboxState = backendId === undefined ? undefined : checkboxStates.get(backendId);
+  const textInputState = backendId === undefined ? undefined : textInputStates.get(backendId);
   const axDisabled = observedBool(node, 'disabled');
   const axChecked = observedBool(node, 'checked');
+  if (textInputState) {
+    if (optionalAXString(node.role) !== 'textbox'
+      || axDisabled === 'false' && (textInputState.disabled || textInputState.blockedByAriaOrInert)
+      || axDisabled === 'true' && !textInputState.disabled && !textInputState.blockedByAriaOrInert) {
+      return protocolError();
+    }
+  }
+  const textInput: BrowserObservedTextInput | undefined = textInputState?.kind
+    ? { kind: textInputState.kind, value: textInputState.value!, read_only: textInputState.readOnly }
+    : undefined;
   return {
     ax_node_id: node.nodeId,
     backend_dom_node_id: backendId ?? null,
@@ -131,23 +161,40 @@ function mapNode(node: CdpAXNode, checkboxStates: ReadonlyMap<number, HeadlessCh
     name: optionalAXString(node.name),
     disabled: checkboxState
       ? fromBoolean(checkboxState.disabled || checkboxState.blockedByAriaOrInert)
+      : textInputState
+        ? fromBoolean(textInputState.disabled || textInputState.blockedByAriaOrInert)
       : axDisabled,
     checked: checkboxState
       ? (checkboxState.indeterminate ? 'unknown' : fromBoolean(checkboxState.checked))
       : axChecked,
+    ...(textInput ? { text_input: textInput } : {}),
   };
 }
 
 function mapNodes(
   nodes: readonly CdpAXNode[],
   checkboxStates: ReadonlyMap<number, HeadlessCheckboxState>,
+  textInputStates: ReadonlyMap<number, HeadlessTextInputState>,
 ): [BrowserPageNode, ...BrowserPageNode[]] {
   if (nodes.length === 0) return protocolError();
-  return [mapNode(nodes[0]!, checkboxStates), ...nodes.slice(1).map((node) => mapNode(node, checkboxStates))];
+  return [mapNode(nodes[0]!, checkboxStates, textInputStates),
+    ...nodes.slice(1).map((node) => mapNode(node, checkboxStates, textInputStates))];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasUnpairedSurrogate(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) return true;
+  }
+  return false;
 }
 
 function checkboxStateMap(
@@ -193,6 +240,44 @@ function checkboxStateMap(
     if ((axDisabled === 'false' && state.disabled)
       || (axDisabled === 'true' && !state.disabled && !state.blockedByAriaOrInert)
       || (axChecked !== 'unknown' && (state.indeterminate || (axChecked === 'true') !== state.checked))) {
+      return protocolError();
+    }
+    states.set(backendId, state);
+  }
+  return states;
+}
+
+function textInputStateMap(
+  nodes: readonly CdpAXNode[],
+  value: HeadlessObservation['textInputStates'],
+  fixtureFileUrl: string,
+): ReadonlyMap<number, HeadlessTextInputState> {
+  if (value === undefined) return new Map();
+  if (!Array.isArray(value) || value.length > MAX_TEXT_INPUT_STATES) return protocolError();
+
+  const states = new Map<number, HeadlessTextInputState>();
+  for (const candidate of value as readonly unknown[]) {
+    if (!isRecord(candidate)) return protocolError();
+    const keys = Reflect.ownKeys(candidate);
+    if (keys.length !== TEXT_INPUT_STATE_KEYS.size
+      || keys.some((key) => typeof key !== 'string' || !TEXT_INPUT_STATE_KEYS.has(key))) return protocolError();
+    const state = candidate as unknown as HeadlessTextInputState;
+    const backendId = state.backendDOMNodeId;
+    if (!Number.isSafeInteger(backendId) || backendId <= 0 || backendId > 2_147_483_647
+      || states.has(backendId)
+      || (state.kind !== 'input_text' && state.kind !== 'textarea')
+      || typeof state.value !== 'string' || Buffer.byteLength(state.value, 'utf8') > 2_048
+      || state.value.includes('\0') || hasUnpairedSurrogate(state.value)
+      || typeof state.disabled !== 'boolean' || typeof state.readOnly !== 'boolean'
+      || typeof state.documentUrl !== 'string'
+      || Buffer.byteLength(state.documentUrl, 'utf8') > MAX_CHECKBOX_DOCUMENT_URL_BYTES
+      || /[\u0000-\u001f\u007f-\u009f]/.test(state.documentUrl)
+      || state.documentUrl !== fixtureFileUrl
+      || typeof state.connected !== 'boolean' || typeof state.topDocument !== 'boolean'
+      || typeof state.nativeTextInput !== 'boolean' || typeof state.blockedByAriaOrInert !== 'boolean'
+      || !state.connected || !state.topDocument || !state.nativeTextInput) return protocolError();
+    const matches = nodes.filter((node) => node.backendDOMNodeId === backendId);
+    if (matches.length !== 1 || matches[0]!.ignored || optionalAXString(matches[0]!.role) !== 'textbox') {
       return protocolError();
     }
     states.set(backendId, state);
@@ -248,7 +333,8 @@ export async function createBrowserPageSnapshot(
   let roots: readonly CdpAXNode[];
   try {
     const runtimeCheckboxStates = checkboxStateMap(rawAX.nodes, observation.checkboxStates, options.fixtureFileUrl);
-    nodes = mapNodes(rawAX.nodes, runtimeCheckboxStates);
+    const runtimeTextInputStates = textInputStateMap(rawAX.nodes, observation.textInputStates, options.fixtureFileUrl);
+    nodes = mapNodes(rawAX.nodes, runtimeCheckboxStates, runtimeTextInputStates);
     roots = rawAX.nodes.filter((node) => node.parentId === undefined);
   } catch {
     return protocolError();

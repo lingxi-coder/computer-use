@@ -5,6 +5,7 @@ import test from 'node:test';
 import { encodeFrame, EnvelopeFactory, FrameDecoder, type ModelPurpose, type StopScope,
   type StopDisposition, type StopSource } from '@computer-use/desktop-api';
 import { Supervisor, type TeacherObservationHandler } from '../src/main/supervisor.js';
+import { TaskAdmissionTracker } from '../src/main/taskAdmission.js';
 import type { TeacherObservation } from '../src/main/teacherShadowObserver.js';
 import { binaries, collectLogs, until } from './helpers.js';
 
@@ -13,6 +14,8 @@ const methods = Supervisor.prototype as unknown as {
   closeTeacherObservation(child: unknown): void;
   onData(child: unknown, bytes: Buffer): void;
   stopAtDevice(scope: StopScope, disposition: StopDisposition, source: StopSource): void;
+  prepareDirectStop(): void;
+  closeHostObservationForStop(): void;
 };
 const golden = (): TeacherObservation[] => JSON.parse(readFileSync(
   new URL('../../../contracts/teacher-observation-v1/fixtures.json', import.meta.url), 'utf8')).messages;
@@ -28,6 +31,7 @@ function receiver(handler: TeacherObservationHandler) {
   const state = {
     shuttingDown: false, clockOriginMs: Date.now(), children: new Map<string, unknown>([['host', child]]),
     options: { teacherObservationFactory: () => handler },
+    taskAdmissions: new TaskAdmissionTracker(),
     closeTeacherObservation: methods.closeTeacherObservation,
     onMessage: (_role: unknown, message: unknown) => received.push(message),
   };
@@ -78,6 +82,8 @@ test('direct device Stop is sent before optional observer cleanup and does not w
       return new Promise<void>(() => undefined);
     },
     closeComputerImagePort: () => undefined,
+    prepareDirectStop: methods.prepareDirectStop,
+    closeHostObservationForStop: methods.closeHostObservationForStop,
     closeTeacherObservation: () => { actions.push('observer_close'); },
   };
   methods.stopAtDevice.call(state, { scope: 'all' }, 'pause', 'operator_button');

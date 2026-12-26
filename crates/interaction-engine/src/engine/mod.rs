@@ -18,11 +18,16 @@ pub mod computer;
 mod evidence;
 mod keyboard;
 mod menu;
+pub(crate) mod modal;
 mod operator;
 #[cfg(test)]
 mod owned_document_tests;
+mod owned_first_save_runtime;
 pub mod owned_revisit;
 mod planning;
+mod row_revisit;
+#[cfg(test)]
+mod row_revisit_tests;
 #[cfg(test)]
 mod row_visits_tests;
 mod running;
@@ -35,12 +40,12 @@ mod window;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use interaction_contracts::desktop::browser::BrowserPageProfile;
 use interaction_contracts::desktop::browser::BrowserRefreshRequest;
+use interaction_contracts::desktop::browser::{BrowserPageProfile, BrowserReadScope};
 use interaction_contracts::desktop::decision::{DecisionCancel, DecisionProposal, DecisionRequest};
-use interaction_contracts::desktop::device::ReleaseStatus;
+use interaction_contracts::desktop::device::{CapabilityManifest, Receipt, ReleaseStatus};
 use interaction_contracts::desktop::ids::{
-    AttemptId, BindingRef, ObjectRef, RequestId, SemanticTargetRef,
+    AttemptId, BindingRef, ObjectRef, RequestId, RootTaskId, SemanticTargetRef,
 };
 use interaction_contracts::desktop::operator::{
     OperatorCommand, RootView, RunMode, StopStatus, TimelineEntry, UiProjection,
@@ -69,6 +74,7 @@ use crate::verification::Verification;
 
 use attempt::AttemptRun;
 use computer::{ComputerCommand, ComputerInput, ComputerLane};
+use owned_first_save_runtime::OwnedFirstSaveRuntime;
 
 /// A round does at most this much before yielding, so one event cannot hold
 /// the loop.
@@ -79,12 +85,13 @@ fn resets_owned_document_binding(input: &Input) -> bool {
     use interaction_contracts::desktop::device::DeviceEventKind;
 
     match input {
-        Input::Operator(
+        Input::Operator(command) => match command.as_ref() {
             OperatorCommand::StopTask { .. }
             | OperatorCommand::PauseTask { .. }
-            | OperatorCommand::ResumeTask { .. },
-        ) => true,
-        Input::Operator(OperatorCommand::SetMode { mode }) if *mode != RunMode::Execute => true,
+            | OperatorCommand::ResumeTask { .. } => true,
+            OperatorCommand::SetMode { mode } => *mode != RunMode::Execute,
+            _ => false,
+        },
         Input::DeviceLost { .. } => true,
         Input::Device { reply, .. } => {
             matches!(reply, &DeviceReply::Stopped(_) | &DeviceReply::Resumed(_))
@@ -111,6 +118,9 @@ pub struct EngineConfig {
     pub native_background_window_scope: Option<NativeBackgroundWindowScope>,
     /// Host-private startup registration for the read-only owned-document path.
     pub owned_document_registration: Option<Box<OwnedDocumentRegistration>>,
+    /// Pre-save identity remains separate from the file-backed binding/grants.
+    pub owned_untitled_document_registration: Option<Box<interaction_contracts::desktop::owned_untitled_document::OwnedUntitledDocumentRegistration>>,
+    pub owned_first_save_bootstrap: Option<Box<interaction_contracts::desktop::owned_first_save::OwnedFirstSaveBootstrap>>,
     /// Separate Host-authorized opt-in for the bounded owned-document Save action.
     /// SetValue remains available through the ordinary owned-reference route.
     pub allow_owned_document_save: bool,
@@ -200,6 +210,8 @@ impl EngineConfig {
             native_window_scope: None,
             native_background_window_scope: None,
             owned_document_registration: None,
+            owned_untitled_document_registration: None,
+            owned_first_save_bootstrap: None,
             allow_owned_document_save: false,
             computer_proposals_enabled: false,
             tasks,
@@ -226,7 +238,7 @@ impl EngineConfig {
 /// Everything that can happen to the engine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
-    Operator(OperatorCommand),
+    Operator(Box<OperatorCommand>),
     Structure(Box<StructureSnapshot>),
     BrowserPage(Box<interaction_contracts::desktop::browser::BrowserPageSnapshot>),
     SourceHealth(SourceHealth),
@@ -242,6 +254,38 @@ pub enum Input {
     DeviceNotice(DeviceNotice),
     Decision(Box<DecisionProposal>),
     Computer(Box<ComputerInput>),
+    OwnedFirstSaveSourceEvent(
+        Box<interaction_contracts::desktop::owned_first_save::OwnedFirstSaveSourceEvent>,
+    ),
+    OwnedFirstSavePromotionCompletion {
+        completion: Box<
+            interaction_contracts::desktop::owned_first_save::OwnedFirstSavePromotionCompletion,
+        >,
+        /// Main supplies a fresh wall-clock timestamp for validating its
+        /// file-backed registration. Engine source/evidence deadlines use
+        /// `self.now_ms`, which belongs to a separate monotonic clock domain.
+        now_unix_ms: u64,
+    },
+    OwnedFirstSaveHandoffReady(Box<CapabilityManifest>),
+    /// Main's private close/reopen continuation after successful first-save
+    /// promotion. The manifest is paired with the Host-validated completion
+    /// so Engine can install the new observe-only session before Source reads.
+    OwnedFirstSaveRevisitReady {
+        completion: Box<owned_revisit::OwnedRevisitCompletion>,
+        manifest: Box<CapabilityManifest>,
+    },
+    /// Persist a redacted audit of the actual final Device receipt before the
+    /// Host waits for Main's private acknowledgement. This never advances the
+    /// reducer or authorizes another stage.
+    OwnedFirstSaveReceiptAudit {
+        root_task_id: RootTaskId,
+        receipt: Box<Receipt>,
+    },
+    /// Host-private first-save protocol failure. This fails the dedicated
+    /// flow closed without manufacturing a Device receipt.
+    OwnedFirstSaveControlFailed {
+        reason: String,
+    },
     Planner {
         request_id: RequestId,
         generation: u64,
@@ -259,6 +303,13 @@ pub enum Input {
     },
     /// Time passed. Timeouts are the only thing that needs this.
     Tick,
+}
+
+impl Input {
+    /// Construct an operator input with its large command payload indirect.
+    pub fn operator(command: OperatorCommand) -> Self {
+        Self::Operator(Box::new(command))
+    }
 }
 
 /// Why a trusted browser page snapshot was not admitted by Environment.
@@ -287,9 +338,36 @@ pub enum Output {
     Decision(Box<DecisionRequest>),
     CancelDecision(DecisionCancel),
     Plan(Box<PlanningRequest>),
-    CancelPlan(crate::deliberation::InFlight),
+    CancelPlan(Box<crate::deliberation::InFlight>),
     Ui(Box<UiProjection>),
     Computer(Box<ComputerCommand>),
+    OwnedFirstSavePromotionChallenge(
+        Box<interaction_contracts::desktop::owned_first_save::OwnedFirstSavePromotionChallenge>,
+    ),
+    OwnedFirstSaveWatchHandoff(
+        Box<interaction_contracts::desktop::owned_registration::OwnedDocumentRegistration>,
+    ),
+    OwnedFirstSaveRevisitChallenge(Box<owned_revisit::OwnedRevisitChallenge>),
+}
+
+/// Whether a Host-correlated task admission is known to have committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskAdmissionOutcome {
+    /// This exact request durably created this root.
+    Accepted(RootTaskId),
+    /// Validation, busy, or faulted-state checks rejected without mutation.
+    Rejected,
+    /// The Host cannot prove whether admission committed and must close the
+    /// request channel instead of claiming either success or rejection.
+    Unknown,
+}
+
+/// Result of a Host-correlated task admission. Outputs are the Engine work
+/// produced by that admission and still need to be carried by the Host.
+#[derive(Debug)]
+pub struct TaskAdmissionResult {
+    pub outcome: TaskAdmissionOutcome,
+    pub outputs: Vec<Output>,
 }
 
 #[derive(Debug)]
@@ -339,6 +417,10 @@ pub(crate) struct RootRun {
     pub goal: GoalSpec,
     pub pack: AppPack,
     pub verification: Verification,
+    /// Exact browser page scope captured when this Root was first admitted.
+    /// It is intentionally in-memory only: recovery cannot claim continuity
+    /// with a newly created Chrome document without persisted provenance.
+    pub original_browser_scope: Option<BrowserReadScope>,
     /// The registration message the device needs, until it has acknowledged it.
     pub grant: interaction_contracts::desktop::device::RootGrant,
     pub registered: bool,
@@ -431,11 +513,21 @@ pub struct Engine {
     /// while their independently admitted receiver proof still matches.
     pub(crate) permit_owned_proofs: BTreeMap<String, OwnedDocumentBindingProof>,
     owned_revisit: Option<owned_revisit::OwnedRevisitProgress>,
+    /// Attempt-local first-save authority, retained through Main promotion.
+    owned_first_save: Option<OwnedFirstSaveRuntime>,
+    owned_first_save_task_admitted: bool,
     computer: ComputerLane,
 }
 
 impl Engine {
     pub fn new(mut cfg: EngineConfig, storage: Storage) -> Self {
+        if cfg.owned_document_registration.is_some()
+            && cfg.owned_untitled_document_registration.is_some()
+        {
+            cfg.owned_document_registration = None;
+            cfg.owned_untitled_document_registration = None;
+            cfg.allow_owned_document_save = false;
+        }
         let save_authorized = cfg.allow_owned_document_save
             && cfg
                 .owned_document_registration
@@ -445,14 +537,39 @@ impl Engine {
                         && registration.bundle_id == "com.apple.TextEdit"
                 });
         cfg.allow_owned_document_save = save_authorized;
+        let owned_first_save_authorized =
+            cfg.owned_first_save_bootstrap
+                .as_deref()
+                .is_some_and(|bootstrap| {
+                    bootstrap.validate().is_ok()
+                        && cfg
+                            .owned_untitled_document_registration
+                            .as_deref()
+                            .is_some_and(|registration| {
+                                registration == bootstrap.registration.as_ref()
+                            })
+                        && cfg.owned_document_registration.is_none()
+                        && !cfg.allow_owned_document_save
+                });
+        if !owned_first_save_authorized {
+            cfg.owned_first_save_bootstrap = None;
+        }
         let mut task_config = cfg.tasks.clone();
         task_config
             .registered_skills
             .retain(|skill| skill != "ui.save_document");
+        task_config
+            .registered_skills
+            .retain(|skill| skill != "ui.owned_first_save");
         if save_authorized {
             task_config
                 .registered_skills
                 .push("ui.save_document".into());
+        }
+        if owned_first_save_authorized {
+            task_config
+                .registered_skills
+                .push("ui.owned_first_save".into());
         }
         let mode = cfg.initial_mode;
         let tasks = TaskRuntime::new(task_config);
@@ -460,6 +577,9 @@ impl Engine {
         state.install_owned_document_registration(
             cfg.owned_document_registration.clone(),
             cfg.evidence_max_age_ms,
+        );
+        state.install_owned_untitled_document_registration(
+            cfg.owned_untitled_document_registration.clone(),
         );
         Self {
             cfg,
@@ -491,6 +611,8 @@ impl Engine {
             permit_bindings: BTreeMap::new(),
             permit_owned_proofs: BTreeMap::new(),
             owned_revisit: None,
+            owned_first_save: None,
+            owned_first_save_task_admitted: false,
             computer: ComputerLane::default(),
         }
     }
@@ -538,16 +660,20 @@ impl Engine {
         use interaction_contracts::desktop::device::BackendKind;
         use interaction_contracts::desktop::domain::{DomainAction, ExecutionDomain};
 
-        self.cfg.browser_page_profile == Some(BrowserPageProfile::FixtureBackgroundOption)
-            && self.device.manifest().is_some_and(|manifest| {
-                manifest.validate().is_ok()
-                    && manifest.backend == BackendKind::HeadlessBrowser
-                    && manifest.execution_domain == ExecutionDomain::HeadlessBrowser
-                    && manifest.supports(
-                        ExecutionDomain::HeadlessBrowser,
-                        DomainAction::HeadlessBrowserAction,
-                    )
-            })
+        self.cfg.browser_page_profile.is_some_and(|profile| {
+            matches!(
+                profile,
+                BrowserPageProfile::FixtureBackgroundOption | BrowserPageProfile::FixtureTextInput
+            )
+        }) && self.device.manifest().is_some_and(|manifest| {
+            manifest.validate().is_ok()
+                && manifest.backend == BackendKind::HeadlessBrowser
+                && manifest.execution_domain == ExecutionDomain::HeadlessBrowser
+                && manifest.supports(
+                    ExecutionDomain::HeadlessBrowser,
+                    DomainAction::HeadlessBrowserAction,
+                )
+        })
     }
 
     pub fn bindings(&self) -> &BindingReducer {
@@ -647,12 +773,20 @@ impl Engine {
     /// Take one event and return what the shell must do about it.
     pub fn handle(&mut self, now_ms: u64, input: Input) -> Vec<Output> {
         self.now_ms = self.now_ms.max(now_ms);
+        let preserve_browser_scope = self.browser_scope_preservable_for_lifecycle(&input);
         if resets_owned_document_binding(&input) {
             self.state.clear_owned_document_binding();
             if matches!(
                 &input,
-                Input::Operator(OperatorCommand::SetMode { mode }) if *mode != RunMode::Execute
+                Input::Operator(command)
+                    if matches!(command.as_ref(), OperatorCommand::SetMode { mode } if *mode != RunMode::Execute)
             ) {
+                self.require_fresh_browser_read_after(self.now_ms);
+            } else if preserve_browser_scope {
+                // Pause and explicit Resume keep the original fixed-fixture
+                // document alive only before any attempt has been admitted.
+                // Require a Source read after each operator/device lifecycle
+                // boundary before this Root can continue.
                 self.require_fresh_browser_read_after(self.now_ms);
             } else {
                 self.retire_browser_source_for_stop();
@@ -675,7 +809,7 @@ impl Engine {
 
     fn dispatch(&mut self, input: Input) -> Result<(), EngineError> {
         match input {
-            Input::Operator(command) => self.on_operator(command),
+            Input::Operator(command) => self.on_operator(*command),
             Input::Structure(snapshot) => self.on_structure(*snapshot),
             Input::BrowserPage(snapshot) => {
                 if self.admit_browser_page(self.now_ms, *snapshot).is_err() {
@@ -694,6 +828,45 @@ impl Engine {
             Input::DeviceLost { reason } => self.on_device_lost(&reason),
             Input::Decision(proposal) => self.on_decision(*proposal),
             Input::Computer(input) => self.on_computer_input(*input),
+            Input::OwnedFirstSavePromotionCompletion {
+                completion,
+                now_unix_ms,
+            } => self.on_owned_first_save_promotion_completion(*completion, now_unix_ms),
+            Input::OwnedFirstSaveSourceEvent(event) => {
+                self.on_owned_first_save_source_event(*event)
+            }
+            Input::OwnedFirstSaveHandoffReady(manifest) => {
+                self.on_owned_first_save_handoff_ready(*manifest)
+            }
+            Input::OwnedFirstSaveRevisitReady {
+                completion,
+                manifest,
+            } => self.on_owned_first_save_revisit_ready(*completion, *manifest),
+            Input::OwnedFirstSaveReceiptAudit {
+                root_task_id,
+                receipt,
+            } => self.audit_owned_first_save_receipt(root_task_id, *receipt),
+            Input::OwnedFirstSaveControlFailed { reason } => {
+                if self.owned_first_save.is_some() {
+                    self.fail_owned_first_save(&format!("Host control failed: {reason}"))
+                } else if let Some(transition_id) =
+                    self.owned_revisit.as_ref().and_then(|progress| {
+                        matches!(
+                            &progress.origin,
+                            owned_revisit::OwnedRevisitOrigin::FirstSave(_)
+                        )
+                        .then(|| progress.challenge.transition_id.clone())
+                    })
+                {
+                    self.fail_owned_first_save_revisit(
+                        &transition_id,
+                        &format!("Host control failed: {reason}"),
+                    )
+                } else {
+                    self.note("an unsolicited first-save control failure was ignored");
+                    Ok(())
+                }
+            }
             Input::Planner {
                 request_id,
                 generation,
@@ -706,6 +879,50 @@ impl Engine {
             } => self.on_planner_failed(&request_id, generation, failure),
             Input::Tick => self.on_tick(),
         }
+    }
+
+    fn on_owned_first_save_promotion_completion(
+        &mut self,
+        completion: interaction_contracts::desktop::owned_first_save::OwnedFirstSavePromotionCompletion,
+        now_unix_ms: u64,
+    ) -> Result<(), EngineError> {
+        if self.owned_first_save.is_none() {
+            self.note("an unsolicited Main first-save promotion was ignored");
+            return Ok(());
+        }
+        let result = {
+            let first_save = self.owned_first_save.as_mut().expect("checked above");
+            if first_save.awaiting_handoff || first_save.terminal {
+                Err("Main promotion arrived outside the active saved-document challenge".to_owned())
+            } else {
+                match first_save.state.accept_promotion_completion(
+                    completion,
+                    self.now_ms,
+                    now_unix_ms,
+                ) {
+                    Ok(registration) => {
+                        first_save.awaiting_handoff = true;
+                        Ok(registration)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        let registration = match result {
+            Ok(registration) => registration,
+            Err(error) => {
+                return self.fail_owned_first_save(&format!(
+                    "Main promotion completion was rejected: {error}"
+                ));
+            }
+        };
+
+        // Main has verified the saved file, but the first-save Attempt is not
+        // complete until the new observe-only session and fresh Source read
+        // prove the promoted registration. Keep the old runtime gated while
+        // the Host performs that peer handoff.
+        self.emit(Output::OwnedFirstSaveWatchHandoff(registration));
+        Ok(())
     }
 
     /// Load what survived a restart. Nothing resumes by itself: the operator

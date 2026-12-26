@@ -320,9 +320,16 @@ struct KeyReceiptState: Sendable {
 func ownedDependencyBootstrapValidity(
     revisions: [String: UInt64], validity: [String: Bool?]
 ) -> [String: Bool]? {
-    guard Set(revisions.keys) == ownedValueDependencyNames,
+    ownedDependencyBootstrapValidity(
+        revisions: revisions, validity: validity, expectedNames: ownedValueDependencyNames)
+}
+
+func ownedDependencyBootstrapValidity(
+    revisions: [String: UInt64], validity: [String: Bool?], expectedNames: Set<String>
+) -> [String: Bool]? {
+    guard Set(revisions.keys) == expectedNames,
           revisions.values.allSatisfy({ $0 > 0 }),
-          Set(validity.keys) == ownedValueDependencyNames else { return nil }
+          Set(validity.keys) == expectedNames else { return nil }
     return validity.compactMapValues { $0 }
 }
 
@@ -363,6 +370,7 @@ final class GuardState: Sendable {
                 if faultSequence < UInt64.max { faultSequence += 1 }
                 self.reason = reason
             }
+            authority.clearRowRevisitAuthority()
             return authority.revoke(permit)
         }
     }
@@ -405,7 +413,9 @@ final class GuardState: Sendable {
     private let submissionScopeProfile: NativeSubmissionScopeProfile
     let ownedRegistration: NativeOwnedDocumentRegistration?
     let ownedInputJournal: NativeOwnedInputJournal?
+    let ownedFirstSaveRegistration: NativeOwnedUntitledRegistration?
     private let ownedValueExecutionEnabled: Bool
+    let ownedFirstSaveExecutionEnabled: Bool
     let ownedSaveExecutionEnabled: Bool
     let epoch: UInt64
     let eventMarker: Int64
@@ -419,6 +429,7 @@ final class GuardState: Sendable {
         startupMouseButtonsClear: Bool = true,
         startupKeyboardClear: Bool = true,
         ownedRegistration: NativeOwnedDocumentRegistration? = nil,
+        ownedFirstSaveRegistration: NativeOwnedUntitledRegistration? = nil,
         ownedInputJournal: NativeOwnedInputJournal? = nil,
         allowOwnedSave: Bool = false,
         submissionScopeProfile: NativeSubmissionScopeProfile = .production
@@ -426,11 +437,18 @@ final class GuardState: Sendable {
         self.epoch = epoch; self.executionScope = executionScope; self.eventMarker = eventMarker
         self.submissionScopeProfile = submissionScopeProfile
         self.ownedRegistration = ownedRegistration
+        self.ownedFirstSaveRegistration = ownedFirstSaveRegistration
         self.ownedInputJournal = ownedInputJournal
         ownedValueExecutionEnabled = ownedRegistration != nil && ownedInputJournal != nil
             && executionScope?.pid == Int32(ownedRegistration?.pid ?? 0)
             && executionScope?.bundle == NativeOwnedDocumentRegistration.textEditBundleID
             && executionScope?.window == nil
+        ownedFirstSaveExecutionEnabled = ownedFirstSaveRegistration != nil
+            && ownedRegistration == nil && ownedInputJournal == nil
+            && executionScope.map { scope in
+                ownedFirstSaveRegistration?.matchesExecutionScope(
+                    pid: scope.pid, bundle: scope.bundle, window: scope.window) == true
+            } == true
         ownedSaveExecutionEnabled = allowOwnedSave && ownedRegistration != nil
             && ownedInputJournal != nil
             && executionScope?.pid == Int32(ownedRegistration?.pid ?? 0)
@@ -450,6 +468,42 @@ final class GuardState: Sendable {
         }
         #endif
         return executionScope?.allows(request) == true
+    }
+    func trustedModalExecutionPin(for request: NativeProbe) -> NativeModalExecutionPin? {
+        guard request.claimsModal, request.valid,
+              let executionScope, let parentWindowID = executionScope.window,
+              executionScope.allows(request) else { return nil }
+        return NativeModalExecutionPin(parentWindowID: parentWindowID,
+            processStamp: executionScope.stamp)
+    }
+    func trustedModalParentActivationExecutionPin(
+        for request: NativeProbe
+    ) -> NativeModalParentActivationExecutionPin? {
+        guard request.claimsModalParentActivation, request.valid,
+              request.validModalParentActivationRequest,
+              let executionScope, executionScope.bundle == "com.lingxi.computer-user.mvp-fixture",
+              let parentWindowID = executionScope.window,
+              case .modalParentActivationV1(let scope) = request.current_proof.continuity.scope,
+              scope.parent_window_id == parentWindowID,
+              executionScope.allows(request),
+              DeviceProcessStamp.read(executionScope.pid) == executionScope.stamp else { return nil }
+        return NativeModalParentActivationExecutionPin(scope: scope,
+            processStamp: executionScope.stamp)
+    }
+    func trustedRowRevisitNavigationExecutionPin(
+        for request: NativeProbe
+    ) -> NativeRowRevisitNavigationExecutionPin? {
+        guard request.claimsRowRevisitNavigation, request.valid,
+              request.validRowRevisitNavigationRequest,
+              let executionScope, executionScope.bundle == "com.lingxi.computer-user.mvp-fixture",
+              let windowID = executionScope.window,
+              case .rowRevisitNavigationV1(let scope) = request.current_proof.continuity.scope,
+              scope.valid,
+              request.context_witness.rowRevisitNavigation?.window.window_id == windowID,
+              executionScope.allows(request),
+              DeviceProcessStamp.read(executionScope.pid) == executionScope.stamp else { return nil }
+        return NativeRowRevisitNavigationExecutionPin(scope: scope,
+            processStamp: executionScope.stamp)
     }
     func backgroundAXAuthorization(for request: NativeProbe) -> BackgroundAXAuthorization? {
         executionScope?.backgroundAXAuthorization(for: request)
@@ -582,7 +636,11 @@ final class GuardState: Sendable {
     }
     func isolateInputAfterKeyUnknown(stamp: UInt64? = nil) {
         state.withLock {
-            if !$0.inputIsolated { $0.inputIsolated = true; $0.stopRevision += 1; $0.reason = "native key delivery unknown; input isolated; do not replay" }
+            if !$0.inputIsolated {
+                $0.inputIsolated = true; $0.stopRevision += 1
+                $0.authority.clearRowRevisitAuthority()
+                $0.reason = "native key delivery unknown; input isolated; do not replay"
+            }
             if let stamp {
                 keyDelivery.withLock {
                     $0.receipt.markDrainOnly(stamp: stamp)
@@ -620,8 +678,28 @@ final class GuardState: Sendable {
     /// Delivery confirmation may fail or the clock may fault after perform
     /// returned. Recheck its original span without upgrading Unknown or
     /// inventing an end time. Post-call Unknown also closes new input permits.
-    func finalizeInputReceipt(_ ticket: NativeProbeTicket, response: NativeSubmitResponse) -> NativeSubmitResponse {
-        guard response.submitted else { return response }
+    func finalizeInputReceipt(
+        _ ticket: NativeProbeTicket,
+        response: NativeSubmitResponse,
+        confirmedPointerDeliveryStamp: UInt64? = nil,
+        rowViewportPreparationConfirmation: NativeRowViewportPreparationConfirmation? = nil
+    ) -> NativeSubmitResponse {
+        guard response.submitted else {
+            if ticket.request.claimsRowViewportScroll || ticket.request.claimsRowRevisitNavigation {
+                state.withLock { value in
+                    if ticket.request.claimsRowRevisitNavigation {
+                        value.authority.finishRowRevisitAction(ticket.request,
+                            submitted: false, succeeded: false, inputEndMS: nil,
+                            currentStopRevision: value.stopRevision)
+                    }
+                    if ticket.request.claimsRowViewportScroll {
+                        value.authority.finishRowViewportAction(ticket.request,
+                            succeeded: false, inputEndMS: nil)
+                    }
+                }
+            }
+            return response
+        }
         return state.withLock { value in
             var result = response
             let wall = unixMS(), uptime = monotonicMS()
@@ -643,6 +721,51 @@ final class GuardState: Sendable {
                 result.outcome = "unknown"
                 result.reason = "native input final return clock untrusted; do not replay"
             }
+            if ticket.request.claimsRowViewportScroll {
+                // Snapshot the exact tap receipt under its lock, then update
+                // the task fence while State remains locked. No other path
+                // acquires State while holding the pointer-delivery lock.
+                let (tapConfirmed, preparationConfirmed) = pointerDelivery.withLock { delivery -> (Bool, Bool) in
+                    let tapObserved: Bool
+                    if let confirmedPointerDeliveryStamp {
+                        tapObserved = delivery.stamp == confirmedPointerDeliveryStamp && delivery.upObserved
+                    } else {
+                        tapObserved = false
+                    }
+                    let preparationObserved: Bool
+                    if ticket.request.claimsRowViewportScrollPreparation {
+                        if let confirmation = rowViewportPreparationConfirmation,
+                           let confirmedPointerDeliveryStamp {
+                            preparationObserved = confirmation.stamp == confirmedPointerDeliveryStamp
+                                && confirmation.matches(ticket.request)
+                        } else {
+                            preparationObserved = false
+                        }
+                    } else {
+                        preparationObserved = true
+                    }
+                    return (tapObserved, preparationObserved)
+                }
+                let actionApplied = result.outcome == "applied" && trustedReturn != nil
+                    && tapConfirmed && preparationConfirmed
+                if result.outcome == "applied" && !actionApplied {
+                    result.outcome = "unknown"
+                    result.reason = "row viewport input receipt lacked its exact native delivery acknowledgment; do not replay"
+                }
+                value.authority.finishRowViewportAction(ticket.request,
+                    succeeded: actionApplied, inputEndMS: trustedReturn)
+            }
+            if ticket.request.claimsRowRevisitNavigation {
+                let revisionCurrent = ticket.request.guard_revision == value.stopRevision
+                let actionApplied = result.outcome == "applied" && trustedReturn != nil && revisionCurrent
+                if result.outcome == "applied" && !actionApplied {
+                    result.outcome = "unknown"
+                    result.reason = "row revisit Stop or native return receipt changed after AXPress; do not replay"
+                }
+                value.authority.finishRowRevisitAction(ticket.request,
+                    submitted: result.submitted, succeeded: actionApplied,
+                    inputEndMS: trustedReturn, currentStopRevision: value.stopRevision)
+            }
             if result.outcome == "unknown" {
                 _ = value.isolateInput(permit: ticket.request.permit,
                     reason: "native input final receipt unknown; input isolated; do not replay")
@@ -655,6 +778,7 @@ final class GuardState: Sendable {
         state.withLock {
             if ($0.accessibility && !ax) || ($0.humanInput && !human) {
                 $0.stopRevision += 1; $0.faultSequence += 1; $0.reason = "device permission or event tap unavailable"
+                $0.authority.clearRowRevisitAuthority()
             }
             $0.accessibility = ax; $0.humanInput = human
         }
@@ -665,15 +789,18 @@ final class GuardState: Sendable {
             case .ignored: break
             case .human:
                 $0.humanSequence += 1; $0.stopRevision += 1; $0.reason = type.map { "human input type=\($0)" } ?? "human input"
+                $0.authority.clearRowRevisitAuthority()
             case .stop:
                 $0.hotkeySequence += 1; $0.stopRevision += 1; $0.reason = "local stop hotkey"
+                $0.authority.clearRowRevisitAuthority()
             case .disabled:
                 $0.humanInput = false; $0.stopRevision += 1; $0.faultSequence += 1; $0.reason = "event tap disabled"
+                $0.authority.clearRowRevisitAuthority()
             }
         }
     }
     func stop(_ reason: String = "operator stop") {
-        state.withLock { $0.stopRevision += 1; $0.reason = reason }
+        state.withLock { $0.stopRevision += 1; $0.authority.clearRowRevisitAuthority(); $0.reason = reason }
     }
     func renew(lane: String, duration: UInt64, now: UInt64 = monotonicMS()) -> Bool {
         guard duration > 0, duration <= 1500, now <= UInt64.max - duration else { return false }
@@ -681,11 +808,13 @@ final class GuardState: Sendable {
             if lane == "host" {
                 if !$0.hostExpired && now >= $0.hostDeadline {
                     $0.stopRevision += 1; $0.leaseLossSequence += 1; $0.reason = "host lease expired before renewal"
+                    $0.authority.clearRowRevisitAuthority()
                 }
                 $0.hostDeadline = now + duration; $0.hostExpired = false
             } else if lane == "supervisor" {
                 if !$0.supervisorExpired && now >= $0.supervisorDeadline {
                     $0.stopRevision += 1; $0.leaseLossSequence += 1; $0.reason = "supervisor lease expired before renewal"
+                    $0.authority.clearRowRevisitAuthority()
                 }
                 $0.supervisorDeadline = now + duration; $0.supervisorExpired = false
             }
@@ -697,6 +826,7 @@ final class GuardState: Sendable {
     func expire(now: UInt64 = monotonicMS()) -> Bool {
         let wall = unixMS()
         return state.withLock {
+            let revisionBefore = $0.stopRevision
             if $0.authority.clock != nil && !$0.authority.failedClock && !$0.authority.checkClock(wall: wall, uptime: now) {
                 $0.stopRevision += 1; $0.faultSequence += 1; $0.reason = "native authority clock diverged"
             }
@@ -706,6 +836,7 @@ final class GuardState: Sendable {
             if !$0.supervisorExpired && now >= $0.supervisorDeadline {
                 $0.supervisorExpired = true; $0.stopRevision += 1; $0.leaseLossSequence += 1; $0.reason = "supervisor lease expired"
             }
+            if revisionBefore != $0.stopRevision { $0.authority.clearRowRevisitAuthority() }
             return ($0.workerDeadline != 0 && now >= $0.workerDeadline) ||
                 ($0.loopDeadline != 0 && now >= $0.loopDeadline)
         }
@@ -726,7 +857,13 @@ final class GuardState: Sendable {
     func hardExpired(now: UInt64 = monotonicMS()) -> Bool {
         liveness.withLock { ($0.worker != 0 && now >= $0.worker) || ($0.loop != 0 && now >= $0.loop) }
     }
-    func close() { state.withLock { $0.closing = true; $0.stopRevision += 1; $0.reason = "control channel closed" } }
+    func close() {
+        state.withLock {
+            $0.closing = true; $0.stopRevision += 1
+            $0.authority.clearRowRevisitAuthority()
+            $0.reason = "control channel closed"
+        }
+    }
     func configureAuthority(
         origin: UInt64,
         surface: NativeSurface,
@@ -737,11 +874,20 @@ final class GuardState: Sendable {
         let now = monotonicMS(), wall = unixMS()
         guard let clock = NativeAuthorityClock(origin: origin, surface: surface, domain: domain, epoch: epoch, wall: wall, uptime: now) else { return false }
         let initialValidity: [String: Bool]?
+        let expectedDependencyNames: Set<String>?
         if ownedValueExecutionEnabled {
+            expectedDependencyNames = ownedValueDependencyNames
+        } else if ownedFirstSaveExecutionEnabled {
+            expectedDependencyNames = ownedFirstSaveDependencyNames
+        } else {
+            expectedDependencyNames = nil
+        }
+        if let expectedDependencyNames {
             guard let dependencies,
                   let dependencyValidity,
                   let validated = ownedDependencyBootstrapValidity(
-                      revisions: dependencies, validity: dependencyValidity) else { return false }
+                      revisions: dependencies, validity: dependencyValidity,
+                      expectedNames: expectedDependencyNames) else { return false }
             initialValidity = validated
         } else if dependencies != nil || dependencyValidity != nil {
             return false
@@ -760,13 +906,16 @@ final class GuardState: Sendable {
         }
     }
     func updateDependency(name: String, revision: UInt64, valid: Bool?) -> Bool {
-        guard ownedValueExecutionEnabled, ownedValueDependencyNames.contains(name), revision > 0 else { return false }
+        let allowedNames = ownedValueExecutionEnabled ? ownedValueDependencyNames
+            : ownedFirstSaveExecutionEnabled ? ownedFirstSaveDependencyNames : []
+        guard allowedNames.contains(name), revision > 0 else { return false }
         return state.withLock {
             guard !$0.closing, let current = $0.dependencyRevisions[name],
                   current < UInt64.max, revision == current + 1 else {
                 $0.closing = true
                 $0.inputIsolated = true
                 $0.stopRevision += 1
+                $0.authority.clearRowRevisitAuthority()
                 $0.reason = "owned dependency revision sequence invalid"
                 $0.faultSequence += 1
                 return false
@@ -775,12 +924,171 @@ final class GuardState: Sendable {
             if let valid { $0.dependencyValidity[name] = valid }
             else { $0.dependencyValidity.removeValue(forKey: name) }
             $0.stopRevision += 1
+            $0.authority.clearRowRevisitAuthority()
             $0.reason = "owned dependency changed"
             return true
         }
     }
     func ownedSourceNowMS() -> UInt64? {
         state.withLock { $0.authority.clock?.sourceNow(uptime: monotonicMS()) }
+    }
+    func decodeOwnedFirstSaveRequest(_ data: Data) -> NativeOwnedFirstSaveRequest? {
+        guard ownedFirstSaveExecutionEnabled, let registration = ownedFirstSaveRegistration,
+              let context = state.withLock({ value -> (NativeSurface, String, UInt64)? in
+                  guard let clock = value.authority.clock,
+                        let sourceNow = clock.sourceNow(uptime: monotonicMS()) else { return nil }
+                  return (clock.surface, clock.domain, sourceNow)
+              }),
+              let request = NativeOwnedFirstSaveRequest.decode(data, registration: registration,
+                  expectedSessionEpoch: epoch, nowSourceMS: context.2, nowUnixMS: unixMS()),
+              request.surface == context.0, request.clockDomain == context.1 else { return nil }
+        return request
+    }
+    func admitOwnedFirstSave(_ request: NativeOwnedFirstSaveRequest) -> (NativeOwnedFirstSaveTicket?, String, String) {
+        guard ownedFirstSaveExecutionEnabled, startupMouseButtonsClear,
+              let registration = ownedFirstSaveRegistration,
+              let scope = executionScope,
+              registration.matchesExecutionScope(pid: scope.pid, bundle: scope.bundle, window: scope.window),
+              request.authorization.isBound(to: registration),
+              request.authorization.registrationIsCurrent(),
+              request.authorityRequest.validIdentity else {
+            return (nil, "rejected", "owned_first_save_scope_unavailable")
+        }
+        let now = monotonicMS(), wall = unixMS()
+        return state.withLock { guardState in
+            guard !guardState.closing, !guardState.inputIsolated else {
+                return (nil, "stop_latched", "owned_first_save_channel_closed")
+            }
+            guard guardState.accessibility, guardState.humanInput else {
+                return (nil, "stop_latched", "owned_first_save_permissions_unavailable")
+            }
+            guard now < guardState.hostDeadline, now < guardState.supervisorDeadline else {
+                return (nil, "stop_latched", "owned_first_save_lease_expired")
+            }
+            guard request.guardRevision == guardState.stopRevision,
+                  request.authorityRequest.guardRevision == guardState.stopRevision else {
+                return (nil, "stop_latched", "owned_first_save_guard_revision_changed")
+            }
+            guard request.dependencies == guardState.dependencyRevisions,
+                  ownedFirstSaveDependencyNames.allSatisfy({ guardState.dependencyValidity[$0] == true }) else {
+                return (nil, "stop_latched", "owned_first_save_dependency_revision_changed")
+            }
+            let result = guardState.authority.admitOwnedFirstSave(
+                request.authorityRequest, now: now, wall: wall)
+            guard let deadline = result.0 else {
+                return (nil, result.1, "owned_first_save_authority_" + result.1)
+            }
+            return (NativeOwnedFirstSaveTicket(request: request, deadline: deadline), result.1,
+                "owned_first_save_authority_" + result.1)
+        }
+    }
+    func ownedFirstSaveValidity(_ ticket: NativeOwnedFirstSaveTicket) -> String? {
+        let now = monotonicMS(), wall = unixMS()
+        return state.withLock { guardState in
+            guard ownedFirstSaveExecutionEnabled,
+                  ticket.request.guardRevision == guardState.stopRevision,
+                  ticket.request.dependencies == guardState.dependencyRevisions,
+                  ownedFirstSaveDependencyNames.allSatisfy({ guardState.dependencyValidity[$0] == true }),
+                  !guardState.closing, !guardState.inputIsolated,
+                  guardState.accessibility, guardState.humanInput,
+                  now < guardState.hostDeadline, now < guardState.supervisorDeadline else {
+                return "stop_latched"
+            }
+            return guardState.authority.ownedFirstSaveValidity(
+                ticket.request.authorityRequest, deadline: ticket.deadline, now: now, wall: wall)
+        }
+    }
+    func commitOwnedFirstSave(
+        _ ticket: NativeOwnedFirstSaveTicket,
+        deadlineMS: UInt64,
+        preCommitRevalidate: (() -> String?)?,
+        perform: () -> Bool
+    ) -> NativeOwnedFirstSaveSubmitResponse {
+        let authorityRequest = ticket.request.authorityRequest
+        return submission.withLockIfAvailableUnchecked { _ in
+            let scopeAllowed = ownedFirstSaveExecutionEnabled
+                && ticket.request.authorization.registrationIsCurrent()
+                && ticket.request.authorization.matchesStartupScope(executionScope)
+            let preCommitFailure: String?
+            if scopeAllowed, let preCommitRevalidate { preCommitFailure = preCommitRevalidate() }
+            else { preCommitFailure = scopeAllowed ? nil : "first-save startup scope changed" }
+            let prepared: (NativeOwnedFirstSaveSubmitResponse, NativeAuthorityClock?, UInt64, UInt64) =
+                state.withLock { guardState in
+                    var response = NativeOwnedFirstSaveSubmitResponse(
+                        sessionEpoch: epoch, requestID: authorityRequest.requestID,
+                        intentID: authorityRequest.intentID, grantID: authorityRequest.grantID,
+                        outcome: "rejected", reason: "first-save commit gate closed")
+                    let now = monotonicMS(), wall = unixMS()
+                    guard ownedFirstSaveExecutionEnabled, scopeAllowed,
+                          startupMouseButtonsClear,
+                          !guardState.closing, !guardState.inputIsolated,
+                          guardState.accessibility, guardState.humanInput,
+                          now < guardState.hostDeadline, now < guardState.supervisorDeadline,
+                          authorityRequest.guardRevision == guardState.stopRevision,
+                          ticket.request.dependencies == guardState.dependencyRevisions,
+                          ownedFirstSaveDependencyNames.allSatisfy({ guardState.dependencyValidity[$0] == true }) else {
+                        response.outcome = "stop_latched"
+                        response.reason = "first-save guard, lease or dependency changed before commit"
+                        return (response, nil, 0, 0)
+                    }
+                    if let preCommitFailure {
+                        response.outcome = "context_unresolved"
+                        response.reason = preCommitFailure
+                        return (response, nil, 0, 0)
+                    }
+                    guard now < deadlineMS, now < ticket.deadline else {
+                        response.outcome = "expired"
+                        response.reason = "first-save deadline expired before mutation"
+                        return (response, nil, 0, 0)
+                    }
+                    guard let clock = guardState.authority.clock, wall >= clock.origin,
+                          wall - clock.origin <= authorityRequest.latestStartMS,
+                          wall - clock.origin < authorityRequest.validUntilMS else {
+                        response.outcome = "expired"
+                        response.reason = "first-save intent or grant window expired before mutation"
+                        return (response, nil, 0, 0)
+                    }
+                    if let invalid = guardState.authority.commitOwnedFirstSave(
+                        authorityRequest, deadline: ticket.deadline, now: now, wall: wall) {
+                        response.outcome = invalid
+                        response.reason = "first-save grant was revoked, expired, or already consumed"
+                        return (response, nil, 0, 0)
+                    }
+                    response.submitted = true
+                    response.committed_ms = wall - clock.origin
+                    return (response, clock, wall, now)
+                }
+            let initialResponse = prepared.0
+            guard initialResponse.submitted, let clock = prepared.1 else { return initialResponse }
+            let callSucceeded = perform()
+            let returnedWallMS = unixMS(), returnedUptimeMS = monotonicMS()
+            return state.withLock { guardState in
+                var response = initialResponse
+                let clockTrusted = guardState.authority.checkClock(wall: returnedWallMS, uptime: returnedUptimeMS)
+                let returnedSourceMS = clockTrusted ? inputReturnSourceMSIfTrusted(
+                    clock: clock, committedWallMS: prepared.2, committedUptimeMS: prepared.3,
+                    returnedWallMS: returnedWallMS, returnedUptimeMS: returnedUptimeMS,
+                    validUntilMS: authorityRequest.validUntilMS) : nil
+                response.returned_ms = returnedSourceMS
+                response.outcome = callSucceeded && returnedSourceMS != nil ? "applied" : "unknown"
+                guardState.authority.finishOwnedFirstSave(
+                    authorityRequest, applied: response.outcome == "applied")
+                response.reason = response.outcome == "applied"
+                    ? "first-save AX call returned; document state requires a fresh Source proof"
+                    : returnedSourceMS == nil
+                        ? "first-save input return clock is untrusted; do not replay"
+                        : "first-save AX result is unknown; do not replay"
+                if response.outcome == "unknown" {
+                    if returnedSourceMS == nil { guardState.authority.failedClock = true }
+                    _ = guardState.isolateInput(permit: authorityRequest.permit,
+                        reason: "first-save input result unknown; input isolated; do not replay")
+                }
+                return response
+            }
+        } ?? NativeOwnedFirstSaveSubmitResponse(
+            sessionEpoch: epoch, requestID: authorityRequest.requestID,
+            intentID: authorityRequest.intentID, grantID: authorityRequest.grantID,
+            outcome: "rejected", reason: "first-save submission occupied; intent was not consumed")
     }
     func decodeOwnedValueRequest(_ data: Data) -> NativeOwnedValueRequest? {
         guard ownedValueExecutionEnabled, let registration = ownedRegistration else { return nil }
@@ -932,7 +1240,7 @@ final class GuardState: Sendable {
     }
     func revokeAuthority(_ permit: NativePermit) -> Bool { state.withLock { $0.authority.revoke(permit) } }
     func admitProbe(_ request: NativeProbe, now: UInt64 = monotonicMS(), wall: UInt64 = unixMS()) -> (NativeProbeTicket?, String) {
-        guard !ownedValueExecutionEnabled else { return (nil, "rejected") }
+        guard !ownedValueExecutionEnabled, !ownedFirstSaveExecutionEnabled else { return (nil, "rejected") }
         if request.action == "key_press", (!startupKeyboardClear || executionScope?.allows(request) != true) { return (nil, "rejected") }
         return state.withLock {
             guard !$0.closing, !$0.inputIsolated, $0.accessibility, $0.humanInput, now < $0.hostDeadline, now < $0.supervisorDeadline,
@@ -948,7 +1256,7 @@ final class GuardState: Sendable {
         }
     }
     func admitSubmission(_ request: NativeProbe) -> (NativeProbeTicket?, String) {
-        guard !ownedValueExecutionEnabled else { return (nil, "rejected") }
+        guard !ownedValueExecutionEnabled, !ownedFirstSaveExecutionEnabled else { return (nil, "rejected") }
         guard startupMouseButtonsClear, submissionScopeAllows(request) else { return (nil, "rejected") }
         if request.action == "key_press" {
             let now = monotonicMS(), wall = unixMS()
@@ -965,6 +1273,22 @@ final class GuardState: Sendable {
             guard !$0.closing, $0.accessibility, $0.humanInput, ticket.request.guard_revision == $0.stopRevision,
                   monotonicMS() < $0.hostDeadline, monotonicMS() < $0.supervisorDeadline else { return false }
             return $0.authority.recordMenuOpening(ticket, response: response)
+        }
+    }
+    func recordRowPopupOpening(_ ticket: NativeProbeTicket, response: NativeSubmitResponse) -> Bool {
+        state.withLock {
+            guard !$0.closing, $0.accessibility, $0.humanInput,
+                  ticket.request.guard_revision == $0.stopRevision,
+                  monotonicMS() < $0.hostDeadline, monotonicMS() < $0.supervisorDeadline else { return false }
+            return $0.authority.recordRowPopupOpening(ticket, response: response)
+        }
+    }
+    func recordModalOpening(_ ticket: NativeProbeTicket, response: NativeSubmitResponse) -> Bool {
+        state.withLock {
+            guard !$0.closing, $0.accessibility, $0.humanInput,
+                  ticket.request.guard_revision == $0.stopRevision,
+                  monotonicMS() < $0.hostDeadline, monotonicMS() < $0.supervisorDeadline else { return false }
+            return $0.authority.recordModalOpening(ticket, response: response)
         }
     }
     /// The short state gate orders Stop/revoke with consuming the input intent.
@@ -995,7 +1319,8 @@ final class GuardState: Sendable {
                 var result = NativeSubmitResponse(session_epoch: epoch, request_id: ticket.request.request_id,
                     outcome: "rejected", reason: "atomic commit gate closed")
                 let now = monotonicMS(), wall = unixMS()
-                guard !ownedValueExecutionEnabled, startupMouseButtonsClear, scopeAllowed,
+                guard !ownedValueExecutionEnabled, !ownedFirstSaveExecutionEnabled,
+                      startupMouseButtonsClear, scopeAllowed,
                       !value.closing, !value.inputIsolated, value.accessibility, value.humanInput,
                       now < value.hostDeadline, now < value.supervisorDeadline,
                       ticket.request.guard_revision == value.stopRevision else { return (result, nil, 0, 0) }

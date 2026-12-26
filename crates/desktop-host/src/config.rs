@@ -2,12 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use desktop_ipc::SharedClock;
 use interaction_contracts::desktop::browser::BrowserPageProfile;
 use interaction_contracts::desktop::handshake::Configure;
 use interaction_contracts::desktop::operator::RunMode;
+use interaction_contracts::desktop::owned_first_save::OwnedFirstSaveBootstrap;
 use interaction_contracts::desktop::owned_registration::OwnedDocumentRegistration;
+use interaction_contracts::desktop::owned_untitled_document::OwnedUntitledDocumentRegistration;
 use interaction_engine::engine::NativeBackgroundWindowScope;
 
 use crate::owned_document_bootstrap::OwnedDocumentBootstrap;
@@ -28,6 +31,11 @@ pub struct HostConfig {
     pub native_background_window_scope: Option<NativeBackgroundWindowScope>,
     /// Supplied only by the private main-issued startup prefix.
     pub owned_document_registration: Option<Box<OwnedDocumentRegistration>>,
+    /// Separate private pre-save identity; never a file-backed input grant.
+    pub owned_untitled_document_registration: Option<Box<OwnedUntitledDocumentRegistration>>,
+    /// Private first-save startup data. It carries requested contents to the
+    /// normal Engine authorization path; this field does not itself grant input.
+    pub owned_first_save_bootstrap: Option<Box<OwnedFirstSaveBootstrap>>,
     /// Enabled only by the private Main-issued separate Save authorization.
     pub allow_owned_document_save: bool,
     pub planning_backend: PlanningBackend,
@@ -128,6 +136,91 @@ pub fn background_window_scope_from_configure(
 }
 
 impl HostConfig {
+    /// Build an observation-only Host configuration from the bounded private
+    /// first-save startup prefix. Public Configure settings must match the
+    /// private TextEdit process identity exactly and cannot provide the
+    /// bootstrap themselves.
+    pub fn from_configure_with_first_save_bootstrap(
+        configure: &Configure,
+        bootstrap: Box<OwnedFirstSaveBootstrap>,
+    ) -> Result<Self, String> {
+        let registration = &bootstrap.registration;
+        bootstrap.validate()?;
+        let now_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "invalid private first-save bootstrap")?
+            .as_millis()
+            .try_into()
+            .map_err(|_| "invalid private first-save bootstrap")?;
+        registration.validate_at(now_unix_ms)?;
+
+        let settings = &configure.settings;
+        if settings.get("native_target_pid") != Some(&registration.pid.to_string())
+            || settings.get("native_target_process_start_seconds")
+                != Some(&registration.start_seconds.to_string())
+            || settings.get("native_target_process_start_micros")
+                != Some(&registration.start_micros.to_string())
+        {
+            return Err("first-save process identity does not match private TextEdit scope".into());
+        }
+
+        // The general background-scope parser correctly rejects birth fields
+        // without a background window. For first-save, those same fields bind
+        // the private TextEdit process; validate them above and keep them out
+        // of generic window-scope parsing.
+        let mut observation_configure = configure.clone();
+        observation_configure
+            .settings
+            .remove("native_target_process_start_seconds");
+        observation_configure
+            .settings
+            .remove("native_target_process_start_micros");
+        let mut config = Self::from_configure(&observation_configure)?;
+        if config.initial_mode != RunMode::Observe
+            || config.native_target_bundle.as_deref() != Some("com.apple.TextEdit")
+            || config.native_window_scope.is_some()
+            || config.native_background_window_scope.is_some()
+            || config.owned_document_registration.is_some()
+            || config.owned_untitled_document_registration.is_some()
+            || config.allow_owned_document_save
+            || config.browser_page_profile.is_some()
+            || !matches!(
+                config.planning_backend,
+                PlanningBackend::Unconfigured | PlanningBackend::Model
+            )
+        {
+            return Err("first-save bootstrap requires private observe-only TextEdit scope".into());
+        }
+        config.owned_untitled_document_registration = Some(bootstrap.registration.clone());
+        config.owned_first_save_bootstrap = Some(bootstrap);
+        Ok(config)
+    }
+
+    /// A separate startup pipe carries the pre-save identity; public settings
+    /// cannot manufacture it or mix it with file-backed/foreground grants.
+    pub fn from_configure_with_untitled_bootstrap(
+        configure: &Configure,
+        bootstrap: crate::owned_untitled_document_bootstrap::OwnedUntitledDocumentBootstrap,
+    ) -> Result<Self, String> {
+        let mut config = Self::from_configure(configure)?;
+        let registration = bootstrap.into_registration();
+        if config.initial_mode != RunMode::Observe
+            || config.native_target_bundle.as_deref() != Some("com.apple.TextEdit")
+            || configure.settings.get("native_target_pid") != Some(&registration.pid.to_string())
+            || config.native_window_scope.is_some()
+            || config.native_background_window_scope.is_some()
+            || config.owned_document_registration.is_some()
+            || config.allow_owned_document_save
+            || config.planning_backend != PlanningBackend::Unconfigured
+            || config.browser_page_profile.is_some()
+            || registration.validate_identity().is_err()
+        {
+            return Err("untitled registration requires its private TextEdit scope".into());
+        }
+        config.owned_untitled_document_registration = Some(registration);
+        Ok(config)
+    }
+
     pub fn from_configure(configure: &Configure) -> Result<Self, String> {
         Self::from_configure_with_owned_bootstrap(configure, None)
     }
@@ -240,6 +333,8 @@ impl HostConfig {
             native_window_scope,
             native_background_window_scope,
             owned_document_registration: None,
+            owned_untitled_document_registration: None,
+            owned_first_save_bootstrap: None,
             allow_owned_document_save: false,
             planning_backend,
             browser_page_profile: configure.browser_page_profile,
@@ -313,6 +408,7 @@ impl HostConfig {
 mod tests {
     use super::*;
     use interaction_contracts::desktop::handshake::PeerRole;
+    use interaction_contracts::desktop::owned_first_save::OwnedFirstSaveBootstrap;
     use serde_json::json;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -749,5 +845,227 @@ mod tests {
             HostConfig::from_configure_with_owned_bootstrap(&scoped, Some(owned_bootstrap()))
                 .is_err()
         );
+    }
+
+    fn untitled_bootstrap()
+    -> crate::owned_untitled_document_bootstrap::OwnedUntitledDocumentBootstrap {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let bytes = serde_json::to_vec(&json!({
+            "kind":"untitled_textedit_v1", "version":1,
+            "registration_id":"123e4567-e89b-42d3-a456-426614174000", "task_id":"TEXTEDIT-01",
+            "pid":1234, "start_seconds":1_700_000_000, "start_micros":123456,
+            "executable_path":"/System/Applications/TextEdit.app/Contents/MacOS/TextEdit",
+            "bundle_id":"com.apple.TextEdit", "output_directory":"/private/tmp/owned",
+            "document_name":"cu-mvp-textedit-01.txt", "directory_dev":3, "directory_ino":4,
+            "target_file_absent":true, "issued_unix_ms":now,
+        }))
+        .unwrap();
+        let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
+        framed.extend(bytes);
+        crate::owned_untitled_document_bootstrap::OwnedUntitledDocumentBootstrap::read(
+            &mut &framed[..],
+        )
+        .unwrap()
+    }
+
+    fn first_save_bootstrap() -> Box<OwnedFirstSaveBootstrap> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        Box::new(OwnedFirstSaveBootstrap {
+            registration: Box::new(OwnedUntitledDocumentRegistration {
+                kind: "untitled_textedit_v1".into(),
+                version: 1,
+                registration_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+                task_id: "TEXTEDIT-01".into(),
+                pid: 1234,
+                start_seconds: 1_700_000_000,
+                start_micros: 123_456,
+                executable_path: "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit".into(),
+                bundle_id: "com.apple.TextEdit".into(),
+                output_directory: "/private/tmp/owned".into(),
+                document_name: "cu-mvp-textedit-01.txt".into(),
+                directory_dev: 3,
+                directory_ino: 4,
+                target_file_absent: true,
+                issued_unix_ms: now,
+            }),
+            requested_contents: "Lingxi TextEdit verification TEXTEDIT-01.\n".into(),
+        })
+    }
+
+    fn first_save_configure() -> Configure {
+        let mut configure = configure(None);
+        for (key, value) in [
+            ("native_target_bundle", "com.apple.TextEdit"),
+            ("native_target_pid", "1234"),
+            ("native_target_process_start_seconds", "1700000000"),
+            ("native_target_process_start_micros", "123456"),
+        ] {
+            configure.settings.insert(key.into(), value.into());
+        }
+        configure
+    }
+
+    #[test]
+    fn first_save_bootstrap_is_private_observation_only_and_binds_exact_process_identity() {
+        let public = first_save_configure();
+        // Process-birth claims alone never create a general window scope.
+        assert!(HostConfig::from_configure(&public).is_err());
+        let mut unscoped = public.clone();
+        unscoped
+            .settings
+            .remove("native_target_process_start_seconds");
+        unscoped
+            .settings
+            .remove("native_target_process_start_micros");
+        let plain = HostConfig::from_configure(&unscoped).unwrap();
+        assert!(plain.owned_first_save_bootstrap.is_none());
+        assert!(plain.owned_untitled_document_registration.is_none());
+
+        let config =
+            HostConfig::from_configure_with_first_save_bootstrap(&public, first_save_bootstrap())
+                .unwrap();
+        assert_eq!(config.initial_mode, RunMode::Observe);
+        assert_eq!(
+            config.native_target_bundle.as_deref(),
+            Some("com.apple.TextEdit")
+        );
+        assert!(config.native_window_scope.is_none());
+        assert!(config.native_background_window_scope.is_none());
+        assert!(config.owned_document_registration.is_none());
+        assert_eq!(
+            config.owned_untitled_document_registration.as_deref(),
+            config
+                .owned_first_save_bootstrap
+                .as_ref()
+                .map(|bootstrap| bootstrap.registration.as_ref())
+        );
+        assert!(!config.allow_owned_document_save);
+        let private = config.owned_first_save_bootstrap.unwrap();
+        assert_eq!(private.registration.pid, 1234);
+
+        let mut model = public.clone();
+        model
+            .settings
+            .insert("planning_backend".into(), "model".into());
+        assert_eq!(
+            HostConfig::from_configure_with_first_save_bootstrap(&model, first_save_bootstrap())
+                .unwrap()
+                .planning_backend,
+            PlanningBackend::Model,
+            "a valid private startup can use the normal model backend"
+        );
+
+        for (key, value) in [
+            ("native_target_pid", "1235"),
+            ("native_target_pid", "01234"),
+            ("native_target_process_start_seconds", "1700000001"),
+            ("native_target_process_start_micros", "0123456"),
+        ] {
+            let mut mismatch = public.clone();
+            mismatch.settings.insert(key.into(), value.into());
+            assert!(
+                HostConfig::from_configure_with_first_save_bootstrap(
+                    &mismatch,
+                    first_save_bootstrap()
+                )
+                .is_err(),
+                "{key}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_save_bootstrap_rejects_nonobserve_or_mixed_scopes_and_stale_identity() {
+        let base = first_save_configure();
+        for (key, value) in [
+            ("initial_mode", "execute"),
+            ("native_target_window_id", "window-7"),
+            ("native_background_window_id", "window-7"),
+            ("owned_save", "1"),
+            ("planning_backend", "owned_reference"),
+        ] {
+            let mut mixed = base.clone();
+            mixed.settings.insert(key.into(), value.into());
+            assert!(
+                HostConfig::from_configure_with_first_save_bootstrap(
+                    &mixed,
+                    first_save_bootstrap()
+                )
+                .is_err(),
+                "{key}={value}"
+            );
+        }
+
+        let mut browser = base.clone();
+        browser.browser_page_profile = Some(
+            interaction_contracts::desktop::browser::BrowserPageProfile::FixtureBackgroundOption,
+        );
+        assert!(
+            HostConfig::from_configure_with_first_save_bootstrap(&browser, first_save_bootstrap())
+                .is_err()
+        );
+
+        let mut stale = first_save_bootstrap();
+        stale.registration.issued_unix_ms -= 6_000;
+        assert!(HostConfig::from_configure_with_first_save_bootstrap(&base, stale).is_err());
+
+        let mut missing_birth = base;
+        missing_birth
+            .settings
+            .remove("native_target_process_start_micros");
+        assert!(
+            HostConfig::from_configure_with_first_save_bootstrap(
+                &missing_birth,
+                first_save_bootstrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn untitled_bootstrap_is_private_and_does_not_grant_file_backed_or_model_authority() {
+        let mut c = configure(None);
+        c.settings
+            .insert("native_target_bundle".into(), "com.apple.TextEdit".into());
+        c.settings.insert("native_target_pid".into(), "1234".into());
+        c.settings.insert(
+            "owned_untitled_document_registration".into(),
+            "untrusted public claim".into(),
+        );
+        assert!(
+            HostConfig::from_configure(&c)
+                .unwrap()
+                .owned_untitled_document_registration
+                .is_none()
+        );
+        let config =
+            HostConfig::from_configure_with_untitled_bootstrap(&c, untitled_bootstrap()).unwrap();
+        assert_eq!(
+            config.owned_untitled_document_registration.unwrap().task_id,
+            "TEXTEDIT-01"
+        );
+        assert!(config.owned_document_registration.is_none());
+        assert!(!config.allow_owned_document_save);
+        for (key, value) in [
+            ("native_target_pid", "1235"),
+            ("native_target_pid", "01234"),
+            ("initial_mode", "execute"),
+            ("planning_backend", "model"),
+            ("native_target_bundle", "other.app"),
+        ] {
+            let mut changed = c.clone();
+            changed.settings.insert(key.into(), value.into());
+            assert!(
+                HostConfig::from_configure_with_untitled_bootstrap(&changed, untitled_bootstrap())
+                    .is_err(),
+                "{key}"
+            );
+        }
     }
 }

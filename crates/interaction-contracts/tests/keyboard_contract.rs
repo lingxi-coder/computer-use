@@ -75,7 +75,12 @@ fn snapshot() -> StructureSnapshot {
         clock_domain: "native/1/monotonic".into(),
         identity_boundary: None,
         frame_ref: None,
+        modal_context: None,
+        modal_completion_context: None,
+        modal_parent_activation_context: None,
+        row_revisit: None,
         owned_document_evidence: None,
+        owned_untitled_document_evidence: None,
         source_sequence: 2,
         observed_ms: 100,
         app: AppIdentity {
@@ -182,6 +187,8 @@ fn proof() -> BindingProof {
         device_context: evidence.device_context,
         menu_scope: None,
         focus_scope: Some(scope),
+        row_popup_scope: None,
+        modal_scope: None,
     }
 }
 
@@ -351,7 +358,7 @@ fn focus_cannot_coexist_with_menu_evidence_or_menu_layers() {
     });
     assert_eq!(
         bad.validate().unwrap_err(),
-        "menu and focused-control scopes are mutually exclusive"
+        "menu, focused-control, row-popup and modal scopes are mutually exclusive"
     );
 }
 

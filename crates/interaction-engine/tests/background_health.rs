@@ -219,7 +219,12 @@ fn background_snapshot(sequence: u64, observed_ms: u64) -> StructureSnapshot {
         window_context: None,
         table_viewports: Vec::new(),
         table_scope_search: None,
+        modal_context: None,
+        modal_completion_context: None,
+        modal_parent_activation_context: None,
+        row_revisit: None,
         owned_document_evidence: None,
+        owned_untitled_document_evidence: None,
     }
 }
 

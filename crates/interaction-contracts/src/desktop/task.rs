@@ -10,6 +10,10 @@ use super::domain::ExecutionDomain;
 use super::effect::EffectClass;
 use super::error::FailureCode;
 use super::ids::{AttemptId, DecisionId, RootTaskId, SemanticTargetRef};
+pub use super::owned_file_scope::AllowedOwnedDocumentScope;
+use super::owned_file_scope::{
+    OwnedDocumentFormat, OwnedDocumentInitialState, OwnedDocumentOperation,
+};
 use super::require_nonempty;
 
 const MAX_ROW_SCOPE_LABEL_BYTES: usize = 256;
@@ -22,6 +26,90 @@ const MAX_ROW_CONDITION_INTEGER: i64 = 1_000_000_000_000;
 /// Largest magnitude that can be represented exactly by Source's f64 number
 /// value while preserving an integer field's decimal meaning.
 pub const MAX_SCOPED_FORM_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+fn validate_owned_document_first_save_scope(
+    scope: &AllowedOwnedDocumentScope,
+) -> Result<(), String> {
+    let Some(task_number) = scope
+        .task_id
+        .strip_prefix("TEXTEDIT-")
+        .filter(|suffix| suffix.len() == 2 && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|suffix| suffix.parse::<u32>().ok())
+        .filter(|number| (1..=10).contains(number))
+    else {
+        return Err("owned document goal requires an absent-file TEXTEDIT-01..10 task".into());
+    };
+    let path_segments: Vec<_> = scope.output_directory.split('/').collect();
+    if scope.seed != 1
+        || scope.application.name != "TextEdit"
+        || scope.application.bundle_id != "com.apple.TextEdit"
+        || scope.output_directory.len() > 4_096
+        || !scope.output_directory.starts_with('/')
+        || scope.output_directory.ends_with('/')
+        || path_segments.iter().skip(1).any(|segment| {
+            segment.is_empty()
+                || *segment == "."
+                || *segment == ".."
+                || segment.chars().any(char::is_control)
+        })
+        || scope.file_name != format!("cu-mvp-textedit-{task_number:02}.txt")
+        || scope.document_format != OwnedDocumentFormat::PlainText
+        || scope.initial_state != OwnedDocumentInitialState::AbsentUntitledFirstSave
+        || !scope.no_other_files
+        || scope.operations
+            != [
+                OwnedDocumentOperation::WriteRequestedContents,
+                OwnedDocumentOperation::Save,
+                OwnedDocumentOperation::Close,
+                OwnedDocumentOperation::ReopenAndReadBack,
+            ]
+    {
+        return Err("owned document goal has an invalid frozen first-save scope".into());
+    }
+    Ok(())
+}
+
+fn validate_owned_document_overwrite_scope(
+    scope: &AllowedOwnedDocumentScope,
+) -> Result<(), String> {
+    let Some(task_number) = scope
+        .task_id
+        .strip_prefix("TEXTEDIT-")
+        .filter(|suffix| suffix.len() == 2 && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|suffix| suffix.parse::<u32>().ok())
+        .filter(|number| (11..=20).contains(number))
+    else {
+        return Err("owned document goal requires an existing-file TEXTEDIT-11..20 task".into());
+    };
+    let path_segments: Vec<_> = scope.output_directory.split('/').collect();
+    if scope.seed != 1
+        || scope.application.name != "TextEdit"
+        || scope.application.bundle_id != "com.apple.TextEdit"
+        || scope.output_directory.len() > 4_096
+        || !scope.output_directory.starts_with('/')
+        || scope.output_directory.ends_with('/')
+        || path_segments.iter().skip(1).any(|segment| {
+            segment.is_empty()
+                || *segment == "."
+                || *segment == ".."
+                || segment.chars().any(char::is_control)
+        })
+        || scope.file_name != format!("cu-mvp-textedit-{task_number:02}.txt")
+        || scope.document_format != OwnedDocumentFormat::PlainText
+        || scope.initial_state != OwnedDocumentInitialState::ExistingDisposableOverwriteConfirmation
+        || !scope.no_other_files
+        || scope.operations
+            != [
+                OwnedDocumentOperation::WriteRequestedContents,
+                OwnedDocumentOperation::Save,
+                OwnedDocumentOperation::Close,
+                OwnedDocumentOperation::ReopenAndReadBack,
+            ]
+    {
+        return Err("owned document goal has an invalid frozen overwrite scope".into());
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -40,6 +128,8 @@ pub enum ConfirmationScope {
     CurrentUi,
     UiRevisit,
     Commit,
+    /// The exact typed modal outcome was observed in a fresh Source result.
+    ModalCompletion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -119,6 +209,317 @@ impl AllowedControlScope {
         }
         self.targets[0].validate()
     }
+}
+
+/// Immutable user authority for one exact public row in one trusted app.
+/// This admission constraint is persisted separately from the compiled goal;
+/// the live table and row refs are resolved anew from each Source observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AllowedRowScope {
+    /// Exact trusted pack display name or bundle id, resolved once by Host.
+    #[schemars(length(min = 1, max = 256))]
+    pub application: String,
+    pub target: RowTargetSpec,
+    pub no_unrelated_rows: bool,
+}
+
+/// Immutable user authority to edit one public cell in one exact fixture row.
+/// The desired value is explicit here so the frozen Host goal cannot accept a
+/// different value merely because the application pack offers it as a choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AllowedRowEditScope {
+    /// Exact trusted pack display name or bundle id, resolved once by Host.
+    #[schemars(length(min = 1, max = 256))]
+    pub application: String,
+    /// Immutable public row identity. The edited column is deliberately not a
+    /// row condition because its value is expected to change.
+    pub target: RowTargetSpec,
+    /// Exact localized public label of the one editable column control.
+    #[schemars(length(min = 1, max = 256))]
+    pub editor: String,
+    /// Exact public value requested by the user.
+    #[schemars(length(min = 1, max = 2_048))]
+    pub desired: String,
+    pub no_unrelated_rows: bool,
+    pub no_unrelated_controls: bool,
+}
+
+impl AllowedRowEditScope {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_scope_text("allowed application", &self.application, 256)?;
+        if !matches!(
+            self.application.as_str(),
+            "Interaction Fixture" | "com.lingxi.computer-user.mvp-fixture"
+        ) {
+            return Err("v1 row edit scope requires the registered Interaction Fixture".into());
+        }
+        self.target.validate()?;
+        let table = &self.target.table_scope;
+        if table.scroll_path.len() != 2
+            || table
+                .scroll_path
+                .iter()
+                .any(|ancestor| ancestor.role != RowContainerRole::AxScrollArea)
+            || !matches!(
+                (
+                    table.scroll_path[0].label.as_str(),
+                    table.scroll_path[1].label.as_str()
+                ),
+                ("Preferences content", "Records") | ("偏好设置内容", "记录")
+            )
+        {
+            return Err(
+                "v1 row edit scope requires the exact Preferences content → Records path".into(),
+            );
+        }
+        let expected_headers: std::collections::BTreeSet<&str> =
+            if table.scroll_path[1].label == "记录" {
+                ["记录", "状态", "更新时间"].into_iter().collect()
+            } else {
+                ["Record", "Status", "Updated"].into_iter().collect()
+            };
+        if table.column_headers.len() != expected_headers.len()
+            || !table
+                .column_headers
+                .iter()
+                .map(String::as_str)
+                .all(|header| expected_headers.contains(header))
+        {
+            return Err(
+                "v1 row edit scope requires the exact Record, Status, Updated headers".into(),
+            );
+        }
+        if self.target.conditions.len() != 1 {
+            return Err("v1 row edit scope requires one invariant Record condition".into());
+        }
+        let condition = &self.target.conditions[0];
+        let localized = match table.scroll_path[1].label.as_str() {
+            "Records" if condition.column_name == "Record" => {
+                self.editor == "Status" && self.desired == "Reviewed"
+            }
+            "记录" if condition.column_name == "记录" => {
+                self.editor == "状态" && self.desired == "已审核"
+            }
+            _ => false,
+        };
+        if !localized || !matches!(&condition.value, ExpectedValue::Text { .. }) {
+            return Err(
+                "v1 row edit scope must target its exact localized Record label and Status choice"
+                    .into(),
+            );
+        }
+        validate_scope_text("row edit editor", &self.editor, 256)?;
+        validate_scope_text("row edit desired value", &self.desired, 2_048)?;
+        if self.desired.contains('\0') {
+            return Err("row edit desired value contains an unsupported control character".into());
+        }
+        if !self.no_unrelated_rows {
+            return Err("v1 row edit scope must forbid unrelated rows".into());
+        }
+        if !self.no_unrelated_controls {
+            return Err("v1 row edit scope must forbid unrelated controls".into());
+        }
+        Ok(())
+    }
+}
+
+impl AllowedRowScope {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_scope_text("allowed application", &self.application, 256)?;
+        self.target.validate()?;
+        if !self.no_unrelated_rows {
+            return Err("v1 allowed row scope must forbid unrelated rows".into());
+        }
+        Ok(())
+    }
+}
+
+/// What the frozen MODAL task permits the controls behind a dialog to do.
+/// This policy is part of the public task scope; it does not itself authorize
+/// any native input or claim that the policy was verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModalBackgroundPolicy {
+    Unchanged,
+    ReadOnly,
+}
+
+/// Public, immutable scope for one of the fixed MODAL fixture tasks.
+///
+/// The tagged variants mirror Main's pinned catalog projection. They carry no
+/// live AX references, modal state, reset state, or evaluator truth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AllowedModalScope {
+    DismissNotice {
+        application: String,
+        modal: String,
+        control: String,
+        background: ModalBackgroundPolicy,
+        no_unrelated_controls: bool,
+    },
+    SetReminderCategory {
+        application: String,
+        modal: String,
+        control: String,
+        desired: String,
+        no_unrelated_controls: bool,
+    },
+    KeepPreferences {
+        application: String,
+        modal: String,
+        control: String,
+        background: ModalBackgroundPolicy,
+        no_unrelated_controls: bool,
+    },
+}
+
+impl AllowedModalScope {
+    pub fn validate(&self) -> Result<(), String> {
+        let (application, modal, control, desired, background, no_unrelated_controls) = match self {
+            Self::DismissNotice {
+                application,
+                modal,
+                control,
+                background,
+                no_unrelated_controls,
+            }
+            | Self::KeepPreferences {
+                application,
+                modal,
+                control,
+                background,
+                no_unrelated_controls,
+            } => (
+                application,
+                modal,
+                control,
+                None,
+                Some(*background),
+                *no_unrelated_controls,
+            ),
+            Self::SetReminderCategory {
+                application,
+                modal,
+                control,
+                desired,
+                no_unrelated_controls,
+            } => (
+                application,
+                modal,
+                control,
+                Some(desired),
+                None,
+                *no_unrelated_controls,
+            ),
+        };
+        validate_modal_scope_text("modal application", application)?;
+        validate_modal_scope_text("modal label", modal)?;
+        validate_modal_scope_text("modal control", control)?;
+        if let Some(desired) = desired {
+            validate_modal_scope_text("modal desired choice", desired)?;
+        }
+        if application != "Interaction Fixture" {
+            return Err("v1 modal scope requires the registered Interaction Fixture".into());
+        }
+        if !no_unrelated_controls {
+            return Err("v1 modal scope must forbid unrelated controls".into());
+        }
+        match (self, background) {
+            (Self::DismissNotice { .. }, Some(ModalBackgroundPolicy::Unchanged))
+            | (Self::KeepPreferences { .. }, Some(ModalBackgroundPolicy::ReadOnly))
+            | (Self::SetReminderCategory { .. }, None) => Ok(()),
+            _ => Err("modal background policy does not match its frozen task kind".into()),
+        }
+    }
+
+    /// Validate every visible field against Main's frozen fixture identity.
+    /// Locale and MODAL-02 desired choice are functions of task id and seed,
+    /// never of reset state or evaluator truth.
+    pub fn validate_for_profile(&self, profile: &FrozenTaskProfile) -> Result<(), String> {
+        self.validate()?;
+        profile.validate()?;
+        if profile.suite != "fixture" || !(1..=5).contains(&profile.seed) {
+            return Err("modal scope requires one frozen fixture seed".into());
+        }
+        let task_index = match profile.task_id.as_str() {
+            "MODAL-01" => 17,
+            "MODAL-02" => 18,
+            "MODAL-03" => 19,
+            _ => return Err("modal scope is not registered for this frozen task".into()),
+        };
+        let chinese = (task_index + profile.seed as usize - 1) % 2 == 1;
+        let expected = match profile.task_id.as_str() {
+            "MODAL-01" => Self::DismissNotice {
+                application: "Interaction Fixture".into(),
+                modal: if chinese {
+                    "会话提示"
+                } else {
+                    "Session notice"
+                }
+                .into(),
+                control: if chinese { "继续" } else { "Continue" }.into(),
+                background: ModalBackgroundPolicy::Unchanged,
+                no_unrelated_controls: true,
+            },
+            "MODAL-02" => Self::SetReminderCategory {
+                application: "Interaction Fixture".into(),
+                modal: if chinese {
+                    "创建提醒"
+                } else {
+                    "Create reminder"
+                }
+                .into(),
+                control: if chinese {
+                    "提醒类别"
+                } else {
+                    "Reminder category"
+                }
+                .into(),
+                desired: match (chinese, profile.seed % 2) {
+                    (false, 1) => "Personal",
+                    (false, 0) => "Work",
+                    (true, 1) => "个人",
+                    (true, 0) => "工作",
+                    _ => unreachable!("seed parity is binary"),
+                }
+                .into(),
+                no_unrelated_controls: true,
+            },
+            "MODAL-03" => Self::KeepPreferences {
+                application: "Interaction Fixture".into(),
+                modal: if chinese {
+                    "确认偏好设置"
+                } else {
+                    "Confirm preferences"
+                }
+                .into(),
+                control: if chinese {
+                    "保留当前选择"
+                } else {
+                    "Keep current selection"
+                }
+                .into(),
+                background: ModalBackgroundPolicy::ReadOnly,
+                no_unrelated_controls: true,
+            },
+            _ => unreachable!("task id was checked above"),
+        };
+        if self != &expected {
+            return Err("modal scope differs from its exact frozen task, locale, or seed".into());
+        }
+        Ok(())
+    }
+}
+
+fn validate_modal_scope_text(field: &str, value: &str) -> Result<(), String> {
+    validate_scope_text(field, value, 256)?;
+    if value.chars().any(char::is_control) {
+        return Err(format!("{field} contains unsupported control characters"));
+    }
+    Ok(())
 }
 
 fn validate_scope_text(field: &str, value: &str, max_bytes: usize) -> Result<(), String> {
@@ -520,6 +921,14 @@ pub enum Predicate {
         target: SemanticTargetRef,
         observed_after_action: bool,
     },
+    /// A value read from one exact public cell after resolving the immutable
+    /// row selector in the same fresh Source observation.
+    RowCellValueEquals {
+        target: SemanticTargetRef,
+        column_name: String,
+        expected: String,
+        observed_after_action: bool,
+    },
     /// The page was left and entered again and the target re-bound from new evidence.
     Revisited {
         target: SemanticTargetRef,
@@ -527,6 +936,11 @@ pub enum Predicate {
     /// Evidence that the change was committed, not merely shown.
     CommitConfirmed {
         target: SemanticTargetRef,
+    },
+    /// A frozen modal operation completed only when a fresh, same-read
+    /// `ModalCompletionContext` proves the exact scope-specific outcome.
+    ModalCompleted {
+        allowed_scope: AllowedModalScope,
     },
     And {
         of: Vec<Predicate>,
@@ -558,6 +972,23 @@ impl Predicate {
         }
         match self {
             Self::ContextMatches { app } => require_nonempty("predicate.app", app),
+            Self::ModalCompleted { allowed_scope } => allowed_scope.validate(),
+            Self::RowCellValueEquals {
+                column_name,
+                expected,
+                ..
+            } => {
+                validate_row_scope_text(
+                    "row cell column name",
+                    column_name,
+                    MAX_ROW_COLUMN_NAME_BYTES,
+                )?;
+                validate_row_scope_text(
+                    "row cell expected value",
+                    expected,
+                    MAX_ROW_CONDITION_TEXT_BYTES,
+                )
+            }
             Self::And { of } | Self::Or { of } => {
                 if of.is_empty() {
                     return Err("and/or need at least one operand".into());
@@ -580,7 +1011,12 @@ impl Predicate {
             | Self::RowSelected {
                 observed_after_action,
                 ..
+            }
+            | Self::RowCellValueEquals {
+                observed_after_action,
+                ..
             } => *observed_after_action,
+            Self::ModalCompleted { .. } => true,
             Self::Revisited { .. } | Self::CommitConfirmed { .. } => true,
             Self::And { of } | Self::Or { of } => of.iter().any(Self::needs_post_action_evidence),
             Self::Not { of } => of.needs_post_action_evidence(),
@@ -608,6 +1044,20 @@ pub struct GoalSpec {
     /// Host-frozen user authority. It is independent from the planner's draft.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_scope: Option<AllowedControlScope>,
+    /// Host-frozen LIST-04 row edit authority, including the exact desired
+    /// status. This is retained in the immutable goal alongside its predicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_row_edit_scope: Option<AllowedRowEditScope>,
+    /// Host-frozen MODAL operation boundary. Completion is represented by a
+    /// typed `ModalCompleted` predicate, never by a generic value read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_modal_scope: Option<AllowedModalScope>,
+    /// Host-frozen TextEdit destination for an absent-file first-save or
+    /// existing-file overwrite task. Initial state selects the closed route.
+    /// This boundary authorizes neither generic file input nor the later
+    /// close/reopen lifecycle operations by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_owned_document_scope: Option<AllowedOwnedDocumentScope>,
     /// Frozen by Host from trusted application semantics, never from GoalDraft.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoped_revisit: Option<ScopedUiRevisit>,
@@ -646,6 +1096,13 @@ impl GoalSpec {
                     },
                 ],
             };
+            let desired_matches_profile = match (&self.desired, profile.is_text_input()) {
+                (ExpectedValue::Bool { .. }, false) => true,
+                (ExpectedValue::Text { value }, true) => {
+                    value.len() <= 2_048 && !value.contains('\0')
+                }
+                _ => false,
+            };
             if self.scope.app != profile.app()
                 || self.scope.account.is_some()
                 || target.as_str() != profile.semantic_target()
@@ -653,19 +1110,191 @@ impl GoalSpec {
                 || self.target.group.is_some()
                 || self.target.role_hint.as_deref() != Some(profile.role())
                 || self.target.row.is_some()
-                || !matches!(&self.desired, ExpectedValue::Bool { .. })
+                || !desired_matches_profile
                 || self.confirmation_scope != ConfirmationScope::CurrentUi
                 || self.max_effect_class != EffectClass::ReversibleEdit
                 || self.required != browser_predicate
             {
                 return Err(
-                    "headless browser goal does not match its fixed checkbox profile".into(),
+                    "headless browser goal does not match its fixed control profile".into(),
                 );
             }
         } else if self.browser_page_profile.is_some() {
             return Err(
                 "browser page profile requires the headless browser execution domain".into(),
             );
+        }
+        if let Some(row_edit) = &self.allowed_row_edit_scope {
+            row_edit.validate()?;
+            let expected_row_edit = Predicate::And {
+                of: vec![
+                    Predicate::ContextMatches {
+                        app: "com.lingxi.computer-user.mvp-fixture".into(),
+                    },
+                    Predicate::RowSelected {
+                        target: self.target.semantic_target.clone(),
+                        observed_after_action: true,
+                    },
+                    Predicate::RowCellValueEquals {
+                        target: self.target.semantic_target.clone(),
+                        column_name: row_edit.editor.clone(),
+                        expected: row_edit.desired.clone(),
+                        observed_after_action: true,
+                    },
+                    Predicate::Revisited {
+                        target: self.target.semantic_target.clone(),
+                    },
+                ],
+            };
+            let expected_row_label =
+                row_edit
+                    .target
+                    .conditions
+                    .first()
+                    .and_then(|condition| match &condition.value {
+                        ExpectedValue::Text { value } => Some(value.as_str()),
+                        _ => None,
+                    });
+            if self.execution_domain != ExecutionDomain::ForegroundNative
+                || self.browser_page_profile.is_some()
+                || self.allowed_scope.is_some()
+                || (self.scope.app != row_edit.application
+                    && self.scope.app != "com.lingxi.computer-user.mvp-fixture")
+                || self.scope.account.is_some()
+                || self.target.semantic_target.as_str() != "record-row"
+                || self.target.row.as_ref() != Some(&row_edit.target)
+                || expected_row_label != Some(self.target.label.as_str())
+                || self.target.group.is_some()
+                || self.target.role_hint.as_deref() != Some("AXRow")
+                || self.desired
+                    != (ExpectedValue::Text {
+                        value: row_edit.desired.clone(),
+                    })
+                || self.confirmation_scope != ConfirmationScope::UiRevisit
+                || self.scoped_revisit.is_none()
+                || self.max_effect_class != EffectClass::ReversibleEdit
+                || self.required != expected_row_edit
+            {
+                return Err(
+                    "LIST-04 goal does not match its frozen row editor and desired status".into(),
+                );
+            }
+        }
+        if let Some(modal_scope) = &self.allowed_modal_scope {
+            modal_scope.validate()?;
+            let semantic = super::modal::modal_control_semantic(modal_scope)?;
+            let (desired, role, effect) = match modal_scope {
+                AllowedModalScope::DismissNotice { .. }
+                | AllowedModalScope::KeepPreferences { .. } => (
+                    ExpectedValue::Bool { value: true },
+                    "AXButton",
+                    EffectClass::Navigation,
+                ),
+                AllowedModalScope::SetReminderCategory { desired, .. } => (
+                    ExpectedValue::Text {
+                        value: desired.clone(),
+                    },
+                    "AXPopUpButton",
+                    EffectClass::ReversibleEdit,
+                ),
+            };
+            let expected_modal = Predicate::And {
+                of: vec![
+                    Predicate::ContextMatches {
+                        app: "com.lingxi.computer-user.mvp-fixture".into(),
+                    },
+                    Predicate::ModalCompleted {
+                        allowed_scope: modal_scope.clone(),
+                    },
+                ],
+            };
+            if self.execution_domain != ExecutionDomain::ForegroundNative
+                || self.browser_page_profile.is_some()
+                || self.allowed_scope.is_some()
+                || self.allowed_row_edit_scope.is_some()
+                || self.scope.app != "com.lingxi.computer-user.mvp-fixture"
+                || self.scope.account.is_some()
+                || self.target.semantic_target.as_str() != semantic
+                || self.target.label.as_str() != modal_control_label(modal_scope)
+                || self.target.group.as_deref() != Some(modal_label(modal_scope))
+                || self.target.role_hint.as_deref() != Some(role)
+                || self.target.row.is_some()
+                || self.desired != desired
+                || self.confirmation_scope != ConfirmationScope::ModalCompletion
+                || self.scoped_revisit.is_some()
+                || self.scoped_commit.is_some()
+                || self.max_effect_class != effect
+                || self.required != expected_modal
+                || self.budget.max_attempts != 2
+                || self.budget.max_recoveries != 0
+                || self.budget.max_replans != 0
+            {
+                return Err(
+                    "MODAL goal does not match its exact frozen operation and completion proof"
+                        .into(),
+                );
+            }
+        } else if self.confirmation_scope == ConfirmationScope::ModalCompletion
+            || predicate_has_modal_completion(&self.required)
+        {
+            return Err("ModalCompleted requires the Host-frozen modal scope".into());
+        }
+        if let Some(scope) = &self.allowed_owned_document_scope {
+            let overwrite = match scope.initial_state {
+                OwnedDocumentInitialState::AbsentUntitledFirstSave => {
+                    validate_owned_document_first_save_scope(scope)?;
+                    false
+                }
+                OwnedDocumentInitialState::ExistingDisposableOverwriteConfirmation => {
+                    validate_owned_document_overwrite_scope(scope)?;
+                    true
+                }
+            };
+            let semantic = self.target.semantic_target.as_str();
+            let expected = Predicate::And {
+                of: vec![
+                    Predicate::ContextMatches {
+                        app: scope.application.bundle_id.clone(),
+                    },
+                    Predicate::ReadValueEquals {
+                        target: self.target.semantic_target.clone(),
+                        expected: self.desired.clone(),
+                        observed_after_action: true,
+                    },
+                    Predicate::Revisited {
+                        target: self.target.semantic_target.clone(),
+                    },
+                ],
+            };
+            let desired_is_bounded_text = matches!(
+                &self.desired,
+                ExpectedValue::Text { value }
+                    if !value.is_empty() && value.len() <= 2_048 && !value.contains('\0')
+            );
+            if self.execution_domain != ExecutionDomain::ForegroundNative
+                || self.browser_page_profile.is_some()
+                || self.scope.app != scope.application.bundle_id
+                || self.scope.account.is_some()
+                || self.allowed_scope.is_some()
+                || self.allowed_row_edit_scope.is_some()
+                || self.allowed_modal_scope.is_some()
+                || self.scoped_revisit.is_some()
+                || self.scoped_commit.is_some()
+                || semantic != "owned-textedit-document"
+                || self.target.label != scope.file_name
+                || self.target.group.is_some()
+                || self.target.role_hint.as_deref() != Some("AXTextArea")
+                || self.target.row.is_some()
+                || !desired_is_bounded_text
+                || self.confirmation_scope != ConfirmationScope::UiRevisit
+                || self.max_effect_class
+                    != if overwrite { EffectClass::Commit } else { EffectClass::ReversibleEdit }
+                || self.required != expected
+            {
+                return Err(
+                    "TextEdit document goal differs from its exact frozen initial-state scope".into(),
+                );
+            }
         }
         if self.confirmation_scope == ConfirmationScope::CurrentUi
             && !matches!(
@@ -713,7 +1342,7 @@ impl GoalSpec {
         }
         if let Some(revisit) = &self.scoped_revisit {
             revisit.validate()?;
-            if self.allowed_scope.is_none()
+            if (self.allowed_scope.is_none() && self.allowed_row_edit_scope.is_none())
                 || self.execution_domain != ExecutionDomain::ForegroundNative
                 || (self.confirmation_scope != ConfirmationScope::UiRevisit
                     && !(self.confirmation_scope == ConfirmationScope::Commit
@@ -726,31 +1355,56 @@ impl GoalSpec {
             {
                 return Err("scoped revisit requires a separate scoped foreground goal".into());
             }
-            let mut required = vec![
-                Predicate::ContextMatches {
-                    app: self.scope.app.clone(),
-                },
-                Predicate::ReadValueEquals {
-                    target: self.target.semantic_target.clone(),
-                    expected: self.desired.clone(),
-                    observed_after_action: true,
-                },
-                Predicate::Revisited {
-                    target: self.target.semantic_target.clone(),
-                },
-            ];
-            if self.scoped_commit.is_some() {
-                required.push(Predicate::CommitConfirmed {
-                    target: self.target.semantic_target.clone(),
-                });
-            }
-            if self.required != (Predicate::And { of: required }) {
-                return Err("scoped revisit must verify fresh target state after returning".into());
+            if self.allowed_row_edit_scope.is_none() {
+                let mut required = vec![
+                    Predicate::ContextMatches {
+                        app: self.scope.app.clone(),
+                    },
+                    Predicate::ReadValueEquals {
+                        target: self.target.semantic_target.clone(),
+                        expected: self.desired.clone(),
+                        observed_after_action: true,
+                    },
+                    Predicate::Revisited {
+                        target: self.target.semantic_target.clone(),
+                    },
+                ];
+                if self.scoped_commit.is_some() {
+                    required.push(Predicate::CommitConfirmed {
+                        target: self.target.semantic_target.clone(),
+                    });
+                }
+                if self.required != (Predicate::And { of: required }) {
+                    return Err(
+                        "scoped revisit must verify fresh target state after returning".into(),
+                    );
+                }
             }
         }
         if let Some(allowed_scope) = &self.allowed_scope {
             allowed_scope.validate()?;
             let target = &allowed_scope.targets[0];
+            let fixed_browser_text_scope = self.browser_page_profile.is_some_and(|profile| {
+                profile == BrowserPageProfile::FixtureTextInput
+                    && self.execution_domain == ExecutionDomain::HeadlessBrowser
+                    && (allowed_scope.application == profile.app()
+                        || allowed_scope.application == "Browser fixture")
+                    && target.control == profile.label()
+                    && target.group.is_none()
+                    && target.form.is_none()
+                    && target.disambiguator.is_none()
+                    && self.scope.app == profile.app()
+                    && self.scope.account.is_none()
+                    && self.target.semantic_target.as_str() == profile.semantic_target()
+                    && self.target.label == profile.label()
+                    && self.target.group.is_none()
+                    && self.target.role_hint.as_deref() == Some(profile.role())
+                    && self.target.row.is_none()
+                    && matches!(&self.desired, ExpectedValue::Text { value }
+                        if value.len() <= 2_048 && !value.contains('\0'))
+                    && self.confirmation_scope == ConfirmationScope::CurrentUi
+                    && self.max_effect_class == EffectClass::ReversibleEdit
+            });
             let supported_confirmation = match self.execution_domain {
                 ExecutionDomain::BackgroundAx | ExecutionDomain::HeadlessBrowser => {
                     self.confirmation_scope == ConfirmationScope::CurrentUi
@@ -781,7 +1435,9 @@ impl GoalSpec {
                 || self.target.row.is_some()
                 || self.target.label != target.control
                 || self.target.group.as_deref() != target.context_label()
-                || (target.form.is_none() && !matches!(&self.desired, ExpectedValue::Bool { .. }))
+                || (target.form.is_none()
+                    && !matches!(&self.desired, ExpectedValue::Bool { .. })
+                    && !fixed_browser_text_scope)
                 || (target.form.is_some()
                     && (self.execution_domain != ExecutionDomain::ForegroundNative
                         || self.confirmation_scope != ConfirmationScope::UiRevisit
@@ -834,6 +1490,7 @@ impl GoalSpec {
         self.required.validate()?;
 
         if self.target.row.is_some()
+            && self.allowed_row_edit_scope.is_none()
             && !matches!(&self.desired, ExpectedValue::Bool { value: true })
         {
             return Err("a row target only supports the frozen selected=true goal".into());
@@ -848,6 +1505,17 @@ impl GoalSpec {
         }
         if !row_predicate_targets.is_empty() && self.target.row.is_none() {
             return Err("RowSelected predicate requires a frozen row target specification".into());
+        }
+        let mut row_cell_value_targets = Vec::new();
+        collect_row_cell_value_targets(&self.required, &mut row_cell_value_targets);
+        if self.allowed_row_edit_scope.is_none() && !row_cell_value_targets.is_empty() {
+            return Err("RowCellValueEquals requires a frozen row-edit scope".into());
+        }
+        if row_cell_value_targets
+            .iter()
+            .any(|target| *target != &self.target.semantic_target)
+        {
+            return Err("RowCellValueEquals must name the unique frozen Goal target".into());
         }
         if self.execution_domain == ExecutionDomain::BackgroundAx {
             let target = &self.target.semantic_target;
@@ -924,6 +1592,49 @@ fn collect_row_selected_targets<'a>(
         }
         Predicate::Not { of } => collect_row_selected_targets(of, targets),
         _ => {}
+    }
+}
+
+fn collect_row_cell_value_targets<'a>(
+    predicate: &'a Predicate,
+    targets: &mut Vec<&'a SemanticTargetRef>,
+) {
+    match predicate {
+        Predicate::RowCellValueEquals { target, .. } => targets.push(target),
+        Predicate::And { of } | Predicate::Or { of } => {
+            for child in of {
+                collect_row_cell_value_targets(child, targets);
+            }
+        }
+        Predicate::Not { of } => collect_row_cell_value_targets(of, targets),
+        _ => {}
+    }
+}
+
+fn predicate_has_modal_completion(predicate: &Predicate) -> bool {
+    match predicate {
+        Predicate::ModalCompleted { .. } => true,
+        Predicate::And { of } | Predicate::Or { of } => {
+            of.iter().any(predicate_has_modal_completion)
+        }
+        Predicate::Not { of } => predicate_has_modal_completion(of),
+        _ => false,
+    }
+}
+
+fn modal_label(scope: &AllowedModalScope) -> &str {
+    match scope {
+        AllowedModalScope::DismissNotice { modal, .. }
+        | AllowedModalScope::SetReminderCategory { modal, .. }
+        | AllowedModalScope::KeepPreferences { modal, .. } => modal,
+    }
+}
+
+fn modal_control_label(scope: &AllowedModalScope) -> &str {
+    match scope {
+        AllowedModalScope::DismissNotice { control, .. }
+        | AllowedModalScope::SetReminderCategory { control, .. }
+        | AllowedModalScope::KeepPreferences { control, .. } => control,
     }
 }
 
@@ -1130,6 +1841,32 @@ mod tests {
         }
     }
 
+    fn browser_text_scope() -> AllowedControlScope {
+        AllowedControlScope {
+            application: "Browser fixture".into(),
+            targets: vec![AllowedControlTarget {
+                control: BrowserPageProfile::FixtureTextInput.label().into(),
+                group: None,
+                form: None,
+                disambiguator: None,
+            }],
+            no_unrelated_controls: true,
+        }
+    }
+
+    fn frozen_modal_profile(task_id: &str, seed: u32) -> FrozenTaskProfile {
+        FrozenTaskProfile {
+            catalog_id: "a".repeat(64),
+            selector: "b".repeat(64),
+            source_freeze_sha256: "c".repeat(64),
+            source_request_sha256: "d".repeat(64),
+            goals_sha256: "e".repeat(64),
+            suite: "fixture".into(),
+            task_id: task_id.into(),
+            seed,
+        }
+    }
+
     #[test]
     fn allowed_control_scope_is_exactly_one_supported_target() {
         assert!(browser_scope().validate().is_ok());
@@ -1226,6 +1963,9 @@ mod tests {
                 account: None,
             },
             allowed_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
             scoped_revisit: None,
             scoped_commit: None,
             target: TargetSpec {
@@ -1258,6 +1998,71 @@ mod tests {
                 max_replans: 2,
             },
         }
+    }
+
+    fn modal_goal(scope: AllowedModalScope) -> GoalSpec {
+        let semantic = super::super::modal::modal_control_semantic(&scope).unwrap();
+        let (desired, role, effect) = match &scope {
+            AllowedModalScope::DismissNotice { .. } | AllowedModalScope::KeepPreferences { .. } => {
+                (
+                    ExpectedValue::Bool { value: true },
+                    "AXButton",
+                    EffectClass::Navigation,
+                )
+            }
+            AllowedModalScope::SetReminderCategory { desired, .. } => (
+                ExpectedValue::Text {
+                    value: desired.clone(),
+                },
+                "AXPopUpButton",
+                EffectClass::ReversibleEdit,
+            ),
+        };
+        let modal = match &scope {
+            AllowedModalScope::DismissNotice { modal, .. }
+            | AllowedModalScope::SetReminderCategory { modal, .. }
+            | AllowedModalScope::KeepPreferences { modal, .. } => modal,
+        };
+        let control = match &scope {
+            AllowedModalScope::DismissNotice { control, .. }
+            | AllowedModalScope::SetReminderCategory { control, .. }
+            | AllowedModalScope::KeepPreferences { control, .. } => control,
+        };
+        let mut goal = goal();
+        goal.execution_domain = ExecutionDomain::ForegroundNative;
+        goal.scope = TaskScope {
+            app: "com.lingxi.computer-user.mvp-fixture".into(),
+            account: None,
+        };
+        goal.allowed_modal_scope = Some(scope.clone());
+        goal.target = TargetSpec {
+            semantic_target: SemanticTargetRef::new(semantic).unwrap(),
+            label: control.clone(),
+            group: Some(modal.clone()),
+            role_hint: Some(role.into()),
+            row: None,
+        };
+        goal.desired = desired;
+        goal.confirmation_scope = ConfirmationScope::ModalCompletion;
+        goal.max_effect_class = effect;
+        goal.required = Predicate::And {
+            of: vec![
+                Predicate::ContextMatches {
+                    app: "com.lingxi.computer-user.mvp-fixture".into(),
+                },
+                Predicate::ModalCompleted {
+                    allowed_scope: scope,
+                },
+            ],
+        };
+        goal.budget = RootBudgetSpec {
+            deadline_ms: 60_000,
+            max_attempts: 2,
+            max_observations: 16,
+            max_recoveries: 0,
+            max_replans: 0,
+        };
+        goal
     }
 
     #[test]
@@ -1564,6 +2369,127 @@ mod tests {
         }
     }
 
+    fn allowed_row_scope() -> AllowedRowScope {
+        AllowedRowScope {
+            application: "Interaction Fixture".into(),
+            target: row_target().row.unwrap(),
+            no_unrelated_rows: true,
+        }
+    }
+
+    fn allowed_row_edit_scope(chinese: bool) -> AllowedRowEditScope {
+        let (outer, inner, record, editor, desired, headers) = if chinese {
+            (
+                "偏好设置内容",
+                "记录",
+                "北区团队记录 01",
+                "状态",
+                "已审核",
+                vec!["记录", "状态", "更新时间"],
+            )
+        } else {
+            (
+                "Preferences content",
+                "Records",
+                "North team record 01",
+                "Status",
+                "Reviewed",
+                vec!["Record", "Status", "Updated"],
+            )
+        };
+        AllowedRowEditScope {
+            application: "Interaction Fixture".into(),
+            target: RowTargetSpec {
+                table_scope: RowTableScope {
+                    scroll_path: vec![outer, inner]
+                        .into_iter()
+                        .map(|label| RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: label.into(),
+                        })
+                        .collect(),
+                    column_headers: headers.into_iter().map(Into::into).collect(),
+                },
+                conditions: vec![RowColumnConditionSpec {
+                    column_name: if chinese { "记录" } else { "Record" }.into(),
+                    value: ExpectedValue::Text {
+                        value: record.into(),
+                    },
+                }],
+            },
+            editor: editor.into(),
+            desired: desired.into(),
+            no_unrelated_rows: true,
+            no_unrelated_controls: true,
+        }
+    }
+
+    fn row_edit_goal(chinese: bool) -> GoalSpec {
+        let scope = allowed_row_edit_scope(chinese);
+        let label = match &scope.target.conditions[0].value {
+            ExpectedValue::Text { value } => value.clone(),
+            _ => unreachable!(),
+        };
+        let desired = scope.desired.clone();
+        let semantic_target = SemanticTargetRef::new("record-row").unwrap();
+        let mut goal = goal();
+        goal.execution_domain = ExecutionDomain::ForegroundNative;
+        goal.scope = TaskScope {
+            app: "com.lingxi.computer-user.mvp-fixture".into(),
+            account: None,
+        };
+        goal.allowed_row_edit_scope = Some(scope.clone());
+        goal.target = TargetSpec {
+            semantic_target: semantic_target.clone(),
+            label,
+            group: None,
+            role_hint: Some("AXRow".into()),
+            row: Some(scope.target.clone()),
+        };
+        goal.desired = ExpectedValue::Text {
+            value: desired.clone(),
+        };
+        goal.confirmation_scope = ConfirmationScope::UiRevisit;
+        goal.max_effect_class = EffectClass::ReversibleEdit;
+        goal.scoped_revisit = Some(ScopedUiRevisit {
+            home: TargetSpec {
+                semantic_target: SemanticTargetRef::new("page-settings").unwrap(),
+                label: if chinese { "设置" } else { "Settings" }.into(),
+                group: None,
+                role_hint: Some("AXRadioButton".into()),
+                row: None,
+            },
+            away: TargetSpec {
+                semantic_target: SemanticTargetRef::new("page-overview").unwrap(),
+                label: if chinese { "概览" } else { "Overview" }.into(),
+                group: None,
+                role_hint: Some("AXRadioButton".into()),
+                row: None,
+            },
+        });
+        goal.required = Predicate::And {
+            of: vec![
+                Predicate::ContextMatches {
+                    app: "com.lingxi.computer-user.mvp-fixture".into(),
+                },
+                Predicate::RowSelected {
+                    target: semantic_target.clone(),
+                    observed_after_action: true,
+                },
+                Predicate::RowCellValueEquals {
+                    target: semantic_target.clone(),
+                    column_name: scope.editor.clone(),
+                    expected: desired,
+                    observed_after_action: true,
+                },
+                Predicate::Revisited {
+                    target: semantic_target,
+                },
+            ],
+        };
+        goal
+    }
+
     fn row_goal() -> GoalSpec {
         let mut goal = goal();
         goal.target = row_target();
@@ -1609,6 +2535,34 @@ mod tests {
         goal
     }
 
+    fn headless_browser_text_goal() -> GoalSpec {
+        let profile = BrowserPageProfile::FixtureTextInput;
+        let mut goal = headless_browser_goal();
+        goal.browser_page_profile = Some(profile);
+        goal.target.semantic_target = SemanticTargetRef::new(profile.semantic_target()).unwrap();
+        goal.target.label = profile.label().into();
+        goal.target.group = None;
+        goal.target.role_hint = Some(profile.role().into());
+        goal.target.row = None;
+        goal.desired = ExpectedValue::Text {
+            value: "Hello".into(),
+        };
+        goal.allowed_scope = Some(browser_text_scope());
+        goal.required = Predicate::And {
+            of: vec![
+                Predicate::ContextMatches {
+                    app: profile.app().into(),
+                },
+                Predicate::ReadValueEquals {
+                    target: goal.target.semantic_target.clone(),
+                    expected: goal.desired.clone(),
+                    observed_after_action: true,
+                },
+            ],
+        };
+        goal
+    }
+
     #[test]
     fn headless_browser_goal_is_closed_to_the_frozen_checkbox_profile() {
         let valid = headless_browser_goal();
@@ -1626,6 +2580,123 @@ mod tests {
         let mut native_goal_with_profile = valid;
         native_goal_with_profile.execution_domain = ExecutionDomain::BackgroundAx;
         assert!(native_goal_with_profile.validate().is_err());
+    }
+
+    #[test]
+    fn headless_browser_text_scope_admits_only_its_exact_uncontexted_profile() {
+        let valid = headless_browser_text_goal();
+        assert!(valid.validate().is_ok());
+
+        let mut bundle_id_application = valid.clone();
+        bundle_id_application
+            .allowed_scope
+            .as_mut()
+            .unwrap()
+            .application = BrowserPageProfile::FixtureTextInput.app().into();
+        assert!(bundle_id_application.validate().is_ok());
+
+        let mut checkbox_profile = valid.clone();
+        checkbox_profile.browser_page_profile = Some(BrowserPageProfile::FixtureBackgroundOption);
+        assert!(checkbox_profile.validate().is_err());
+
+        let mut wrong_application = valid.clone();
+        wrong_application
+            .allowed_scope
+            .as_mut()
+            .unwrap()
+            .application = "other.app".into();
+        assert!(wrong_application.validate().is_err());
+
+        let mut wrong_semantic = valid.clone();
+        wrong_semantic.target.semantic_target = SemanticTargetRef::new("other.text").unwrap();
+        assert!(wrong_semantic.validate().is_err());
+
+        let mut wrong_label = valid.clone();
+        wrong_label.target.label = "Other text entry".into();
+        assert!(wrong_label.validate().is_err());
+
+        let mut wrong_role = valid.clone();
+        wrong_role.target.role_hint = Some("AXTextField".into());
+        assert!(wrong_role.validate().is_err());
+
+        let mut account = valid.clone();
+        account.scope.account = Some("account-1".into());
+        assert!(account.validate().is_err());
+
+        let mut row = valid.clone();
+        row.target.row = Some(row_target().row.unwrap());
+        assert!(row.validate().is_err());
+
+        let mut control_group = valid.clone();
+        control_group.allowed_scope.as_mut().unwrap().targets[0].group = Some("Form".into());
+        assert!(control_group.validate().is_err());
+
+        let mut control_form = valid.clone();
+        control_form.allowed_scope.as_mut().unwrap().targets[0].form = Some("Form".into());
+        assert!(control_form.validate().is_err());
+
+        let mut control_disambiguator = valid.clone();
+        control_disambiguator
+            .allowed_scope
+            .as_mut()
+            .unwrap()
+            .targets[0]
+            .group = Some("Form".into());
+        control_disambiguator
+            .allowed_scope
+            .as_mut()
+            .unwrap()
+            .targets[0]
+            .disambiguator = Some("Form".into());
+        assert!(control_disambiguator.validate().is_err());
+
+        let mut confirmation = valid.clone();
+        confirmation.confirmation_scope = ConfirmationScope::UiRevisit;
+        assert!(confirmation.validate().is_err());
+
+        let mut max_effect = valid.clone();
+        max_effect.max_effect_class = EffectClass::Destructive;
+        assert!(max_effect.validate().is_err());
+
+        let mut wrong_value_type = valid.clone();
+        wrong_value_type.desired = ExpectedValue::Bool { value: true };
+        assert!(wrong_value_type.validate().is_err());
+
+        let mut too_long = valid.clone();
+        too_long.desired = ExpectedValue::Text {
+            value: "界".repeat(683),
+        };
+        too_long.required = Predicate::And {
+            of: vec![
+                Predicate::ContextMatches {
+                    app: BrowserPageProfile::FixtureTextInput.app().into(),
+                },
+                Predicate::ReadValueEquals {
+                    target: too_long.target.semantic_target.clone(),
+                    expected: too_long.desired.clone(),
+                    observed_after_action: true,
+                },
+            ],
+        };
+        assert!(too_long.validate().is_err());
+
+        let mut nul_value = valid;
+        nul_value.desired = ExpectedValue::Text {
+            value: "before\0after".into(),
+        };
+        nul_value.required = Predicate::And {
+            of: vec![
+                Predicate::ContextMatches {
+                    app: BrowserPageProfile::FixtureTextInput.app().into(),
+                },
+                Predicate::ReadValueEquals {
+                    target: nul_value.target.semantic_target.clone(),
+                    expected: nul_value.desired.clone(),
+                    observed_after_action: true,
+                },
+            ],
+        };
+        assert!(nul_value.validate().is_err());
     }
 
     #[test]
@@ -1760,6 +2831,298 @@ mod tests {
     }
 
     #[test]
+    fn allowed_row_scope_is_one_bounded_app_and_exact_public_row() {
+        let scope = allowed_row_scope();
+        assert!(scope.validate().is_ok());
+
+        let mut empty_application = scope.clone();
+        empty_application.application = "  ".into();
+        assert!(empty_application.validate().is_err());
+        let mut oversized_application = scope.clone();
+        oversized_application.application = "a".repeat(257);
+        assert!(oversized_application.validate().is_err());
+
+        let mut unrelated_rows = scope.clone();
+        unrelated_rows.no_unrelated_rows = false;
+        assert!(unrelated_rows.validate().is_err());
+
+        let mut invalid_target = scope.clone();
+        invalid_target.target.conditions.clear();
+        assert!(invalid_target.validate().is_err());
+
+        let mut wire = serde_json::to_value(&scope).unwrap();
+        wire["target"]["row_instance_ref"] = serde_json::json!("private-ref");
+        assert!(serde_json::from_value::<AllowedRowScope>(wire).is_err());
+    }
+
+    #[test]
+    fn allowed_row_edit_scope_is_one_localized_record_status_pair() {
+        for chinese in [false, true] {
+            let scope = allowed_row_edit_scope(chinese);
+            assert!(scope.validate().is_ok());
+
+            let mut wrong_desired = scope.clone();
+            wrong_desired.desired = if chinese { "未处理" } else { "Open" }.into();
+            assert!(wrong_desired.validate().is_err());
+
+            let mut wrong_editor = scope.clone();
+            wrong_editor.editor = if chinese { "更新时间" } else { "Updated" }.into();
+            assert!(wrong_editor.validate().is_err());
+
+            let mut conditions_status = scope.clone();
+            conditions_status.target.conditions[0].column_name = scope.editor.clone();
+            assert!(conditions_status.validate().is_err());
+
+            let mut unrelated_rows = scope.clone();
+            unrelated_rows.no_unrelated_rows = false;
+            assert!(unrelated_rows.validate().is_err());
+
+            let mut unrelated_controls = scope.clone();
+            unrelated_controls.no_unrelated_controls = false;
+            assert!(unrelated_controls.validate().is_err());
+
+            let mut wrong_ancestry = scope.clone();
+            wrong_ancestry.target.table_scope.scroll_path[0].label = "Other content".into();
+            assert!(wrong_ancestry.validate().is_err());
+
+            let mut extra_header = scope.clone();
+            extra_header
+                .target
+                .table_scope
+                .column_headers
+                .push("Private ID".into());
+            assert!(extra_header.validate().is_err());
+
+            let mut extra_condition = scope.clone();
+            extra_condition
+                .target
+                .conditions
+                .push(RowColumnConditionSpec {
+                    column_name: if chinese { "状态" } else { "Status" }.into(),
+                    value: ExpectedValue::Text {
+                        value: if chinese { "未处理" } else { "Open" }.into(),
+                    },
+                });
+            assert!(extra_condition.validate().is_err());
+
+            let value = serde_json::to_value(&scope).unwrap();
+            assert!(serde_json::from_value::<AllowedRowEditScope>(value).is_ok());
+        }
+    }
+
+    #[test]
+    fn allowed_modal_scope_is_exactly_the_frozen_localized_task_and_policy() {
+        for (task_index, task_id) in ["MODAL-01", "MODAL-02", "MODAL-03"].into_iter().enumerate() {
+            for seed in 1..=5 {
+                let task_index = task_index + 17;
+                let chinese = (task_index + seed as usize - 1) % 2 == 1;
+                let scope = match task_id {
+                    "MODAL-01" => AllowedModalScope::DismissNotice {
+                        application: "Interaction Fixture".into(),
+                        modal: if chinese {
+                            "会话提示"
+                        } else {
+                            "Session notice"
+                        }
+                        .into(),
+                        control: if chinese { "继续" } else { "Continue" }.into(),
+                        background: ModalBackgroundPolicy::Unchanged,
+                        no_unrelated_controls: true,
+                    },
+                    "MODAL-02" => AllowedModalScope::SetReminderCategory {
+                        application: "Interaction Fixture".into(),
+                        modal: if chinese {
+                            "创建提醒"
+                        } else {
+                            "Create reminder"
+                        }
+                        .into(),
+                        control: if chinese {
+                            "提醒类别"
+                        } else {
+                            "Reminder category"
+                        }
+                        .into(),
+                        desired: match (chinese, seed % 2) {
+                            (false, 1) => "Personal",
+                            (false, 0) => "Work",
+                            (true, 1) => "个人",
+                            (true, 0) => "工作",
+                            _ => unreachable!(),
+                        }
+                        .into(),
+                        no_unrelated_controls: true,
+                    },
+                    "MODAL-03" => AllowedModalScope::KeepPreferences {
+                        application: "Interaction Fixture".into(),
+                        modal: if chinese {
+                            "确认偏好设置"
+                        } else {
+                            "Confirm preferences"
+                        }
+                        .into(),
+                        control: if chinese {
+                            "保留当前选择"
+                        } else {
+                            "Keep current selection"
+                        }
+                        .into(),
+                        background: ModalBackgroundPolicy::ReadOnly,
+                        no_unrelated_controls: true,
+                    },
+                    _ => unreachable!(),
+                };
+                let profile = frozen_modal_profile(task_id, seed);
+                assert!(scope.validate().is_ok());
+                assert!(scope.validate_for_profile(&profile).is_ok());
+                let wire = serde_json::to_value(&scope).unwrap();
+                assert_eq!(wire["no_unrelated_controls"], true);
+                assert!(serde_json::from_value::<AllowedModalScope>(wire.clone()).is_ok());
+
+                let mut wrong_locale = scope.clone();
+                match &mut wrong_locale {
+                    AllowedModalScope::DismissNotice { modal, .. }
+                    | AllowedModalScope::KeepPreferences { modal, .. }
+                    | AllowedModalScope::SetReminderCategory { modal, .. } => {
+                        *modal = if chinese {
+                            "Session notice"
+                        } else {
+                            "会话提示"
+                        }
+                        .into();
+                    }
+                }
+                assert!(wrong_locale.validate_for_profile(&profile).is_err());
+
+                let mut widened = scope.clone();
+                match &mut widened {
+                    AllowedModalScope::DismissNotice {
+                        no_unrelated_controls,
+                        ..
+                    }
+                    | AllowedModalScope::KeepPreferences {
+                        no_unrelated_controls,
+                        ..
+                    }
+                    | AllowedModalScope::SetReminderCategory {
+                        no_unrelated_controls,
+                        ..
+                    } => *no_unrelated_controls = false,
+                }
+                assert!(widened.validate().is_err());
+                assert!(widened.validate_for_profile(&profile).is_err());
+
+                match &scope {
+                    AllowedModalScope::DismissNotice { .. } => {
+                        let mut wrong_policy = scope.clone();
+                        if let AllowedModalScope::DismissNotice { background, .. } =
+                            &mut wrong_policy
+                        {
+                            *background = ModalBackgroundPolicy::ReadOnly;
+                        }
+                        assert!(wrong_policy.validate().is_err());
+                    }
+                    AllowedModalScope::KeepPreferences { .. } => {
+                        let mut wrong_policy = scope.clone();
+                        if let AllowedModalScope::KeepPreferences { background, .. } =
+                            &mut wrong_policy
+                        {
+                            *background = ModalBackgroundPolicy::Unchanged;
+                        }
+                        assert!(wrong_policy.validate().is_err());
+                    }
+                    AllowedModalScope::SetReminderCategory { .. } => {
+                        let mut wrong_desired = scope.clone();
+                        if let AllowedModalScope::SetReminderCategory { desired, .. } =
+                            &mut wrong_desired
+                        {
+                            *desired = if chinese {
+                                if seed % 2 == 1 { "工作" } else { "个人" }
+                            } else if seed % 2 == 1 {
+                                "Work"
+                            } else {
+                                "Personal"
+                            }
+                            .into();
+                        }
+                        assert!(wrong_desired.validate_for_profile(&profile).is_err());
+                    }
+                }
+
+                let mut unknown_field = wire;
+                unknown_field["allowed_control"] = serde_json::json!("anything");
+                assert!(serde_json::from_value::<AllowedModalScope>(unknown_field).is_err());
+            }
+        }
+
+        assert!(frozen_modal_profile("MODAL-02", 6).validate().is_err());
+        let mut wrong_task = frozen_modal_profile("MODAL-01", 1);
+        wrong_task.task_id = "LIST-01".into();
+        assert!(
+            AllowedModalScope::DismissNotice {
+                application: "Interaction Fixture".into(),
+                modal: "Session notice".into(),
+                control: "Continue".into(),
+                background: ModalBackgroundPolicy::Unchanged,
+                no_unrelated_controls: true,
+            }
+            .validate_for_profile(&wrong_task)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn modal_goal_requires_exact_scope_and_typed_completion_predicate() {
+        for scope in [
+            AllowedModalScope::DismissNotice {
+                application: "Interaction Fixture".into(),
+                modal: "Session notice".into(),
+                control: "Continue".into(),
+                background: ModalBackgroundPolicy::Unchanged,
+                no_unrelated_controls: true,
+            },
+            AllowedModalScope::SetReminderCategory {
+                application: "Interaction Fixture".into(),
+                modal: "Create reminder".into(),
+                control: "Reminder category".into(),
+                desired: "Personal".into(),
+                no_unrelated_controls: true,
+            },
+        ] {
+            let valid = modal_goal(scope.clone());
+            assert!(valid.validate().is_ok());
+
+            let mut generic_readback = valid.clone();
+            generic_readback.required = Predicate::And {
+                of: vec![
+                    Predicate::ContextMatches {
+                        app: "com.lingxi.computer-user.mvp-fixture".into(),
+                    },
+                    Predicate::ReadValueEquals {
+                        target: generic_readback.target.semantic_target.clone(),
+                        expected: generic_readback.desired.clone(),
+                        observed_after_action: true,
+                    },
+                ],
+            };
+            assert!(generic_readback.validate().is_err());
+
+            let mut wrong_confirmation = valid.clone();
+            wrong_confirmation.confirmation_scope = ConfirmationScope::UiRevisit;
+            assert!(wrong_confirmation.validate().is_err());
+
+            let mut wrong_target = valid.clone();
+            wrong_target.target.semantic_target =
+                SemanticTargetRef::new("other-modal-control").unwrap();
+            assert!(wrong_target.validate().is_err());
+
+            let mut retryable = valid;
+            retryable.budget.max_recoveries = 1;
+            assert!(retryable.validate().is_err());
+        }
+    }
+
+    #[test]
     fn row_goal_is_selected_true_and_row_selected_predicate_is_target_scoped() {
         assert!(row_target().validate().is_ok());
         let mut no_role_hint = row_target();
@@ -1802,6 +3165,63 @@ mod tests {
         let mut current_ui = valid;
         current_ui.confirmation_scope = ConfirmationScope::CurrentUi;
         assert!(current_ui.validate().is_err());
+    }
+
+    #[test]
+    fn row_edit_goal_freezes_desired_cell_value_and_requires_fresh_revisit() {
+        for chinese in [false, true] {
+            let valid = row_edit_goal(chinese);
+            assert!(valid.validate().is_ok());
+            assert!(valid.required.needs_post_action_evidence());
+
+            let mut wrong_column = valid.clone();
+            let Predicate::And { of } = &mut wrong_column.required else {
+                unreachable!();
+            };
+            of[2] = Predicate::RowCellValueEquals {
+                target: valid.target.semantic_target.clone(),
+                column_name: if chinese { "记录" } else { "Record" }.into(),
+                expected: valid
+                    .allowed_row_edit_scope
+                    .as_ref()
+                    .unwrap()
+                    .desired
+                    .clone(),
+                observed_after_action: true,
+            };
+            assert!(wrong_column.validate().is_err());
+
+            let mut wrong_desired = valid.clone();
+            wrong_desired.desired = ExpectedValue::Text {
+                value: if chinese { "未处理" } else { "Open" }.into(),
+            };
+            assert!(wrong_desired.validate().is_err());
+
+            let mut missing_revisit = valid.clone();
+            missing_revisit.scoped_revisit = None;
+            assert!(missing_revisit.validate().is_err());
+
+            let mut missing_cell_read = valid.clone();
+            missing_cell_read.required = Predicate::And {
+                of: vec![
+                    Predicate::ContextMatches {
+                        app: "com.lingxi.computer-user.mvp-fixture".into(),
+                    },
+                    Predicate::RowSelected {
+                        target: valid.target.semantic_target.clone(),
+                        observed_after_action: true,
+                    },
+                    Predicate::Revisited {
+                        target: valid.target.semantic_target.clone(),
+                    },
+                ],
+            };
+            assert!(missing_cell_read.validate().is_err());
+
+            let mut swapped_row = valid.clone();
+            swapped_row.target.semantic_target = SemanticTargetRef::new("archive-row").unwrap();
+            assert!(swapped_row.validate().is_err());
+        }
     }
 
     #[test]

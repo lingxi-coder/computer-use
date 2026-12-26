@@ -746,6 +746,13 @@ impl Harness {
                         ScriptedTeacher::default().decide(&request),
                     ))),
                     Output::Device { corr, command } => self.device(corr, *command),
+                    Output::OwnedFirstSavePromotionChallenge(_)
+                    | Output::OwnedFirstSaveWatchHandoff(_)
+                    | Output::OwnedFirstSaveRevisitChallenge(_) => {
+                        panic!(
+                            "private first-save controls require the dedicated integration harness"
+                        )
+                    }
                     Output::CancelDecision(_) | Output::CancelPlan(_) => {}
                     Output::Computer(_) => {
                         panic!("computer proposals must remain disabled in this fixture")
@@ -802,6 +809,9 @@ impl Harness {
                 DeviceReply::Dependencies(DependencyVersions {
                     versions: self.core.dependency_versions(),
                 })
+            }
+            DeviceCommand::OwnedFirstSave(_) => {
+                panic!("private first-save execution requires the dedicated integration harness")
             }
         };
         if matches!(reply, DeviceReply::Grant(GrantOutcome::Granted { .. }))
@@ -865,7 +875,7 @@ impl Harness {
         self.start_task("Enter wanted text in MVP document and verify after revisit");
     }
     fn start_task(&mut self, task: &str) {
-        self.send(Input::Operator(OperatorCommand::CreateTask {
+        self.send(Input::operator(OperatorCommand::CreateTask {
             text: task.into(),
         }));
         self.until(|h| h.engine.root_state() == Some(RootState::AwaitingConfirmation));
@@ -878,7 +888,7 @@ impl Harness {
             .unwrap()
             .confirmation_id
             .clone();
-        self.send(Input::Operator(OperatorCommand::ConfirmGoal {
+        self.send(Input::operator(OperatorCommand::ConfirmGoal {
             confirmation_id,
             approved: true,
         }));
@@ -1320,7 +1330,7 @@ fn stopping_during_pending_text_proof_clears_it_without_effect_or_retry() {
                 .contains("awaits read-only Source proof on its original binding")
         })
     });
-    h.send(Input::Operator(OperatorCommand::StopTask {
+    h.send(Input::operator(OperatorCommand::StopTask {
         root_task_id: None,
     }));
     assert_eq!(

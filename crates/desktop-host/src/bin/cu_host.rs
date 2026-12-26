@@ -7,6 +7,8 @@ use desktop_host::{
     HostConfig,
     model_bootstrap::{HostModelServices, ModelBootstrap, ModelPurpose},
     owned_document_bootstrap::OwnedDocumentBootstrap,
+    owned_first_save_bootstrap::OwnedFirstSaveBootstrap,
+    owned_untitled_document_bootstrap::OwnedUntitledDocumentBootstrap,
     shell,
     teacher_observation::{TeacherObservationWriter, open_inherited_fd4},
 };
@@ -15,7 +17,12 @@ use interaction_contracts::desktop::handshake::PeerRole;
 use interaction_contracts::desktop::message::Message;
 
 type StartupBootstraps = (Option<OwnedDocumentBootstrap>, Option<ModelBootstrap>);
-type StartupOptions = (StartupBootstraps, bool);
+type StartupOptions = (
+    StartupBootstraps,
+    bool,
+    Option<OwnedFirstSaveBootstrap>,
+    bool,
+);
 
 fn computer_image_arguments(args: &[String]) -> Result<(&[String], bool), String> {
     let requested = args.last().is_some_and(|arg| arg == "--computer-image");
@@ -83,26 +90,25 @@ fn read_startup_bootstraps(
     stdin: &mut impl Read,
 ) -> Result<StartupOptions, String> {
     match args {
-        [] => Ok(((None, None), false)),
+        [] => Ok(((None, None), false, None, false)),
         [arg] if arg == "--model-bootstrap" => {
-            ModelBootstrap::read(stdin).map(|model| ((None, Some(model)), false))
+            ModelBootstrap::read(stdin).map(|model| ((None, Some(model)), false, None, false))
         }
-        [arg] if arg == "--owned-document-bootstrap" => {
-            OwnedDocumentBootstrap::read(stdin).map(|owned| ((Some(owned), None), false))
-        }
+        [arg] if arg == "--owned-document-bootstrap" => OwnedDocumentBootstrap::read(stdin)
+            .map(|owned| ((Some(owned), None), false, None, false)),
         [owned_arg, model_arg]
             if owned_arg == "--owned-document-bootstrap" && model_arg == "--model-bootstrap" =>
         {
             let owned = OwnedDocumentBootstrap::read(stdin)?;
             let model = ModelBootstrap::read(stdin)?;
-            Ok(((Some(owned), Some(model)), false))
+            Ok(((Some(owned), Some(model)), false, None, false))
         }
         [owned_arg, revisit_arg]
             if owned_arg == "--owned-document-bootstrap"
                 && revisit_arg == "--owned-revisit-control" =>
         {
             let owned = OwnedDocumentBootstrap::read(stdin)?;
-            Ok(((Some(owned), None), true))
+            Ok(((Some(owned), None), true, None, false))
         }
         [owned_arg, model_arg, revisit_arg]
             if owned_arg == "--owned-document-bootstrap"
@@ -111,7 +117,35 @@ fn read_startup_bootstraps(
         {
             let owned = OwnedDocumentBootstrap::read(stdin)?;
             let model = ModelBootstrap::read(stdin)?;
-            Ok(((Some(owned), Some(model)), true))
+            Ok(((Some(owned), Some(model)), true, None, false))
+        }
+        [first_save_arg] if first_save_arg == "--owned-first-save-bootstrap" => {
+            OwnedFirstSaveBootstrap::read(stdin)
+                .map(|bootstrap| ((None, None), false, Some(bootstrap), false))
+        }
+        [first_save_arg, model_arg]
+            if first_save_arg == "--owned-first-save-bootstrap"
+                && model_arg == "--model-bootstrap" =>
+        {
+            let first_save = OwnedFirstSaveBootstrap::read(stdin)?;
+            let model = ModelBootstrap::read(stdin)?;
+            Ok(((None, Some(model)), false, Some(first_save), false))
+        }
+        [first_save_arg, control_arg]
+            if first_save_arg == "--owned-first-save-bootstrap"
+                && control_arg == "--owned-first-save-control" =>
+        {
+            let first_save = OwnedFirstSaveBootstrap::read(stdin)?;
+            Ok(((None, None), false, Some(first_save), true))
+        }
+        [first_save_arg, model_arg, control_arg]
+            if first_save_arg == "--owned-first-save-bootstrap"
+                && model_arg == "--model-bootstrap"
+                && control_arg == "--owned-first-save-control" =>
+        {
+            let first_save = OwnedFirstSaveBootstrap::read(stdin)?;
+            let model = ModelBootstrap::read(stdin)?;
+            Ok(((None, Some(model)), false, Some(first_save), true))
         }
         _ => Err("unsupported startup arguments".into()),
     }
@@ -125,6 +159,21 @@ fn validate_revisit_control_authorization(
         && (!config.allow_owned_document_save || config.owned_document_registration.is_none())
     {
         Err("private owned revisit needs owned Save authorization".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_first_save_control_authorization(
+    requested: bool,
+    config: &HostConfig,
+) -> Result<(), String> {
+    if requested
+        && (config.owned_first_save_bootstrap.is_none()
+            || config.owned_document_registration.is_some()
+            || config.allow_owned_document_save)
+    {
+        Err("private first-save control needs its matching startup bootstrap".into())
     } else {
         Ok(())
     }
@@ -162,14 +211,35 @@ fn main() -> ExitCode {
         }
     };
     let mut stdin = std::io::stdin();
-    let ((owned_bootstrap, model_bootstrap), revisit_requested) =
-        match read_startup_bootstraps(prefix_args, &mut stdin) {
-            Ok(bootstraps) => bootstraps,
+    let untitled_requested = prefix_args == ["--owned-untitled-document-bootstrap"];
+    let untitled_bootstrap = if untitled_requested {
+        match OwnedUntitledDocumentBootstrap::read(&mut stdin) {
+            Ok(value) => Some(value),
             Err(error) => {
                 eprintln!("cu-host: {error}");
                 return ExitCode::from(2);
             }
-        };
+        }
+    } else {
+        None
+    };
+    let prefix_args = if untitled_requested {
+        &[][..]
+    } else {
+        prefix_args
+    };
+    let (
+        (owned_bootstrap, model_bootstrap),
+        revisit_requested,
+        first_save_bootstrap,
+        first_save_control_requested,
+    ) = match read_startup_bootstraps(prefix_args, &mut stdin) {
+        Ok(bootstraps) => bootstraps,
+        Err(error) => {
+            eprintln!("cu-host: {error}");
+            return ExitCode::from(2);
+        }
+    };
     if let Err(error) =
         validate_observation_authorization(observation_requested, model_bootstrap.as_ref())
     {
@@ -201,8 +271,22 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let config = match HostConfig::from_configure_with_owned_bootstrap(&configure, owned_bootstrap)
-    {
+    let config_result = match (untitled_bootstrap, first_save_bootstrap) {
+        (Some(bootstrap), None) => {
+            HostConfig::from_configure_with_untitled_bootstrap(&configure, bootstrap)
+        }
+        (None, Some(bootstrap)) => HostConfig::from_configure_with_first_save_bootstrap(
+            &configure,
+            bootstrap.into_bootstrap(),
+        ),
+        (None, None) => {
+            HostConfig::from_configure_with_owned_bootstrap(&configure, owned_bootstrap)
+        }
+        (Some(_), Some(_)) => {
+            Err("untitled observation and first-save bootstrap cannot be mixed".into())
+        }
+    };
+    let config = match config_result {
         Ok(config) => config,
         Err(error) => {
             eprintln!("cu-host: {error}");
@@ -232,8 +316,12 @@ fn main() -> ExitCode {
     } else {
         None
     };
+    if revisit_requested && first_save_control_requested {
+        eprintln!("cu-host: owned revisit and first-save control cannot be combined");
+        return ExitCode::from(2);
+    }
     let owned_revisit_control = if revisit_requested {
-        if let Err(error) = validate_revisit_control_authorization(revisit_requested, &config) {
+        if let Err(error) = validate_revisit_control_authorization(true, &config) {
             eprintln!("cu-host: {error}");
             return ExitCode::from(2);
         }
@@ -244,8 +332,24 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    } else if first_save_control_requested {
+        if let Err(error) = validate_first_save_control_authorization(true, &config) {
+            eprintln!("cu-host: {error}");
+            return ExitCode::from(2);
+        }
+        match desktop_host::open_owned_first_save_control_fd3() {
+            Ok(stream) => Some(stream),
+            Err(error) => {
+                eprintln!("cu-host: {error}");
+                return ExitCode::from(2);
+            }
+        }
     } else {
         if let Err(error) = validate_revisit_control_authorization(false, &config) {
+            eprintln!("cu-host: {error}");
+            return ExitCode::from(2);
+        }
+        if let Err(error) = validate_first_save_control_authorization(false, &config) {
             eprintln!("cu-host: {error}");
             return ExitCode::from(2);
         }
@@ -354,6 +458,24 @@ mod tests {
                 "model": "test-model",
                 "max_output_tokens": 4096
             }
+        })
+    }
+
+    fn first_save_payload() -> serde_json::Value {
+        json!({
+            "registration": {
+                "kind": "untitled_textedit_v1", "version": 1,
+                "registration_id": "123e4567-e89b-42d3-a456-426614174000",
+                "task_id": "TEXTEDIT-01", "pid": 1234,
+                "start_seconds": 1700000000, "start_micros": 123456,
+                "executable_path": "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit",
+                "bundle_id": "com.apple.TextEdit", "output_directory": "/private/tmp/owned",
+                "document_name": "cu-mvp-textedit-01.txt", "directory_dev": 3,
+                "directory_ino": 4, "target_file_absent": true,
+                "issued_unix_ms": SystemTime::now()
+                    .duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+            },
+            "requested_contents": "Lingxi TextEdit verification TEXTEDIT-01.\n"
         })
     }
 
@@ -501,20 +623,45 @@ mod tests {
             "--owned-document-bootstrap".to_string(),
             "--model-bootstrap".to_string(),
         ];
-        let ((owned, model), revisit) = read_startup_bootstraps(&args, &mut input).unwrap();
+        let ((owned, model), revisit, first_save, first_save_control) =
+            read_startup_bootstraps(&args, &mut input).unwrap();
         assert!(owned.is_some());
         assert!(model.unwrap().authorizes(ModelPurpose::S1Teacher));
         assert!(!revisit);
+        assert!(first_save.is_none() && !first_save_control);
         assert_eq!(input, b"CONFIGURE");
 
         let mut model_only = frame(model_payload());
         model_only.extend_from_slice(b"CONFIGURE");
         let mut input = &model_only[..];
         let args = vec!["--model-bootstrap".to_string()];
-        let ((owned, model), revisit) = read_startup_bootstraps(&args, &mut input).unwrap();
+        let ((owned, model), revisit, first_save, first_save_control) =
+            read_startup_bootstraps(&args, &mut input).unwrap();
         assert!(owned.is_none());
         assert!(model.unwrap().authorizes(ModelPurpose::S1Teacher));
         assert!(!revisit);
+        assert!(first_save.is_none() && !first_save_control);
+        assert_eq!(input, b"CONFIGURE");
+
+        let mut first_save_bytes = frame(first_save_payload());
+        first_save_bytes.extend(frame(model_payload()));
+        first_save_bytes.extend_from_slice(b"CONFIGURE");
+        let mut input = &first_save_bytes[..];
+        let args = [
+            "--owned-first-save-bootstrap",
+            "--model-bootstrap",
+            "--owned-first-save-control",
+        ]
+        .map(str::to_string);
+        let ((owned, model), revisit, first_save, control) =
+            read_startup_bootstraps(&args, &mut input).unwrap();
+        assert!(owned.is_none() && !revisit);
+        assert!(model.unwrap().authorizes(ModelPurpose::S1Teacher));
+        assert_eq!(
+            first_save.unwrap().into_bootstrap().requested_contents,
+            "Lingxi TextEdit verification TEXTEDIT-01.\n"
+        );
+        assert!(control);
         assert_eq!(input, b"CONFIGURE");
     }
 
@@ -529,10 +676,12 @@ mod tests {
             "--model-bootstrap".to_string(),
             "--owned-revisit-control".to_string(),
         ];
-        let ((owned, model), revisit) = read_startup_bootstraps(&args, &mut input).unwrap();
+        let ((owned, model), revisit, first_save, first_save_control) =
+            read_startup_bootstraps(&args, &mut input).unwrap();
         assert!(owned.is_some());
         assert!(model.unwrap().authorizes(ModelPurpose::S1Teacher));
         assert!(revisit);
+        assert!(first_save.is_none() && !first_save_control);
         assert_eq!(input, b"CONFIGURE");
 
         for args in [
@@ -553,11 +702,48 @@ mod tests {
             "--owned-document-bootstrap".to_string(),
             "--owned-revisit-control".to_string(),
         ];
-        let ((owned, model), revisit) = read_startup_bootstraps(&args, &mut input).unwrap();
+        let ((owned, model), revisit, first_save, first_save_control) =
+            read_startup_bootstraps(&args, &mut input).unwrap();
         assert!(owned.is_some());
         assert!(model.is_none());
         assert!(revisit);
+        assert!(first_save.is_none() && !first_save_control);
         assert_eq!(input, b"CONFIGURE");
+    }
+
+    #[test]
+    fn first_save_control_is_private_and_never_mixes_with_filebacked_revisit() {
+        let mut bytes = frame(first_save_payload());
+        bytes.extend_from_slice(b"CONFIGURE");
+        let mut input = &bytes[..];
+        let args =
+            ["--owned-first-save-bootstrap", "--owned-first-save-control"].map(str::to_string);
+        let ((owned, model), revisit, first_save, control) =
+            read_startup_bootstraps(&args, &mut input).unwrap();
+        assert!(owned.is_none() && model.is_none() && !revisit);
+        assert!(first_save.is_some() && control);
+        assert_eq!(input, b"CONFIGURE");
+
+        for args in [
+            vec!["--owned-first-save-control"],
+            vec!["--owned-first-save-bootstrap", "--owned-revisit-control"],
+            vec!["--owned-document-bootstrap", "--owned-first-save-control"],
+            vec![
+                "--owned-first-save-bootstrap",
+                "--model-bootstrap",
+                "--owned-revisit-control",
+            ],
+            vec![
+                "--owned-first-save-bootstrap",
+                "--owned-first-save-control",
+                "--owned-first-save-control",
+            ],
+        ] {
+            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+            let mut input = b"private-prefix".as_slice();
+            assert!(read_startup_bootstraps(&args, &mut input).is_err());
+            assert_eq!(input, b"private-prefix");
+        }
     }
 
     #[test]
@@ -580,6 +766,8 @@ mod tests {
         let config = HostConfig::from_configure(&configure).unwrap();
         assert!(validate_revisit_control_authorization(false, &config).is_ok());
         assert!(validate_revisit_control_authorization(true, &config).is_err());
+        assert!(validate_first_save_control_authorization(false, &config).is_ok());
+        assert!(validate_first_save_control_authorization(true, &config).is_err());
     }
 
     #[test]

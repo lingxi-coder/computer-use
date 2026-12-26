@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import type { RootState, UiProjection } from '@computer-use/desktop-api';
+import type { AllowedRowEditScope, RootState, UiProjection } from '@computer-use/desktop-api';
 
 import { isTerminal, observationDisplay, stateLabel, stopBanner, toViewModel } from '../src/renderer/viewModel.js';
 import { nativeUnavailableDomains, simulatedOnlyDomains } from './capabilityFixtures.js';
@@ -289,6 +289,60 @@ test('a same-name row confirmation shows the frozen table and public disambiguat
   assert.match(text, /Wanted state: this row is selected/);
   assert.match(text, /re-entering the page/);
   assert.doesNotMatch(text, /Wanted value: on|AXIndex|instance_ref|private_record_id/);
+});
+
+test('a row-edit confirmation shows only the public record, editable column, and requested value', () => {
+  const rowEditScope: AllowedRowEditScope = {
+    application: 'Interaction Fixture',
+    target: {
+      table_scope: {
+        scroll_path: [
+          { role: 'ax_scroll_area' as const, label: 'Preferences content' },
+          { role: 'ax_scroll_area' as const, label: 'Records' },
+        ],
+        column_headers: ['Record', 'Status', 'Updated'],
+      },
+      conditions: [{ column_name: 'Record', value: { type: 'text' as const, value: 'North team record 01' } }],
+    },
+    editor: 'Status',
+    desired: 'Reviewed',
+    no_unrelated_rows: true,
+    no_unrelated_controls: true,
+  };
+  const model = toViewModel(
+    projection('awaiting_confirmation', {
+      pending_confirmation: {
+        confirmation_id: 'conf-row-edit',
+        root_task_id: 'root-row-edit',
+        task_revision: 1,
+        kind: {
+          kind: 'goal',
+          goal: {
+            user_text: 'Set the Status of North team record 01 to Reviewed.',
+            app: 'com.lingxi.computer-user.mvp-fixture',
+            target_label: 'North team record 01',
+            group: null,
+            row: rowEditScope.target,
+            allowed_row_edit_scope: rowEditScope,
+            desired: { type: 'text', value: 'Reviewed' },
+            scoped_revisit: null,
+            confirmation_scope: 'ui_revisit',
+            max_effect_class: 'reversible_edit',
+          },
+        },
+      },
+    }),
+    'idle',
+  );
+  const text = model.prompt?.lines.join('\n') ?? '';
+  assert.match(text, /Table: Preferences content → Records/);
+  assert.match(text, /Columns: Record, Status, Updated/);
+  assert.match(text, /Record: "North team record 01"/);
+  assert.match(text, /Editable column: Status/);
+  assert.match(text, /Requested value: Reviewed/);
+  assert.match(text, /Only the named row is in scope/);
+  assert.match(text, /No unrelated controls are in scope/);
+  assert.doesNotMatch(text, /Wanted state: this row is selected|AXIndex|record_01|Open/);
 });
 
 test('an effect prompt names the one action and says its answer covers only that', () => {

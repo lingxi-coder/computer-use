@@ -6,6 +6,8 @@
 //! takes effect at once, for pinned roots too, because knowledge found to be
 //! wrong must not be used. Rolling back only changes what new roots will pin.
 
+pub mod visual_history;
+
 use interaction_contracts::desktop::ids::{ReleaseId, RootTaskId};
 use rusqlite::{OptionalExtension, params};
 

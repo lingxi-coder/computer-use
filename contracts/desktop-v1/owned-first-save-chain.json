@@ -1,0 +1,196 @@
+{
+  "chain": {
+    "receipts": [
+      {
+        "action_sha256": "8f21ef58628a54d93f6348582ece850527f63f23a07891a4a1e407a8ed2e3950",
+        "command_end_ms": 1800000000156,
+        "grant_id": "grant-0",
+        "input_end_ms": 1800000000146,
+        "intent_id": "intent-0",
+        "predecessor_receipt_id": null,
+        "receipt_at_ms": 1800000000166,
+        "release_status": "not_needed",
+        "scope": {
+          "attempt_id": "attempt-first-save-1",
+          "owner_process": {
+            "pid": 42,
+            "start_micros": 123456,
+            "start_seconds": 1700000000
+          },
+          "owner_window_id": "window-textedit-42",
+          "requested_content_byte_count": 42,
+          "requested_content_sha256": "3182a826b2ac565b363900bbba6ea2bacef786be77d71551f21b264730fe936f",
+          "root_epoch": 1,
+          "root_task_id": "root-first-save-1",
+          "session_epoch": 7,
+          "target_directory_sha256": "83c83e2df7cfb5e49db16131be5c4eab4a756ebd9f2d70c8c4f21d15dad403e1",
+          "target_path_sha256": "f5c3fe06fe5e9dbd1eb741970fd25baf709022ee52deac9fa6fb24c15a376b79",
+          "task_id": "TEXTEDIT-01",
+          "task_revision": 1,
+          "untitled_registration_id": "11111111-1111-4111-8111-111111111111"
+        },
+        "stage": "edit_receiver",
+        "status": "completed",
+        "submitted_at_ms": 1800000000126,
+        "submitted_count": 1,
+        "target_ref": "owned-first-save:text-receiver"
+      },
+      {
+        "action_sha256": "b5b49236ca377d9fb29699abc1f474cd25cf421e29aba949d2654355b60428f8",
+        "command_end_ms": 1800000000261,
+        "grant_id": "grant-1",
+        "input_end_ms": 1800000000251,
+        "intent_id": "intent-1",
+        "predecessor_receipt_id": "intent-0",
+        "receipt_at_ms": 1800000000271,
+        "release_status": "not_needed",
+        "scope": {
+          "attempt_id": "attempt-first-save-1",
+          "owner_process": {
+            "pid": 42,
+            "start_micros": 123456,
+            "start_seconds": 1700000000
+          },
+          "owner_window_id": "window-textedit-42",
+          "requested_content_byte_count": 42,
+          "requested_content_sha256": "3182a826b2ac565b363900bbba6ea2bacef786be77d71551f21b264730fe936f",
+          "root_epoch": 1,
+          "root_task_id": "root-first-save-1",
+          "session_epoch": 7,
+          "target_directory_sha256": "83c83e2df7cfb5e49db16131be5c4eab4a756ebd9f2d70c8c4f21d15dad403e1",
+          "target_path_sha256": "f5c3fe06fe5e9dbd1eb741970fd25baf709022ee52deac9fa6fb24c15a376b79",
+          "task_id": "TEXTEDIT-01",
+          "task_revision": 1,
+          "untitled_registration_id": "11111111-1111-4111-8111-111111111111"
+        },
+        "stage": "open_save_panel",
+        "status": "completed",
+        "submitted_at_ms": 1800000000231,
+        "submitted_count": 1,
+        "target_ref": "owned-first-save:save-as-menu-item"
+      },
+      {
+        "action_sha256": "442fb4b73504044bc9b5db4f2cd0d708d9d8f78e2b02a5a9cbea6276cad29c9d",
+        "command_end_ms": 1800000000341,
+        "grant_id": "grant-2",
+        "input_end_ms": 1800000000331,
+        "intent_id": "intent-2",
+        "predecessor_receipt_id": "intent-1",
+        "receipt_at_ms": 1800000000351,
+        "release_status": "not_needed",
+        "scope": {
+          "attempt_id": "attempt-first-save-1",
+          "owner_process": {
+            "pid": 42,
+            "start_micros": 123456,
+            "start_seconds": 1700000000
+          },
+          "owner_window_id": "window-textedit-42",
+          "requested_content_byte_count": 42,
+          "requested_content_sha256": "3182a826b2ac565b363900bbba6ea2bacef786be77d71551f21b264730fe936f",
+          "root_epoch": 1,
+          "root_task_id": "root-first-save-1",
+          "session_epoch": 7,
+          "target_directory_sha256": "83c83e2df7cfb5e49db16131be5c4eab4a756ebd9f2d70c8c4f21d15dad403e1",
+          "target_path_sha256": "f5c3fe06fe5e9dbd1eb741970fd25baf709022ee52deac9fa6fb24c15a376b79",
+          "task_id": "TEXTEDIT-01",
+          "task_revision": 1,
+          "untitled_registration_id": "11111111-1111-4111-8111-111111111111"
+        },
+        "stage": "set_directory",
+        "status": "completed",
+        "submitted_at_ms": 1800000000311,
+        "submitted_count": 1,
+        "target_ref": "owned-first-save:save-panel:directory"
+      },
+      {
+        "action_sha256": "8899220f954997aecb168125ee960af350fb941fae9749af0c56773d9f762196",
+        "command_end_ms": 1800000000441,
+        "grant_id": "grant-3",
+        "input_end_ms": 1800000000431,
+        "intent_id": "intent-3",
+        "predecessor_receipt_id": "intent-2",
+        "receipt_at_ms": 1800000000451,
+        "release_status": "not_needed",
+        "scope": {
+          "attempt_id": "attempt-first-save-1",
+          "owner_process": {
+            "pid": 42,
+            "start_micros": 123456,
+            "start_seconds": 1700000000
+          },
+          "owner_window_id": "window-textedit-42",
+          "requested_content_byte_count": 42,
+          "requested_content_sha256": "3182a826b2ac565b363900bbba6ea2bacef786be77d71551f21b264730fe936f",
+          "root_epoch": 1,
+          "root_task_id": "root-first-save-1",
+          "session_epoch": 7,
+          "target_directory_sha256": "83c83e2df7cfb5e49db16131be5c4eab4a756ebd9f2d70c8c4f21d15dad403e1",
+          "target_path_sha256": "f5c3fe06fe5e9dbd1eb741970fd25baf709022ee52deac9fa6fb24c15a376b79",
+          "task_id": "TEXTEDIT-01",
+          "task_revision": 1,
+          "untitled_registration_id": "11111111-1111-4111-8111-111111111111"
+        },
+        "stage": "set_filename",
+        "status": "completed",
+        "submitted_at_ms": 1800000000411,
+        "submitted_count": 1,
+        "target_ref": "owned-first-save:save-panel:filename"
+      },
+      {
+        "action_sha256": "b5b49236ca377d9fb29699abc1f474cd25cf421e29aba949d2654355b60428f8",
+        "command_end_ms": 1800000000541,
+        "grant_id": "grant-4",
+        "input_end_ms": 1800000000531,
+        "intent_id": "intent-4",
+        "predecessor_receipt_id": "intent-3",
+        "receipt_at_ms": 1800000000551,
+        "release_status": "not_needed",
+        "scope": {
+          "attempt_id": "attempt-first-save-1",
+          "owner_process": {
+            "pid": 42,
+            "start_micros": 123456,
+            "start_seconds": 1700000000
+          },
+          "owner_window_id": "window-textedit-42",
+          "requested_content_byte_count": 42,
+          "requested_content_sha256": "3182a826b2ac565b363900bbba6ea2bacef786be77d71551f21b264730fe936f",
+          "root_epoch": 1,
+          "root_task_id": "root-first-save-1",
+          "session_epoch": 7,
+          "target_directory_sha256": "83c83e2df7cfb5e49db16131be5c4eab4a756ebd9f2d70c8c4f21d15dad403e1",
+          "target_path_sha256": "f5c3fe06fe5e9dbd1eb741970fd25baf709022ee52deac9fa6fb24c15a376b79",
+          "task_id": "TEXTEDIT-01",
+          "task_revision": 1,
+          "untitled_registration_id": "11111111-1111-4111-8111-111111111111"
+        },
+        "stage": "commit_save",
+        "status": "completed",
+        "submitted_at_ms": 1800000000511,
+        "submitted_count": 1,
+        "target_ref": "owned-first-save:save-panel:save"
+      }
+    ],
+    "scope": {
+      "attempt_id": "attempt-first-save-1",
+      "owner_process": {
+        "pid": 42,
+        "start_micros": 123456,
+        "start_seconds": 1700000000
+      },
+      "owner_window_id": "window-textedit-42",
+      "requested_content_byte_count": 42,
+      "requested_content_sha256": "3182a826b2ac565b363900bbba6ea2bacef786be77d71551f21b264730fe936f",
+      "root_epoch": 1,
+      "root_task_id": "root-first-save-1",
+      "session_epoch": 7,
+      "target_directory_sha256": "83c83e2df7cfb5e49db16131be5c4eab4a756ebd9f2d70c8c4f21d15dad403e1",
+      "target_path_sha256": "f5c3fe06fe5e9dbd1eb741970fd25baf709022ee52deac9fa6fb24c15a376b79",
+      "task_id": "TEXTEDIT-01",
+      "task_revision": 1,
+      "untitled_registration_id": "11111111-1111-4111-8111-111111111111"
+    }
+  },
+  "sha256": "d5fe2cd5a84d01e6e011429424f9c2ecf30d1369e16a977f8d4744c17743f5a1"
+}

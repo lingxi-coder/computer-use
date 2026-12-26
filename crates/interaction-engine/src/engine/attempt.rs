@@ -8,10 +8,10 @@
 //! application; it is never taken as proof of the effect.
 
 use interaction_contracts::desktop::binding::{
-    BindingProofScope, LayoutIndependentSpecialKey, MenuOpeningRef,
-    derive_background_ax_binding_evidence, instance_fingerprint,
+    BindingProofScope, LayoutIndependentSpecialKey, MenuOpeningRef, RowPopupAnchor,
+    RowPopupBindingScope, derive_background_ax_binding_evidence, instance_fingerprint,
 };
-use interaction_contracts::desktop::browser::BrowserCheckboxBinding;
+use interaction_contracts::desktop::browser::BrowserTargetBinding;
 use interaction_contracts::desktop::browser_execution::BrowserAction;
 use interaction_contracts::desktop::decision::{Candidate, DecisionSource};
 use interaction_contracts::desktop::device::{
@@ -21,10 +21,12 @@ use interaction_contracts::desktop::device::{
 use interaction_contracts::desktop::effect::{Admission, EffectContext, admit};
 use interaction_contracts::desktop::error::FailureCode;
 use interaction_contracts::desktop::ids::{
-    AttemptId, DecisionId, ObjectRef, RequestId, SemanticTargetRef,
+    AttemptId, BindingRef, DecisionId, ObjectRef, RequestId, SemanticTargetRef,
 };
+use interaction_contracts::desktop::modal::ModalBindingScope;
 use interaction_contracts::desktop::operator::ActionSummary;
 use interaction_contracts::desktop::owned_input::OwnedDocumentBindingProof;
+use interaction_contracts::desktop::primitive::{AxActionKind, Primitive};
 use interaction_contracts::desktop::source::{SourceWindowContext, TargetContext};
 use interaction_contracts::desktop::task::{
     AdmitAttempt, AdmitOutcome, AdmitRejection, AttemptQuota, AttemptState, ConfirmationScope,
@@ -32,15 +34,24 @@ use interaction_contracts::desktop::task::{
 };
 use sha2::{Digest, Sha256};
 
+use super::modal::{
+    ModalActionKind, ModalActionPlan, ModalAttempt, ModalAttemptProgress, ModalTargetBinding,
+};
+use super::owned_first_save_runtime::OwnedFirstSaveRuntime;
 use super::owned_revisit::{OwnedRevisitStore, OwnedSaveEvidence};
+use super::row_revisit::{
+    RowRevisitAttemptAuthority, frozen_list01_row_revisit_scope, row_revisit_page_label,
+};
 use super::{Engine, EngineError, Step};
-use crate::environment::binding::{Binding, RowBinding};
+use crate::environment::binding::{
+    Binding, RowBinding, RowPopupEditBinding, RowViewportScrollBinding,
+};
 use crate::environment::browser::BrowserLiveBinding;
 use crate::environment::read::{focused_window_id, object_for, value_text};
 use crate::environment::state_core::EnvSnapshot;
 use crate::execution::{
-    BrowserIntentSpec, DeviceCommand, Dispatch, DispatchPlan, Expect, IntentSpec,
-    OwnedDocumentIntentSpec, Stage,
+    BrowserIntentSpec, DeviceCommand, Dispatch, DispatchPlan, Expect, IntentSpec, ModalIntentSpec,
+    OwnedDocumentIntentSpec, RowPopupEditIntentSpec, RowViewportScrollIntentSpec, Stage,
 };
 use crate::infrastructure::storage::StoreError;
 use crate::ports::DecisionLifecycle;
@@ -50,11 +61,14 @@ use crate::reaction::candidates::{
 };
 use crate::reaction::decisions::Held;
 use crate::reaction::owned_text::{OwnedDocumentActionKind, OwnedDocumentActionPlan};
+use crate::reaction::row_revisit::RowRevisitNavigationActionPlan;
 use crate::reaction::skills::{
-    ActionOutcome, ActionPlan, BrowserActionPlan, ExecutionPath, Skill, SkillResult, SkillRun,
-    SkillStep, SkillView, scoped_commit_action_binding_object, scoped_form_number_control,
-    scoped_radio_choice_control, scoped_radio_choice_spec, scoped_radio_value_from_binding,
-    scoped_revisit_binding_object, scoped_revisit_primary_binding_object,
+    ActionOutcome, ActionPlan, BrowserActionPlan, ExecutionPath, RowPopupEditActionKind,
+    RowPopupEditActionPlan, RowViewportScrollActionKind, RowViewportScrollActionPlan, Skill,
+    SkillResult, SkillRun, SkillStep, SkillView, scoped_commit_action_binding_object,
+    scoped_form_number_control, scoped_radio_choice_control, scoped_radio_choice_spec,
+    scoped_radio_value_from_binding, scoped_revisit_binding_object,
+    scoped_revisit_primary_binding_object,
 };
 use crate::reaction::store::ReactionStore;
 use crate::tasks::TaskError;
@@ -65,7 +79,17 @@ use crate::tasks::store::TaskStore;
 enum CandidateBinding {
     Generic(Box<Binding>),
     Row(Box<RowBinding>),
+    RowViewportScroll(Box<RowViewportScrollBinding>),
+    RowViewportScrollVisible(Box<RowBinding>),
+    RowPopupEdit(Box<RowPopupEditBinding>),
+    Modal(Box<ModalTargetBinding>),
     OwnedDocument(OwnedDocumentBindingProof),
+    /// A marker for the dedicated private first-save runtime. It carries no
+    /// Source binding proof and is never used to build a generic Device input.
+    OwnedFirstSave {
+        semantic_target: SemanticTargetRef,
+        binding_ref: BindingRef,
+    },
     Browser(Box<BrowserLiveBinding>),
 }
 
@@ -74,7 +98,12 @@ impl CandidateBinding {
         match self {
             Self::Generic(binding) => &binding.binding_ref,
             Self::Row(binding) => &binding.binding_ref,
+            Self::RowViewportScroll(binding) => &binding.proof.binding,
+            Self::RowViewportScrollVisible(binding) => &binding.binding_ref,
+            Self::RowPopupEdit(binding) => &binding.proof.binding,
+            Self::Modal(binding) => &binding.binding_ref,
             Self::OwnedDocument(proof) => &proof.binding,
+            Self::OwnedFirstSave { binding_ref, .. } => binding_ref,
             Self::Browser(binding) => &binding.binding_ref,
         }
     }
@@ -83,7 +112,14 @@ impl CandidateBinding {
         match self {
             Self::Generic(binding) => &binding.semantic_target,
             Self::Row(binding) => &binding.semantic_target,
+            Self::RowViewportScroll(binding) => &binding.row_semantic_target,
+            Self::RowViewportScrollVisible(binding) => &binding.semantic_target,
+            Self::RowPopupEdit(binding) => &binding.semantic_target,
+            Self::Modal(binding) => &binding.semantic_target,
             Self::OwnedDocument(proof) => &proof.semantic_target,
+            Self::OwnedFirstSave {
+                semantic_target, ..
+            } => semantic_target,
             Self::Browser(binding) => &binding.semantic_target,
         }
     }
@@ -91,7 +127,14 @@ impl CandidateBinding {
     fn generic(&self) -> Option<&Binding> {
         match self {
             Self::Generic(binding) => Some(binding.as_ref()),
-            Self::Row(_) | Self::OwnedDocument(_) | Self::Browser(_) => None,
+            Self::Row(_)
+            | Self::RowViewportScroll(_)
+            | Self::RowViewportScrollVisible(_)
+            | Self::RowPopupEdit(_)
+            | Self::Modal(_)
+            | Self::OwnedDocument(_)
+            | Self::OwnedFirstSave { .. }
+            | Self::Browser(_) => None,
         }
     }
 }
@@ -102,6 +145,16 @@ struct OwnedDocumentAttempt {
     value: String,
     action: OwnedDocumentActionKind,
     input_issued: bool,
+}
+
+/// Private Host correlation for one known LIST-04 ShowMenu receipt. It keeps
+/// the value-only Source anchor and input/read floors, never any AX ObjectRef.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct RowPopupOpening {
+    pub(super) anchor: RowPopupAnchor,
+    pub(super) source_sequence: u64,
+    pub(super) source_session_epoch: u64,
+    pub(super) input_end_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +214,8 @@ pub(crate) struct AttemptRun {
     /// Only populated from an exact matching receipt with an actual input end.
     pub text_input_end_ms: Option<u64>,
     pub text_input_span: Option<interaction_contracts::desktop::verification::TimeSpan>,
+    /// Exact input end for a known parent-window activation receipt.
+    pub modal_parent_activation_input_end_ms: Option<u64>,
     /// Keep this exact Attempt alive while read-only text effect evidence is
     /// retried within its original deadline and observation quota.
     pub text_current_ui_pending: bool,
@@ -171,7 +226,7 @@ pub(crate) struct AttemptRun {
     pub browser_current_ui_fence_ms: Option<u64>,
     pub browser_current_ui_last_snapshot: Option<String>,
     browser_current_ui_last_rejection: Option<crate::verification::BrowserCurrentUiRejection>,
-    pub browser_original_binding: Option<BrowserCheckboxBinding>,
+    pub browser_original_binding: Option<BrowserTargetBinding>,
     pub browser_input_span: Option<interaction_contracts::desktop::verification::TimeSpan>,
     pub sequence: u32,
     /// Input may have reached the application, so the quota is spent.
@@ -181,6 +236,11 @@ pub(crate) struct AttemptRun {
     pub mechanical_unknown: bool,
     pub deadline_ms: u64,
     pub menu_opening: Option<MenuOpeningRef>,
+    pub(super) row_popup_opening: Option<RowPopupOpening>,
+    /// Engine-local proof that this same Attempt received one exact completed
+    /// Away navigation before its only permitted Home return.
+    pub(super) row_revisit_authority: Option<RowRevisitAttemptAuthority>,
+    pub(super) modal: Option<ModalAttempt>,
 }
 
 fn text_set_value_span(
@@ -230,7 +290,7 @@ fn exact_single_primitive_span(
 
 fn exact_single_browser_action_span(
     receipt: &Receipt,
-    expected: BrowserAction,
+    expected: &BrowserAction,
 ) -> Option<interaction_contracts::desktop::verification::TimeSpan> {
     if receipt.status != ReceiptStatus::Completed
         || matches!(
@@ -243,7 +303,7 @@ fn exact_single_browser_action_span(
     }
     let mut submitted = receipt.submitted.iter().filter(|input| !input.cleanup());
     let input = submitted.next()?;
-    if submitted.next().is_some() || input.browser_action() != Some(&expected) {
+    if submitted.next().is_some() || input.browser_action() != Some(expected) {
         return None;
     }
     let end_ms = receipt.input_end_ms?;
@@ -457,8 +517,14 @@ impl Engine {
         let run = self.run.as_ref()?;
         let profile = run.goal.browser_page_profile?;
         let next = self.next_subgoal()?;
-        let ExpectedValue::Bool { value } = &run.goal.desired else {
-            return None;
+        let desired = match (&run.goal.desired, profile.is_text_input()) {
+            (ExpectedValue::Bool { .. }, false) => value_text(&run.goal.desired),
+            (ExpectedValue::Text { value }, true)
+                if value.len() <= 2_048 && !value.contains('\0') =>
+            {
+                value.clone()
+            }
+            _ => return None,
         };
         if run.goal.execution_domain
             != interaction_contracts::desktop::domain::ExecutionDomain::HeadlessBrowser
@@ -475,8 +541,7 @@ impl Engine {
             || candidate.effect_class
                 != interaction_contracts::desktop::effect::EffectClass::ReversibleEdit
             || candidate.parameters.len() != 1
-            || candidate.parameters.get("desired").map(String::as_str)
-                != Some(if *value { "true" } else { "false" })
+            || candidate.parameters.get("desired").map(String::as_str) != Some(desired.as_str())
         {
             return None;
         }
@@ -502,6 +567,25 @@ impl Engine {
         source: DecisionSource,
         confirmed: bool,
     ) -> Step {
+        if candidate.skill == Skill::OwnedFirstSave.name() {
+            return self.admit_owned_first_save_candidate(decision, generation, candidate, source);
+        }
+        if self
+            .tasks
+            .active()
+            .is_some_and(|active| active.row.allowed_owned_document_scope.is_some())
+        {
+            return self.drop_decision(
+                &decision,
+                "a frozen first-save Root admits only its dedicated typed transaction",
+            );
+        }
+        if self.owned_first_save.is_some() {
+            return self.drop_decision(
+                &decision,
+                "the active first-save Attempt only accepts its dedicated fixed candidate",
+            );
+        }
         if self.run.as_ref().is_some_and(|run| {
             if run.goal.allowed_scope.is_none() {
                 return false;
@@ -537,8 +621,13 @@ impl Engine {
                             })
                     },
                 );
-            if !primary_target && !commit_action && !scoped_number_scroll {
+            let row_popup_edit_choice = self.row_popup_edit_candidate_authorized(&candidate);
+            if !primary_target && !commit_action && !scoped_number_scroll && !row_popup_edit_choice
+            {
                 return true;
+            }
+            if row_popup_edit_choice {
+                return false;
             }
             if run.goal.scoped_revisit.is_some()
                 || manual_action.is_some()
@@ -603,14 +692,25 @@ impl Engine {
             );
         }
         if source == DecisionSource::Computer
-            && self
-                .run
-                .as_ref()
-                .is_some_and(|run| run.goal.allowed_scope.is_some())
+            && self.run.as_ref().is_some_and(|run| {
+                run.goal.allowed_scope.is_some() || run.goal.allowed_row_edit_scope.is_some()
+            })
         {
             return self.drop_decision(
                 &decision,
                 "computer proposals have no trusted semantic binding for this scoped root",
+            );
+        }
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.goal.allowed_row_edit_scope.is_some())
+            && (source != DecisionSource::Plan
+                || !self.row_popup_edit_candidate_authorized(&candidate))
+        {
+            return self.drop_decision(
+                &decision,
+                "LIST-04 accepts only the installed frozen Status choice step",
             );
         }
         let candidate = if source == DecisionSource::Computer {
@@ -624,6 +724,10 @@ impl Engine {
         let Some(skill) = Skill::from_name(&candidate.skill) else {
             return self.drop_decision(&decision, "the candidate's skill has no runtime");
         };
+        let modal_goal = self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.goal.allowed_modal_scope.is_some());
         let headless_browser = self.run.as_ref().is_some_and(|run| {
             run.goal.execution_domain
                 == interaction_contracts::desktop::domain::ExecutionDomain::HeadlessBrowser
@@ -635,6 +739,19 @@ impl Engine {
         };
         if !headless_browser && env.is_none() {
             return self.drop_decision(&decision, "there is no evidence to admit against");
+        }
+        if modal_goal != (skill == Skill::HandleModal)
+            || (modal_goal
+                && (source != DecisionSource::Plan
+                    || env
+                        .as_ref()
+                        .and_then(|env| self.modal_candidate_binding(&candidate, env))
+                        .is_none()))
+        {
+            return self.drop_decision(
+                &decision,
+                "MODAL accepts only its exact current Host-frozen handler candidate",
+            );
         }
         let background_ax = self.run.as_ref().is_some_and(|run| {
             run.goal.execution_domain
@@ -683,6 +800,7 @@ impl Engine {
             return self.drop_decision(&decision, "the candidate's target is no longer bound");
         };
         if let Some(run) = self.run.as_ref()
+            && run.goal.allowed_row_edit_scope.is_none()
             && (run.goal.scoped_revisit.is_some()
                 || scoped_choice_values(&run.goal, &run.pack).is_some()
                 || has_registered_radio_choice_target(&run.goal, &run.pack)
@@ -770,7 +888,9 @@ impl Engine {
                 "the owned document candidate is not an authorized frozen text action",
             );
         }
-        let admission = if headless_browser {
+        let admission = if self.row_popup_edit_candidate_authorized(&candidate) {
+            Admission::Allow
+        } else if headless_browser {
             let run = self.run.as_ref().expect("a running root has a run");
             admit(
                 candidate.effect_class,
@@ -860,7 +980,17 @@ impl Engine {
                     }
                 },
                 skill: skill.name().to_string(),
-                quota: if skill == Skill::ScrollTo {
+                quota: if skill == Skill::ScrollTo
+                    && matches!(
+                        binding,
+                        CandidateBinding::RowViewportScroll(_)
+                            | CandidateBinding::RowViewportScrollVisible(_)
+                    ) {
+                    AttemptQuota {
+                        actions: 17,
+                        observations: 18,
+                    }
+                } else if skill == Skill::ScrollTo {
                     self.next_subgoal()
                         .and_then(|subgoal| subgoal.scroll)
                         .map(|spec| {
@@ -965,6 +1095,184 @@ impl Engine {
         }
     }
 
+    /// Admit the one fixed first-save action through the ordinary durable
+    /// Attempt transaction. Its target is a marker only; the typed reducer
+    /// obtains the actual target exclusively from each dedicated Source read.
+    fn admit_owned_first_save_candidate(
+        &mut self,
+        decision: DecisionId,
+        generation: u64,
+        candidate: Candidate,
+        source: DecisionSource,
+    ) -> Step {
+        let valid = source == DecisionSource::Plan
+            && candidate.skill == Skill::OwnedFirstSave.name()
+            && candidate.effect_class
+                == interaction_contracts::desktop::effect::EffectClass::ReversibleEdit
+            && candidate.parameters.is_empty()
+            && candidate.binding.is_none()
+            && candidate.precondition
+                == interaction_contracts::desktop::decision::Precondition::Executable
+            && self.run.as_ref().is_some_and(|run| {
+                run.attempt.is_none()
+                    && run.registered
+                    && run.goal.validate().is_ok()
+                    && run.goal.allowed_owned_document_scope.is_some()
+                    && run.goal.execution_domain
+                        == interaction_contracts::desktop::domain::ExecutionDomain::ForegroundNative
+                    && candidate.semantic_target.as_ref() == Some(&run.goal.target.semantic_target)
+                    && run.goal.max_effect_class
+                        >= interaction_contracts::desktop::effect::EffectClass::ReversibleEdit
+                    && self.next_subgoal().is_some_and(|subgoal| {
+                        subgoal.id == "first-save"
+                            && subgoal.skill == Skill::OwnedFirstSave.name()
+                            && subgoal.target.as_ref() == Some(&run.goal.target.semantic_target)
+                            && subgoal.scroll.is_none()
+                            && subgoal.select.is_none()
+                            && (subgoal.expects.is_empty()
+                                || subgoal.expects == ["owned_first_save"])
+                    })
+            })
+            && self.tasks.active().is_some_and(|active| {
+                active.row.allowed_owned_document_scope.is_some()
+                    && active.row.goal.as_ref().is_some_and(|goal| {
+                        goal.allowed_owned_document_scope
+                            == self
+                                .run
+                                .as_ref()
+                                .and_then(|run| run.goal.allowed_owned_document_scope.clone())
+                    })
+                    && active.row.plan.as_ref().is_some_and(|plan| {
+                        plan.subgoals.len() == 1
+                            && plan.subgoals[0].id == "first-save"
+                            && plan.subgoals[0].skill == Skill::OwnedFirstSave.name()
+                            && plan.subgoals[0].target.as_ref()
+                                == self
+                                    .run
+                                    .as_ref()
+                                    .map(|run| &run.goal.target.semantic_target)
+                            && plan.dependencies.is_empty()
+                    })
+            })
+            && self.owned_first_save.is_none()
+            && self.owned_first_save_root_evidence_usable()
+            && self.device.lease_established();
+        if !valid {
+            return self.drop_decision(
+                &decision,
+                "the first-save candidate is not the fixed active Root transaction",
+            );
+        }
+        let Some(receiver) = self
+            .state
+            .owned_untitled_document_binding(self.now_ms, self.cfg.evidence_max_age_ms)
+            .cloned()
+        else {
+            return self.drop_decision(&decision, "the typed untitled receiver proof expired");
+        };
+        let Some(active) = self.tasks.active() else {
+            return self.drop_decision(&decision, "the frozen first-save Root disappeared");
+        };
+        let root_task_id = active.row.root_id.clone();
+        let root_epoch = active.row.root_epoch;
+        let task_revision = active.row.task_revision;
+        let plan_revision = active.row.plan_revision;
+        let root_deadline = active.row.deadline_ms.unwrap_or(self.now_ms);
+        let deadline = self
+            .now_ms
+            .saturating_add(self.cfg.attempt_window_ms)
+            .min(root_deadline);
+        let seq = TaskStore::next_attempt_seq(self.storage.read())?;
+        let attempt_id = AttemptId::new(format!("att-{seq}")).expect("counter creates valid id");
+        let runtime =
+            match OwnedFirstSaveRuntime::from_current_receiver(self, attempt_id.clone(), &receiver)
+            {
+                Ok(runtime) => runtime,
+                Err(reason) => return self.drop_decision(&decision, &reason),
+            };
+        let request = AdmitAttempt {
+            attempt_id: attempt_id.clone(),
+            decision_id: decision.clone(),
+            generation,
+            root_task_id: root_task_id.clone(),
+            root_epoch,
+            task_revision,
+            plan_revision,
+            subgoal: "first-save".into(),
+            skill: Skill::OwnedFirstSave.name().into(),
+            quota: AttemptQuota {
+                actions: 5,
+                observations: 7,
+            },
+            deadline_ms: deadline,
+            effect_class: candidate.effect_class,
+            source,
+        };
+        let payload = serde_json::json!({
+            "attempt": attempt_id,
+            "skill": Skill::OwnedFirstSave.name(),
+            "target": candidate.semantic_target,
+            "private_first_save": true,
+        })
+        .to_string();
+        match self.tasks.admit_attempt(
+            &mut self.storage,
+            &ReactionStore,
+            &request,
+            self.now_ms,
+            &payload,
+        ) {
+            Ok(AdmitOutcome::Activated { activation }) => {
+                self.decisions.consumed();
+                let semantic_target = candidate
+                    .semantic_target
+                    .expect("the fixed first-save candidate was validated");
+                let binding = CandidateBinding::OwnedFirstSave {
+                    semantic_target,
+                    binding_ref: BindingRef::new("owned-first-save-runtime")
+                        .expect("fixed internal first-save marker is a valid binding ref"),
+                };
+                self.start_attempt(
+                    &request,
+                    &activation.granted,
+                    Skill::OwnedFirstSave,
+                    &binding,
+                );
+                self.owned_first_save = Some(runtime);
+                self.note(format!(
+                    "the fixed first-save flow was admitted as ordinary Attempt {}",
+                    request.attempt_id
+                ));
+                Ok(true)
+            }
+            Ok(AdmitOutcome::Rejected { reason }) => {
+                self.note(format!("first-save Attempt admission refused: {reason:?}"));
+                self.close_decision_row(&decision)?;
+                if matches!(
+                    reason,
+                    AdmitRejection::BudgetExhausted | AdmitRejection::EffectNotAuthorized
+                ) {
+                    self.fail_root(
+                        "the fixed first-save Attempt is not authorized by its Root budget",
+                    )?;
+                }
+                Ok(true)
+            }
+            Err(TaskError::Store(StoreError::Fault(point))) => {
+                self.note(format!(
+                    "first-save Attempt admission failed at {point}; nothing was recorded"
+                ));
+                self.close_decision_row(&decision)?;
+                if let Some(run) = self.run.as_mut() {
+                    run.decision_resume_ms =
+                        self.now_ms.saturating_add(self.cfg.decision_backoff_ms);
+                }
+                Ok(true)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn start_attempt(
         &mut self,
         request: &AdmitAttempt,
@@ -1024,6 +1332,15 @@ impl Engine {
         } else {
             None
         };
+        let row_revisit_scope = if skill == Skill::Revisit {
+            self.tasks.active().and_then(|active| {
+                self.run
+                    .as_ref()
+                    .and_then(|run| frozen_list01_row_revisit_scope(active, &run.goal, &run.pack))
+            })
+        } else {
+            None
+        };
         let Some(run) = self.run.as_mut() else {
             return;
         };
@@ -1073,7 +1390,9 @@ impl Engine {
                     skill_run
                 };
                 let skill_run = if skill == Skill::Revisit {
-                    if let Some(pair) = run.goal.scoped_revisit.clone() {
+                    if let Some(scope) = row_revisit_scope.clone() {
+                        skill_run.with_row_revisit(scope)
+                    } else if let Some(pair) = run.goal.scoped_revisit.clone() {
                         skill_run.with_scoped_revisit(pair)
                     } else {
                         skill_run
@@ -1091,11 +1410,17 @@ impl Engine {
                 } else {
                     skill_run
                 };
-                if let Some(spec) = select_config {
+                let configured = if let Some(spec) = select_config {
                     skill_run.with_select(spec)
                 } else if let Some((spec, destination)) = scroll_config {
                     let configured = skill_run.with_scroll(spec, destination);
-                    if self.cfg.native_window_scope.is_some() {
+                    if matches!(
+                        binding,
+                        CandidateBinding::RowViewportScroll(_)
+                            | CandidateBinding::RowViewportScrollVisible(_)
+                    ) {
+                        configured.with_row_viewport_scroll()
+                    } else if self.cfg.native_window_scope.is_some() {
                         configured.with_scroll_pointer_preparation()
                     } else {
                         configured
@@ -1108,6 +1433,16 @@ impl Engine {
                     }
                 } else {
                     skill_run
+                };
+                if let CandidateBinding::RowPopupEdit(binding) = &binding {
+                    configured.with_row_popup_edit(
+                        binding.proof.continuity.scope.clone(),
+                        run.goal.target.clone(),
+                        request.attempt_id.clone(),
+                        request.deadline_ms,
+                    )
+                } else {
+                    configured
                 }
             },
             goal_target,
@@ -1131,8 +1466,13 @@ impl Engine {
                         input_issued: false,
                     })
                 }
+                CandidateBinding::OwnedFirstSave { .. } => None,
                 CandidateBinding::Generic(_) => None,
                 CandidateBinding::Row(_) => None,
+                CandidateBinding::RowViewportScroll(_) => None,
+                CandidateBinding::RowViewportScrollVisible(_) => None,
+                CandidateBinding::RowPopupEdit(_) => None,
+                CandidateBinding::Modal(_) => None,
                 CandidateBinding::Browser(_) => None,
             },
             last_input_path: None,
@@ -1142,6 +1482,7 @@ impl Engine {
             last_input_intent_id: None,
             text_input_end_ms: None,
             text_input_span: None,
+            modal_parent_activation_input_end_ms: None,
             text_current_ui_pending: false,
             text_current_ui_last_snapshot: None,
             text_current_ui_last_rejection: None,
@@ -1157,7 +1498,98 @@ impl Engine {
             mechanical_unknown: false,
             deadline_ms: request.deadline_ms,
             menu_opening: None,
+            row_popup_opening: None,
+            row_revisit_authority: row_revisit_scope.map(RowRevisitAttemptAuthority::new),
+            modal: match binding {
+                CandidateBinding::Modal(target) => Some(ModalAttempt::new(
+                    target.allowed_scope.clone(),
+                    target.semantic_target.clone(),
+                    request.attempt_id.clone(),
+                    request.deadline_ms,
+                )),
+                _ => None,
+            },
         });
+    }
+
+    fn row_popup_edit_candidate_authorized(&self, candidate: &Candidate) -> bool {
+        let Some(run) = self.run.as_ref() else {
+            return false;
+        };
+        let Some((scope, semantic)) =
+            super::menu::frozen_row_popup_binding_scope(&run.goal, &run.pack)
+        else {
+            return false;
+        };
+        let Some(allowed) = run.goal.allowed_row_edit_scope.as_ref() else {
+            return false;
+        };
+        let Some(active) = self.tasks.active() else {
+            return false;
+        };
+        let Some(next) = self.next_subgoal() else {
+            return false;
+        };
+        let operation = run.pack.row_edit_operation(
+            &run.goal.target.semantic_target,
+            &allowed.target,
+            &run.goal.target.label,
+            &allowed.editor,
+            &allowed.desired,
+        );
+        let Some(operation) = operation else {
+            return false;
+        };
+        let Some(select) = next.select.as_ref() else {
+            return false;
+        };
+        let root_scope_matches = active.row.allowed_row_edit_scope.as_ref() == Some(allowed)
+            && active.row.root_id == run.goal.root_task_id
+            && active.row.task_revision == run.goal.task_revision
+            && active.row.root_epoch == run.grant.root_epoch
+            && !active.row.cancel_requested;
+        let plan_matches = active.row.plan.as_ref().is_some_and(|plan| {
+            plan.subgoals.len() == 3
+                && plan.subgoals[0].id == "select-row"
+                && plan.subgoals[1].id == "choose-status"
+                && plan.subgoals[2].id == "revisit"
+                && plan.dependencies.len() == 2
+                && plan
+                    .dependencies
+                    .iter()
+                    .any(|edge| edge.before == "select-row" && edge.after == "choose-status")
+                && plan
+                    .dependencies
+                    .iter()
+                    .any(|edge| edge.before == "choose-status" && edge.after == "revisit")
+        });
+        root_scope_matches
+            && plan_matches
+            && run.goal.validate().is_ok()
+            && scope.validate().is_ok()
+            && run.goal.execution_domain
+                == interaction_contracts::desktop::domain::ExecutionDomain::ForegroundNative
+            && run.goal.scope.app == run.pack.bundle_id
+            && next.id == "choose-status"
+            && next.skill == Skill::SelectByLabel.name()
+            && next.target.as_ref() == Some(&semantic)
+            && next.scroll.is_none()
+            && select.validate().is_ok()
+            && select.choice_label == allowed.desired
+            && candidate.skill == Skill::SelectByLabel.name()
+            && candidate.semantic_target.as_ref() == Some(&semantic)
+            && candidate.effect_class
+                == interaction_contracts::desktop::effect::EffectClass::ReversibleEdit
+            && candidate.parameters.is_empty()
+            && candidate
+                .binding
+                .as_ref()
+                .is_none_or(|binding| binding.as_str() == semantic.as_str())
+            && matches!(
+                &run.goal.desired,
+                ExpectedValue::Text { value } if value == &allowed.desired
+            )
+            && operation.editor_semantic == semantic.as_str()
     }
 
     /// The binding the skill starts with: the one the candidate named, or, for
@@ -1170,6 +1602,73 @@ impl Engine {
         if self
             .run
             .as_ref()
+            .is_some_and(|run| run.goal.allowed_modal_scope.is_some())
+        {
+            return self
+                .modal_candidate_binding(candidate, env)
+                .map(Box::new)
+                .map(CandidateBinding::Modal);
+        }
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.goal.allowed_row_edit_scope.is_some())
+        {
+            if !self.row_popup_edit_candidate_authorized(candidate) {
+                return None;
+            }
+            let run = self.run.as_ref()?;
+            let (static_scope, semantic) =
+                super::menu::frozen_row_popup_binding_scope(&run.goal, &run.pack)?;
+            let row_scope = run.goal.target.row.as_ref()?;
+            if !self.state.row_scope_usable(
+                &row_scope.table_scope,
+                self.now_ms,
+                self.cfg.evidence_max_age_ms,
+            ) || self
+                .state
+                .latest()
+                .is_none_or(|latest| latest.snapshot.snapshot_id != env.snapshot.snapshot_id)
+            {
+                return None;
+            }
+            let root_deadline = self
+                .tasks
+                .active()
+                .and_then(|active| active.row.deadline_ms)
+                .unwrap_or(self.now_ms);
+            let attempt_deadline = self
+                .now_ms
+                .saturating_add(self.cfg.attempt_window_ms)
+                .min(root_deadline);
+            let anchor = env
+                .snapshot
+                .table_scope_search
+                .as_ref()?
+                .row_popup_edit
+                .as_ref()?
+                .anchor
+                .clone()?;
+            let dynamic_scope = RowPopupBindingScope::Opener {
+                anchor: Box::new(anchor),
+                attempt_deadline_ms: attempt_deadline,
+            };
+            let binding = self
+                .bindings
+                .bind_row_popup_edit(
+                    env,
+                    &semantic,
+                    &static_scope,
+                    &dynamic_scope,
+                    self.now_ms,
+                    self.cfg.evidence_max_age_ms,
+                )
+                .ok()?;
+            return Some(CandidateBinding::RowPopupEdit(Box::new(binding)));
+        }
+        if self
+            .run
+            .as_ref()
             .is_some_and(|run| run.goal.allowed_scope.is_some())
             && candidate.parameters.contains_key("choice")
         {
@@ -1179,6 +1678,89 @@ impl Engine {
             .run
             .as_ref()
             .is_some_and(|run| run.goal.target.row.is_some());
+        if row_goal && candidate.skill == Skill::ScrollTo.name() {
+            let run = self.run.as_ref()?;
+            let target = candidate.semantic_target.as_ref()?;
+            let row = run.goal.target.row.as_ref()?;
+            let next = self.next_subgoal()?;
+            let spec = next.scroll.as_ref()?;
+            let nearest = row.table_scope.scroll_path.last()?;
+            let (expected_container, expected_label, expected_header) = match nearest.label.as_str()
+            {
+                "Archive" => ("scroll-archive", "Archive", "Archive item"),
+                "归档" => ("scroll-archive-zh", "归档", "归档项目"),
+                _ => return None,
+            };
+            let pack_container = run.pack.control(&spec.container.semantic_target)?;
+            let valid_target = target == &run.goal.target.semantic_target
+                && target.as_str() == "archive-row"
+                && run.goal.scope.app == "com.lingxi.computer-user.mvp-fixture"
+                && run.goal.execution_domain
+                    == interaction_contracts::desktop::domain::ExecutionDomain::ForegroundNative
+                && row.table_scope.scroll_path.len() == 2
+                && row.table_scope.scroll_path[0].role.ax_role() == "AXScrollArea"
+                && row.table_scope.scroll_path[0].label
+                    == if expected_label == "Archive" {
+                        "Preferences content"
+                    } else {
+                        "偏好设置内容"
+                    }
+                && nearest.role.ax_role() == "AXScrollArea"
+                && row.table_scope.column_headers.len() == 1
+                && row.table_scope.column_headers[0] == expected_header
+                && row.conditions.len() == 1
+                && row.conditions[0].column_name == expected_header
+                && run
+                    .pack
+                    .row_selection_effect_class(target, row, &run.goal.target.label)
+                    == Some(interaction_contracts::desktop::effect::EffectClass::Navigation)
+                && next.skill == Skill::ScrollTo.name()
+                && next.target.as_ref() == Some(target)
+                && next.select.is_none()
+                && spec.container.semantic_target.as_str() == expected_container
+                && spec.container.label == expected_label
+                && spec.container.group.is_none()
+                && spec.container.role_hint.as_deref() == Some("AXScrollArea")
+                && spec.container.row.is_none()
+                && pack_container.role == "AXScrollArea"
+                && pack_container.label == expected_label
+                && spec.direction
+                    == interaction_contracts::desktop::planning::ScrollDirection::Down
+                && spec.pixels == 120
+                && spec.max_actions == 16
+                && candidate.effect_class
+                    == interaction_contracts::desktop::effect::EffectClass::Navigation
+                && candidate.parameters.is_empty()
+                && self
+                    .decisions
+                    .pending()
+                    .and_then(|pending| pending.subgoal.as_deref())
+                    .is_none_or(|subgoal| subgoal == next.id);
+            if !valid_target {
+                return None;
+            }
+            let frozen_row = run.goal.target.clone();
+            if let Ok(binding) =
+                self.bindings
+                    .bind_row(env, &frozen_row, self.now_ms, self.cfg.evidence_max_age_ms)
+            {
+                return Some(CandidateBinding::RowViewportScrollVisible(Box::new(
+                    binding,
+                )));
+            }
+            let binding = self
+                .bindings
+                .bind_row_viewport_scroll(
+                    env,
+                    &frozen_row,
+                    &spec.container.semantic_target,
+                    &spec.container.label,
+                    self.now_ms,
+                    self.cfg.evidence_max_age_ms,
+                )
+                .ok()?;
+            return Some(CandidateBinding::RowViewportScroll(Box::new(binding)));
+        }
         if candidate.skill == "ui.select_row" || (row_goal && candidate.skill == "ui.revisit") {
             let run = self.run.as_ref()?;
             let target = candidate.semantic_target.as_ref()?;
@@ -1373,6 +1955,40 @@ impl Engine {
             .find(|binding| &binding.binding_ref == reference)
             .cloned()
             .map(|binding| CandidateBinding::Generic(Box::new(binding)))
+    }
+
+    fn modal_candidate_binding(
+        &self,
+        candidate: &Candidate,
+        env: &EnvSnapshot,
+    ) -> Option<ModalTargetBinding> {
+        let run = self.run.as_ref()?;
+        let scope = run.goal.allowed_modal_scope.as_ref()?;
+        let active = self.tasks.active()?;
+        let profile = active.row.frozen_profile.as_ref()?;
+        let plan = active.row.plan.as_ref()?;
+        let next = self.next_subgoal()?;
+        let expected = super::modal::handler_candidate(
+            &run.goal,
+            &run.pack,
+            Some(profile),
+            Some(plan),
+            Some(&next),
+            env,
+        )?;
+        let parent = self.cfg.native_window_scope.as_ref()?;
+        if candidate != &expected
+            || !super::modal::current_source_matches(&env.snapshot, scope, &parent.window)
+            || env.snapshot.app.bundle_id != parent.app
+            || env.snapshot.app.pid != parent.pid
+        {
+            return None;
+        }
+        Some(ModalTargetBinding {
+            binding_ref: candidate.binding.clone()?,
+            semantic_target: run.goal.target.semantic_target.clone(),
+            allowed_scope: scope.clone(),
+        })
     }
 
     /// The action needs the user's word first. The root waits with its input
@@ -1869,6 +2485,25 @@ impl Engine {
 
     pub(super) fn drive_attempt(&mut self) -> Step {
         let now = self.now_ms;
+        let owned_first_save_attempt = self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .filter(|attempt| attempt.skill.skill() == Skill::OwnedFirstSave)
+            .map(|attempt| attempt.id.clone());
+        if let Some(attempt_id) = owned_first_save_attempt {
+            let root_id = self.tasks.active().map(|active| active.row.root_id.clone());
+            let owned = root_id.as_ref().is_some_and(|root| {
+                self.owned_first_save
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.owns_attempt(root, &attempt_id))
+            });
+            if !owned {
+                self.fail_root("the admitted first-save Attempt lost its private reducer")?;
+                return Ok(true);
+            }
+            return self.drive_owned_first_save_attempt();
+        }
         let Some(attempt) = self.run.as_ref().and_then(|run| run.attempt.as_ref()) else {
             return Ok(false);
         };
@@ -1899,6 +2534,17 @@ impl Engine {
         // A device without the host's lease refuses everything; wait for it.
         if !self.device.lease_established() {
             return Ok(false);
+        }
+        if self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .is_some_and(|attempt| attempt.modal.is_some())
+        {
+            if self.native_context_settling() {
+                return Ok(false);
+            }
+            return self.drive_modal_attempt();
         }
         if !self.attempt_evidence_usable() {
             if self.owned_document_attempt_replaced() {
@@ -1972,6 +2618,11 @@ impl Engine {
             SkillStep::Act(plan) => self.start_dispatch(*plan),
             SkillStep::BrowserAct(plan) => self.start_browser_dispatch(*plan),
             SkillStep::SelectRow(plan) => self.start_row_selection_dispatch(*plan),
+            SkillStep::RowViewportScroll(plan) => self.start_row_viewport_scroll_dispatch(*plan),
+            SkillStep::RowPopupEdit(plan) => self.start_row_popup_edit_dispatch(*plan),
+            SkillStep::RowRevisitNavigation(plan) => {
+                self.start_row_revisit_navigation_dispatch(*plan)
+            }
             SkillStep::AwaitEvidence { after_ms } => self.attempt_await(after_ms),
             SkillStep::Done(result) => {
                 if result == SkillResult::AlreadyDone
@@ -2112,9 +2763,18 @@ impl Engine {
             .device
             .session_epoch()
             .ok_or_else(|| "browser CurrentUi verification has no Device session".to_string())?;
-        let expected_checked = match &run.goal.desired {
-            ExpectedValue::Bool { value } => *value,
-            _ => return Err("browser CurrentUi verification goal is not boolean".into()),
+        let expected = match (&run.goal.desired, profile.is_text_input()) {
+            (ExpectedValue::Bool { value }, false) => {
+                crate::verification::BrowserCurrentUiExpected::Checkbox(*value)
+            }
+            (ExpectedValue::Text { value }, true)
+                if value.len() <= 2_048 && !value.contains('\0') =>
+            {
+                crate::verification::BrowserCurrentUiExpected::Text(value.clone())
+            }
+            _ => {
+                return Err("browser CurrentUi goal value does not match its fixed profile".into());
+            }
         };
         match fence {
             crate::verification::BrowserCurrentUiFence::Submitted { .. } if intent_id.is_none() => {
@@ -2138,7 +2798,7 @@ impl Engine {
             goal_app: run.goal.scope.app.clone(),
             scope,
             original_binding,
-            expected_checked,
+            expected,
             fence,
             deadline_ms,
         };
@@ -2191,7 +2851,7 @@ impl Engine {
         };
         let sent = self.await_source(
             after_ms,
-            "verifying the browser checkbox from a new independent page read",
+            "verifying the browser control from a new independent page read",
             true,
         )?;
         if sent && let Some(attempt) = self.run.as_mut().and_then(|run| run.attempt.as_mut()) {
@@ -2228,7 +2888,7 @@ impl Engine {
                 goal_app: &run.goal.scope.app,
                 scope,
                 snapshot: &latest.snapshot,
-                binding: &binding.proof,
+                binding: binding.proof.clone(),
                 now_ms: self.now_ms,
                 max_age_ms: self.cfg.evidence_max_age_ms.min(2_000),
             },
@@ -2262,7 +2922,7 @@ impl Engine {
         }
         if self.now_ms >= deadline_ms {
             return self
-                .end_pending_browser_current_ui("the browser checkbox readback deadline expired");
+                .end_pending_browser_current_ui("the browser control readback deadline expired");
         }
         let current = self.state.browser_latest();
         if current.is_some_and(|current| {
@@ -2273,8 +2933,28 @@ impl Engine {
         }) {
             match self.browser_current_ui_proof() {
                 Some(Ok(proof)) => {
-                    let result = proof.into_effect_result();
-                    crate::verification::conclude_current_ui(&mut self.storage, result)?;
+                    let Some(attempt_id) = self
+                        .run
+                        .as_ref()
+                        .and_then(|run| run.attempt.as_ref())
+                        .map(|attempt| attempt.id.clone())
+                    else {
+                        return self.end_pending_browser_current_ui(
+                            "the verified browser goal no longer has its active attempt",
+                        );
+                    };
+                    if self.tasks.active().is_none() {
+                        return self.end_pending_browser_current_ui(
+                            "the frozen browser goal no longer has its active durable root",
+                        );
+                    }
+                    self.tasks.complete_browser_current_ui(
+                        &mut self.storage,
+                        self.now_ms,
+                        &attempt_id,
+                        no_input,
+                        proof,
+                    )?;
                     if let Some(attempt) = self.run.as_mut().and_then(|run| run.attempt.as_mut()) {
                         attempt.browser_current_ui_pending = false;
                     }
@@ -2287,9 +2967,7 @@ impl Engine {
                     } else {
                         SkillResult::Succeeded
                     })?;
-                    self.tasks
-                        .predicates_satisfied(&mut self.storage, self.now_ms)?;
-                    self.note("a separate fresh browser read verified the frozen checkbox goal");
+                    self.note("a separate fresh browser read verified the frozen goal");
                     return Ok(true);
                 }
                 Some(Err(rejection)) => {
@@ -2303,7 +2981,7 @@ impl Engine {
                             | crate::verification::BrowserCurrentUiRejection::AttemptMismatch
                     ) {
                         return self.end_pending_browser_current_ui(&format!(
-                            "browser checkbox readback was rejected ({})",
+                            "browser control readback was rejected ({})",
                             rejection.code()
                         ));
                     }
@@ -2317,7 +2995,7 @@ impl Engine {
         }
         if used >= quota {
             return self.end_pending_browser_current_ui(
-                "the browser checkbox did not produce a verifiable fresh read",
+                "the browser control did not produce a verifiable fresh read",
             );
         }
         let latest_after = self
@@ -2329,7 +3007,7 @@ impl Engine {
             .max(fence_ms.saturating_add(1));
         let sent = self.await_source(
             after_ms,
-            "reading the browser checkbox again for independent verification",
+            "reading the browser control again for independent verification",
             true,
         )?;
         if sent && let Some(attempt) = self.run.as_mut().and_then(|run| run.attempt.as_mut()) {
@@ -2364,6 +3042,107 @@ impl Engine {
             "browser CurrentUi verification ended without proof: {reason}"
         ));
         Ok(true)
+    }
+
+    fn drive_modal_attempt(&mut self) -> Step {
+        let Some((progress, deadline, scope)) = self.run.as_ref().and_then(|run| {
+            let attempt = run.attempt.as_ref()?;
+            let modal = attempt.modal.as_ref()?;
+            Some((
+                modal.progress.clone(),
+                attempt.deadline_ms,
+                modal.allowed_scope.clone(),
+            ))
+        }) else {
+            return Ok(false);
+        };
+        match progress {
+            ModalAttemptProgress::Completed => {
+                self.finish_attempt(SkillResult::Succeeded)?;
+                return Ok(true);
+            }
+            ModalAttemptProgress::Failed { code, reason } => {
+                self.finish_attempt(SkillResult::Failed { code, reason })?;
+                return Ok(true);
+            }
+            ModalAttemptProgress::Ready | ModalAttemptProgress::MenuOpened { .. } => {}
+        }
+        if self.now_ms >= deadline {
+            self.fail_modal_attempt(
+                FailureCode::EvidenceExpired,
+                "MODAL handler ran out of its original attempt deadline",
+            );
+            return self.finish_modal_failure();
+        }
+        let Some(parent) = self.cfg.native_window_scope.clone() else {
+            self.fail_modal_attempt(
+                FailureCode::ContextUnresolved,
+                "MODAL has no Host-authorized parent window identity",
+            );
+            return self.finish_modal_failure();
+        };
+        if self.state.latest().is_some_and(|env| {
+            env.snapshot.modal_context.as_ref().is_some_and(|source| {
+                source.allowed_scope != scope
+                    || source.parent.window_id != parent.window
+                    || source.process.pid != parent.pid
+                    || env.snapshot.app.bundle_id != parent.app
+                    || env.snapshot.app.pid != parent.pid
+            })
+        }) {
+            self.fail_modal_attempt(
+                FailureCode::EffectNotAuthorized,
+                "the current MODAL Source context belongs to another scope or parent",
+            );
+            return self.finish_modal_failure();
+        }
+        if !self.state.modal_action_source_available(
+            &scope,
+            &parent.app,
+            parent.pid,
+            &parent.window,
+            self.now_ms,
+            self.cfg.evidence_max_age_ms,
+        ) {
+            let after_ms = self
+                .state
+                .latest()
+                .map(|env| env.snapshot.observed_ms.saturating_add(1))
+                .unwrap_or(self.now_ms.saturating_add(1));
+            return self.attempt_await(after_ms);
+        }
+        let Some(env) = self.state.latest().cloned() else {
+            return self.attempt_await(self.now_ms.saturating_add(1));
+        };
+        let now_ms = self.now_ms;
+        let max_age_ms = self.cfg.evidence_max_age_ms;
+        let plan = {
+            let Engine {
+                state: _,
+                bindings,
+                run,
+                ..
+            } = self;
+            let Some(attempt) = run.as_ref().and_then(|run| run.attempt.as_ref()) else {
+                return Ok(false);
+            };
+            let Some(modal) = attempt.modal.as_ref() else {
+                return Ok(false);
+            };
+            modal.action_plan(&env, bindings, Some(&parent), now_ms, max_age_ms)
+        };
+        match plan {
+            Ok(Some(plan)) => self.start_modal_action_dispatch(plan),
+            Ok(None) => self.attempt_await(env.snapshot.observed_ms.saturating_add(1)),
+            Err(reason) => {
+                self.note(format!("the MODAL proof is unavailable: {reason}"));
+                self.fail_modal_attempt(
+                    FailureCode::ContextUnresolved,
+                    "MODAL could not derive one exact current stage proof",
+                );
+                self.finish_modal_failure()
+            }
+        }
     }
 
     fn attempt_await(&mut self, after_ms: u64) -> Step {
@@ -2435,17 +3214,18 @@ impl Engine {
             );
         };
         if target.as_str() != profile.semantic_target()
-            || !matches!(plan.action, BrowserAction::SetCheckbox { checked } if checked != plan.binding.checked)
+            || !BrowserTargetBinding::profile_binding(profile, &plan.binding)
+            || !plan.action.changes_binding(&plan.binding)
         {
             return self.input_never_left(
                 FailureCode::EffectNotAuthorized,
-                "the browser action does not change the frozen checkbox target",
+                "the browser action does not change the exact frozen target value",
             );
         }
         let Some(observation) = self.browser_execution_observation(profile) else {
             return self.input_never_left(
                 FailureCode::SourceInvalid,
-                "the browser checkbox read is no longer current",
+                "the browser target read is no longer current",
             );
         };
         if observation.binding.as_ref() != &plan.binding
@@ -2655,6 +3435,10 @@ impl Engine {
         let plan = match &dispatch.plan {
             DispatchPlan::Generic(plan) => plan,
             DispatchPlan::RowSelection(_) => return true,
+            DispatchPlan::RowViewportScroll(_) => return false,
+            DispatchPlan::RowPopupEdit(_) => return false,
+            DispatchPlan::RowRevisitNavigation(_) => return false,
+            DispatchPlan::Modal(_) => return false,
             DispatchPlan::OwnedDocument(_) | DispatchPlan::Browser(_) => return false,
         };
         if !matches!(
@@ -2687,6 +3471,225 @@ impl Engine {
                     && object.frame == proof.display_frame
                     && instance_fingerprint(&env.snapshot, object) == proof.fingerprint
             })
+    }
+
+    fn row_viewport_scroll_plan_matches_current(
+        &self,
+        plan: &RowViewportScrollActionPlan,
+        expected_source_sequence: Option<u64>,
+    ) -> bool {
+        let Some(run) = self.run.as_ref() else {
+            return false;
+        };
+        let Some(attempt) = run.attempt.as_ref() else {
+            return false;
+        };
+        let Some(next) = self.next_subgoal() else {
+            return false;
+        };
+        let Some(spec) = next.scroll.as_ref() else {
+            return false;
+        };
+        let Some(row) = run.goal.target.row.as_ref() else {
+            return false;
+        };
+        let target = &run.goal.target.semantic_target;
+        let nearest = row.table_scope.scroll_path.last();
+        let locale = match row.table_scope.scroll_path.as_slice() {
+            [parent, archive]
+                if parent.role.ax_role() == "AXScrollArea"
+                    && parent.label == "Preferences content"
+                    && archive.role.ax_role() == "AXScrollArea"
+                    && archive.label == "Archive"
+                    && row.table_scope.column_headers.len() == 1
+                    && row.table_scope.column_headers[0] == "Archive item" =>
+            {
+                Some(("scroll-archive", "Archive", "Archive item"))
+            }
+            [parent, archive]
+                if parent.role.ax_role() == "AXScrollArea"
+                    && parent.label == "偏好设置内容"
+                    && archive.role.ax_role() == "AXScrollArea"
+                    && archive.label == "归档"
+                    && row.table_scope.column_headers.len() == 1
+                    && row.table_scope.column_headers[0] == "归档项目" =>
+            {
+                Some(("scroll-archive-zh", "归档", "归档项目"))
+            }
+            _ => None,
+        };
+        let Some((container_semantic, container_label, header)) = locale else {
+            return false;
+        };
+        let Some(pack_container) = run.pack.control(&spec.container.semantic_target) else {
+            return false;
+        };
+        let proof = &plan.binding.proof;
+        let valid_action = match plan.kind {
+            RowViewportScrollActionKind::PreparePointer => {
+                attempt.skill.actions() == 1
+                    && proof.row_viewport_scroll_prepare_point().is_some_and(|(x, y)| {
+                        plan.primitive
+                            == (interaction_contracts::desktop::primitive::Primitive::PointerPosition {
+                                x,
+                                y,
+                            })
+                    })
+            }
+            RowViewportScrollActionKind::Wheel => {
+                attempt.skill.actions() >= 2
+                    && plan.primitive
+                        == (interaction_contracts::desktop::primitive::Primitive::Scroll {
+                            dx: 0,
+                            dy: -120,
+                        })
+            }
+        };
+        let valid_plan = attempt.computer_step.is_none()
+            && attempt.skill.skill() == Skill::ScrollTo
+            && attempt.goal_target
+            && attempt.subgoal == next.id
+            && attempt.admitted_effect_class
+                == interaction_contracts::desktop::effect::EffectClass::Navigation
+            && attempt.skill.actions() > 0
+            && attempt.skill.actions() <= 17
+            && attempt.quota.actions == 17
+            && attempt.quota.observations == 18
+            && run.goal.execution_domain
+                == interaction_contracts::desktop::domain::ExecutionDomain::ForegroundNative
+            && run.goal.scope.app == "com.lingxi.computer-user.mvp-fixture"
+            && run.goal.target.semantic_target.as_str() == "archive-row"
+            && run.goal.target.group.is_none()
+            && run.goal.target.role_hint.as_deref() == Some("AXRow")
+            && run.goal.max_effect_class
+                == interaction_contracts::desktop::effect::EffectClass::Navigation
+            && run.goal.confirmation_scope == ConfirmationScope::UiRevisit
+            && plan.binding.row_semantic_target == *target
+            && plan.binding.target == *row
+            && plan.binding.scroll_semantic_target == spec.container.semantic_target
+            && next.skill == Skill::ScrollTo.name()
+            && next.target.as_ref() == Some(target)
+            && next.select.is_none()
+            && spec.container.semantic_target.as_str() == container_semantic
+            && spec.container.label == container_label
+            && spec.container.role_hint.as_deref() == Some("AXScrollArea")
+            && spec.container.group.is_none()
+            && spec.container.row.is_none()
+            && pack_container.label == container_label
+            && pack_container.role == "AXScrollArea"
+            && spec.direction == interaction_contracts::desktop::planning::ScrollDirection::Down
+            && spec.pixels == 120
+            && spec.max_actions == 16
+            && row.conditions.len() == 1
+            && row.conditions[0].column_name == header
+            && row.conditions[0].value
+                == interaction_contracts::desktop::task::ExpectedValue::Text {
+                    value: run.goal.target.label.clone(),
+                }
+            && run
+                .pack
+                .row_selection_effect_class(target, row, &run.goal.target.label)
+                == Some(interaction_contracts::desktop::effect::EffectClass::Navigation)
+            && valid_action
+            && self
+                .tasks
+                .active()
+                .and_then(|active| active.row.plan.as_ref())
+                .is_some_and(|task_plan| {
+                    task_plan.subgoals.len() == 4
+                        && task_plan.dependencies.len() == 3
+                        && task_plan.recovery_branches.is_empty()
+                        && task_plan.subgoals[0].id == "search"
+                        && task_plan.subgoals[0].skill == "ui.scroll_to"
+                        && task_plan.subgoals[1].id == "select"
+                        && task_plan.subgoals[1].skill == "ui.select_row"
+                        && task_plan.subgoals[1].scroll.is_none()
+                        && task_plan.subgoals[1].select.is_none()
+                        && task_plan.subgoals[2].id == "revisit"
+                        && task_plan.subgoals[2].skill == "ui.revisit"
+                        && task_plan.subgoals[2].scroll.is_none()
+                        && task_plan.subgoals[2].select.is_none()
+                        && task_plan.subgoals[3].id == "restore-view"
+                        && task_plan.subgoals[3].skill == "ui.scroll_to"
+                        && task_plan.subgoals[0].target.as_ref() == Some(target)
+                        && task_plan.subgoals[1].target.as_ref() == Some(target)
+                        && task_plan.subgoals[2].target.as_ref() == Some(target)
+                        && task_plan.subgoals[3].target.as_ref() == Some(target)
+                        && task_plan.subgoals[0].scroll == task_plan.subgoals[3].scroll
+                        && task_plan.subgoals[0].scroll.as_ref() == Some(spec)
+                        && (next.id == "search" || next.id == "restore-view")
+                        && task_plan.dependencies.iter().any(|dependency| {
+                            dependency.before == "search" && dependency.after == "select"
+                        })
+                        && task_plan.dependencies.iter().any(|dependency| {
+                            dependency.before == "select" && dependency.after == "revisit"
+                        })
+                        && task_plan.dependencies.iter().any(|dependency| {
+                            dependency.before == "revisit" && dependency.after == "restore-view"
+                        })
+                });
+        if !valid_plan {
+            return false;
+        }
+
+        let Some(env) = self.state.latest() else {
+            return false;
+        };
+        if proof.row_viewport_scroll_target_semantic() != Some(container_semantic)
+            || expected_source_sequence
+                .is_some_and(|sequence| sequence != env.snapshot.source_sequence)
+            || proof.snapshot_id != env.snapshot.snapshot_id
+            || proof.environment_revision != env.revision
+            || proof.layer_revision != env.layer_revision
+            || proof.continuity.source_sequence != env.snapshot.source_sequence
+            || !self.state.row_scope_usable(
+                &row.table_scope,
+                self.now_ms,
+                self.cfg.evidence_max_age_ms,
+            )
+        {
+            return false;
+        }
+        let Ok(derived) =
+            interaction_contracts::desktop::binding::derive_row_viewport_scroll_binding_evidence(
+                &env.snapshot,
+                row,
+                &proof.instance,
+                self.now_ms,
+                self.cfg.evidence_max_age_ms,
+            )
+        else {
+            return false;
+        };
+        proof.supports_row_viewport_scroll()
+            && proof.continuity == derived.continuity
+            && proof.device_context == derived.device_context
+            && nearest.is_some_and(|nearest| nearest.label == container_label)
+    }
+
+    pub(super) fn row_viewport_scroll_dispatch_matches_current(&self, dispatch: &Dispatch) -> bool {
+        let DispatchPlan::RowViewportScroll(plan) = &dispatch.plan else {
+            return true;
+        };
+        let Some(observation) = dispatch.observation.native() else {
+            return false;
+        };
+        let Some(proof) = observation.binding_proof.as_ref() else {
+            return false;
+        };
+        observation.purpose == match plan.kind {
+            RowViewportScrollActionKind::PreparePointer => {
+                interaction_contracts::desktop::device::ObservationPurpose::RowViewportScrollPrepare
+            }
+            RowViewportScrollActionKind::Wheel => {
+                interaction_contracts::desktop::device::ObservationPurpose::RowViewportScroll
+            }
+        } && observation.freshness == SourceFreshness::Verified
+            && observation.target_ref == plan.binding.scroll_semantic_target.as_str()
+            && observation.source_sequence == proof.continuity.source_sequence
+            && proof == &plan.binding.proof
+            && self
+                .row_viewport_scroll_plan_matches_current(plan, Some(observation.source_sequence))
     }
 
     fn row_selection_dispatch_matches_current(&self, dispatch: &Dispatch) -> bool {
@@ -2724,6 +3727,127 @@ impl Engine {
                         && current.source.selected == Some(false)
                         && current.source.ax_selected_settable == Some(true)
                 })
+    }
+
+    pub(super) fn row_revisit_navigation_dispatch_matches_current(
+        &self,
+        dispatch: &Dispatch,
+    ) -> bool {
+        let DispatchPlan::RowRevisitNavigation(plan) = &dispatch.plan else {
+            return true;
+        };
+        let Some(run) = self.run.as_ref() else {
+            return false;
+        };
+        let Some(attempt) = run.attempt.as_ref() else {
+            return false;
+        };
+        let Some(authority) = attempt.row_revisit_authority.as_ref() else {
+            return false;
+        };
+        let Some(scope) = attempt.skill.row_revisit_scope() else {
+            return false;
+        };
+        let Some(expected_transition) = attempt.skill.row_revisit_action_transition() else {
+            return false;
+        };
+        let Some(active) = self.tasks.active() else {
+            return false;
+        };
+        let Some(frozen_scope) = frozen_list01_row_revisit_scope(active, &run.goal, &run.pack)
+        else {
+            return false;
+        };
+        if authority.scope != *scope
+            || frozen_scope != *scope
+            || plan.proof.profile_id != scope.profile_id
+            || plan.proof.target != scope.target
+            || plan.proof.transition != expected_transition
+            || plan.binding_scope.transition != expected_transition
+            || run.stop_wait_since.is_some()
+            || self.now_ms >= attempt.deadline_ms
+            || active
+                .row
+                .deadline_ms
+                .is_some_and(|deadline| self.now_ms >= deadline)
+            || attempt.id != dispatch.attempt
+            || attempt.skill.skill() != Skill::Revisit
+            || !attempt.goal_target
+        {
+            return false;
+        }
+        let Ok(expected_plan) = RowRevisitNavigationActionPlan::new(plan.proof.clone()) else {
+            return false;
+        };
+        if expected_plan.binding_scope != plan.binding_scope {
+            return false;
+        }
+        let Some(env) = self.state.latest() else {
+            return false;
+        };
+        if !self
+            .state
+            .row_revisit_usable(scope, self.now_ms, self.cfg.evidence_max_age_ms)
+            || env.snapshot.observed_ms > self.now_ms
+        {
+            return false;
+        }
+        let Some(projection) = env.snapshot.row_revisit.as_ref() else {
+            return false;
+        };
+        let Ok(current) = projection.transition_for_current_page(scope, &env.snapshot) else {
+            return false;
+        };
+        if current != plan.proof {
+            return false;
+        }
+        let Some(observation) = dispatch.observation.native() else {
+            return false;
+        };
+        let source_deadline = if self.state.requires_frames() {
+            self.state
+                .row_revisit_frame_deadline(scope, self.now_ms, self.cfg.evidence_max_age_ms)
+        } else {
+            None
+        };
+        if self.state.requires_frames() && source_deadline.is_none() {
+            return false;
+        }
+        let root_deadline = active.row.deadline_ms.unwrap_or(self.now_ms);
+        let Ok(expected_observation) = self.device.row_revisit_navigation_observation(
+            env,
+            plan,
+            self.cfg.evidence_ttl_ms,
+            root_deadline.min(attempt.deadline_ms),
+            source_deadline,
+            self.now_ms,
+            self.cfg.evidence_max_age_ms,
+        ) else {
+            return false;
+        };
+        if observation != &expected_observation
+            || observation.purpose
+                != interaction_contracts::desktop::device::ObservationPurpose::RowRevisitNavigation
+            || self.now_ms >= observation.valid_until_ms
+        {
+            return false;
+        }
+        match expected_transition {
+            interaction_contracts::desktop::row_revisit::RowRevisitTransition::HomeToAway => self
+                .bindings
+                .current_row(&run.goal.target.semantic_target)
+                .is_some_and(|binding| {
+                    binding.table_scope == scope.target.table_scope
+                        && binding.snapshot_id == env.snapshot.snapshot_id
+                        && binding.source.source_sequence == env.snapshot.source_sequence
+                        && binding.source.selected == Some(true)
+                }),
+            interaction_contracts::desktop::row_revisit::RowRevisitTransition::AwayToHome => {
+                self.device.session_epoch().is_some_and(|session_epoch| {
+                    authority.permits_return(&attempt.id, session_epoch, &plan.proof)
+                })
+            }
+        }
     }
 
     fn keyboard_input_key(
@@ -2888,6 +4012,706 @@ impl Engine {
                 started_ms: now,
             });
         }
+        Ok(true)
+    }
+
+    fn start_row_revisit_navigation_dispatch(
+        &mut self,
+        plan: RowRevisitNavigationActionPlan,
+    ) -> Step {
+        let Some((attempt_id, attempt_deadline, scope, transition)) = self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .and_then(|attempt| {
+                Some((
+                    attempt.id.clone(),
+                    attempt.deadline_ms,
+                    attempt.skill.row_revisit_scope()?.clone(),
+                    attempt.skill.row_revisit_action_transition()?,
+                ))
+            })
+        else {
+            return self.input_never_left(
+                FailureCode::EffectNotAuthorized,
+                "LIST-01 navigation has no admitted exact row revisit stage",
+            );
+        };
+        let current_scope = self.tasks.active().and_then(|active| {
+            self.run
+                .as_ref()
+                .and_then(|run| frozen_list01_row_revisit_scope(active, &run.goal, &run.pack))
+        });
+        let stage_matches = self.run.as_ref().is_some_and(|run| {
+            run.attempt.as_ref().is_some_and(|attempt| {
+                let Some(next) = self.next_subgoal() else {
+                    return false;
+                };
+                attempt.skill.skill() == Skill::Revisit
+                    && attempt.subgoal == next.id
+                    && next.skill == Skill::Revisit.name()
+                    && next.target.as_ref() == Some(&run.goal.target.semantic_target)
+                    && next.scroll.is_none()
+                    && next.select.is_none()
+                    && attempt.goal_target
+                    && attempt.computer_step.is_none()
+                    && attempt.admitted_effect_class
+                        == interaction_contracts::desktop::effect::EffectClass::Navigation
+                    && attempt.dispatch.is_none()
+                    && attempt.skill.actions() == match transition {
+                        interaction_contracts::desktop::row_revisit::RowRevisitTransition::HomeToAway => 1,
+                        interaction_contracts::desktop::row_revisit::RowRevisitTransition::AwayToHome => 2,
+                    }
+            })
+        });
+        if !stage_matches
+            || current_scope.as_ref() != Some(&scope)
+            || plan.proof.profile_id != scope.profile_id
+            || plan.proof.target != scope.target
+            || plan.proof.transition != transition
+            || plan.binding_scope.transition != transition
+        {
+            return self.input_never_left(
+                FailureCode::EffectNotAuthorized,
+                "LIST-01 transition differs from the exact frozen Attempt stage",
+            );
+        }
+        let Ok(expected_plan) = RowRevisitNavigationActionPlan::new(plan.proof.clone()) else {
+            return self.input_never_left(
+                FailureCode::SourceInvalid,
+                "LIST-01 navigation proof does not match a registered transition",
+            );
+        };
+        if expected_plan.binding_scope != plan.binding_scope {
+            return self.input_never_left(
+                FailureCode::SourceInvalid,
+                "LIST-01 Device scope differs from the validated Source transition",
+            );
+        }
+        if !self
+            .state
+            .row_revisit_usable(&scope, self.now_ms, self.cfg.evidence_max_age_ms)
+        {
+            return self.input_never_left(
+                FailureCode::SourceInvalid,
+                "the exact LIST-01 Source proof expired before dispatch",
+            );
+        }
+        let Some(env) = self.state.latest().cloned() else {
+            return self.input_never_left(
+                FailureCode::SourceInvalid,
+                "LIST-01 navigation has no latest Source read",
+            );
+        };
+        let Some(projection) = env.snapshot.row_revisit.as_ref() else {
+            return self.input_never_left(
+                FailureCode::SourceInvalid,
+                "LIST-01 navigation Source pair disappeared before dispatch",
+            );
+        };
+        let Ok(current_proof) = projection.transition_for_current_page(&scope, &env.snapshot)
+        else {
+            return self.input_never_left(
+                FailureCode::EvidenceExpired,
+                "LIST-01 navigation no longer matches the exact current Source pair",
+            );
+        };
+        if current_proof != plan.proof {
+            return self.input_never_left(
+                FailureCode::EvidenceExpired,
+                "LIST-01 navigation no longer matches the exact current Source pair",
+            );
+        }
+        if transition
+            == interaction_contracts::desktop::row_revisit::RowRevisitTransition::HomeToAway
+            && !self.run.as_ref().is_some_and(|run| {
+                self.bindings
+                    .current_row(&run.goal.target.semantic_target)
+                    .is_some_and(|binding| {
+                        binding.table_scope == scope.target.table_scope
+                            && binding.snapshot_id == env.snapshot.snapshot_id
+                            && binding.source.source_sequence == env.snapshot.source_sequence
+                            && binding.source.selected == Some(true)
+                    })
+            })
+        {
+            return self.input_never_left(
+                FailureCode::ContextUnresolved,
+                "LIST-01 Away navigation requires the fresh selected frozen row",
+            );
+        }
+        if transition
+            == interaction_contracts::desktop::row_revisit::RowRevisitTransition::HomeToAway
+            && let Some(run) = self.run.as_mut()
+        {
+            run.verification
+                .visits
+                .set_target_page(Some(scope.revisit.home.label.clone()));
+        }
+        if transition
+            == interaction_contracts::desktop::row_revisit::RowRevisitTransition::AwayToHome
+            && self
+                .run
+                .as_ref()
+                .and_then(|run| run.attempt.as_ref())
+                .and_then(|attempt| attempt.row_revisit_authority.as_ref())
+                .is_none_or(|authority| {
+                    self.device.session_epoch().is_none_or(|session_epoch| {
+                        !authority.permits_return(&attempt_id, session_epoch, &plan.proof)
+                    })
+                })
+        {
+            return self.input_never_left(
+                FailureCode::EffectNotAuthorized,
+                "LIST-01 Home return requires this Attempt's known completed Away receipt and a later Source read",
+            );
+        }
+        let source_deadline = if self.state.requires_frames() {
+            match self.state.row_revisit_frame_deadline(
+                &scope,
+                self.now_ms,
+                self.cfg.evidence_max_age_ms,
+            ) {
+                Some(deadline) => Some(deadline),
+                None => {
+                    return self.input_never_left(
+                        FailureCode::SourceInvalid,
+                        "native LIST-01 navigation has no current same-watch frame lease",
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let root_deadline = self
+            .tasks
+            .active()
+            .and_then(|active| active.row.deadline_ms)
+            .unwrap_or(self.now_ms);
+        let observation = match self.device.row_revisit_navigation_observation(
+            &env,
+            &plan,
+            self.cfg.evidence_ttl_ms,
+            root_deadline.min(attempt_deadline),
+            source_deadline,
+            self.now_ms,
+            self.cfg.evidence_max_age_ms,
+        ) {
+            Ok(observation) => observation,
+            Err(reason) => {
+                self.note(format!("LIST-01 navigation proof is unavailable: {reason}"));
+                return self.input_never_left(FailureCode::SourceInvalid, reason);
+            }
+        };
+        let execution_observation = ExecutionObservation::Native {
+            observation: Box::new(observation.clone()),
+        };
+        let observe_corr = self.send(
+            Expect::Observe {
+                attempt: attempt_id,
+                observation_id: observation.observation_id.clone(),
+            },
+            DeviceCommand::Observe(execution_observation.clone()),
+        );
+        let now = self.now_ms;
+        if let Some(attempt) = self.run.as_mut().and_then(|run| run.attempt.as_mut()) {
+            attempt.last_input_path = Some(ExecutionPath::Ax);
+            attempt.last_input_binding = None;
+            attempt.last_input_text = None;
+            attempt.last_input_window = env.snapshot.window_context.clone();
+            attempt.last_input_intent_id = None;
+            attempt.dispatch = Some(Dispatch {
+                attempt: attempt.id.clone(),
+                plan: DispatchPlan::RowRevisitNavigation(Box::new(plan)),
+                observation: execution_observation,
+                reply_corr: Some(observe_corr),
+                permit: None,
+                intent_id: None,
+                stage: Stage::Observing,
+                started_ms: now,
+            });
+        }
+        Ok(true)
+    }
+
+    fn start_row_viewport_scroll_dispatch(&mut self, plan: RowViewportScrollActionPlan) -> Step {
+        let Some((attempt_id, deadline_ms, root_deadline)) = self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .filter(|attempt| {
+                attempt.skill.skill() == Skill::ScrollTo && attempt.dispatch.is_none()
+            })
+            .map(|attempt| {
+                (
+                    attempt.id.clone(),
+                    attempt.deadline_ms,
+                    self.tasks
+                        .active()
+                        .and_then(|active| active.row.deadline_ms)
+                        .unwrap_or(self.now_ms),
+                )
+            })
+        else {
+            return self.input_never_left(
+                FailureCode::ContextUnresolved,
+                "row viewport scroll does not belong to the active ScrollTo attempt",
+            );
+        };
+        if !self.row_viewport_scroll_plan_matches_current(
+            &plan,
+            Some(plan.binding.proof.continuity.source_sequence),
+        ) {
+            return self.input_never_left(
+                FailureCode::EvidenceExpired,
+                "the exact frozen row viewport proof changed before its dedicated input dispatch",
+            );
+        }
+        let Some(env) = self.state.latest().cloned() else {
+            return self.input_never_left(
+                FailureCode::SourceInvalid,
+                "there is no current row viewport evidence",
+            );
+        };
+        let source_deadline = if self.state.requires_frames() {
+            match self.state.row_scope_frame_deadline(
+                &plan.binding.target.table_scope,
+                self.now_ms,
+                self.cfg.evidence_max_age_ms,
+            ) {
+                Some(deadline) => Some(deadline),
+                None => {
+                    return self.input_never_left(
+                        FailureCode::SourceInvalid,
+                        "native frame evidence is unavailable for the exact row scope",
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let observation_result = match plan.kind {
+            RowViewportScrollActionKind::PreparePointer => {
+                self.device.row_viewport_scroll_prepare_observation(
+                    &env,
+                    &plan.binding,
+                    SourceFreshness::Verified,
+                    self.cfg.evidence_ttl_ms,
+                    root_deadline.min(deadline_ms),
+                    source_deadline,
+                    self.now_ms,
+                    self.cfg.evidence_max_age_ms,
+                )
+            }
+            RowViewportScrollActionKind::Wheel => self.device.row_viewport_scroll_observation(
+                &env,
+                &plan.binding,
+                SourceFreshness::Verified,
+                self.cfg.evidence_ttl_ms,
+                root_deadline.min(deadline_ms),
+                source_deadline,
+                self.now_ms,
+                self.cfg.evidence_max_age_ms,
+            ),
+        };
+        let observation = match observation_result {
+            Ok(observation) => observation,
+            Err(why) => {
+                self.note(format!(
+                    "the row viewport proof cannot be sent to the device: {why}"
+                ));
+                return self.input_never_left(FailureCode::SourceInvalid, why);
+            }
+        };
+        let execution_observation = ExecutionObservation::Native {
+            observation: Box::new(observation.clone()),
+        };
+        let observe_corr = self.send(
+            Expect::Observe {
+                attempt: attempt_id,
+                observation_id: observation.observation_id.clone(),
+            },
+            DeviceCommand::Observe(execution_observation.clone()),
+        );
+        let now = self.now_ms;
+        if let Some(attempt) = self.run.as_mut().and_then(|run| run.attempt.as_mut()) {
+            attempt.last_input_path = None;
+            attempt.last_input_binding = None;
+            attempt.last_input_text = None;
+            attempt.last_input_window = env.snapshot.window_context.clone();
+            attempt.last_input_intent_id = None;
+            attempt.text_input_end_ms = None;
+            attempt.text_input_span = None;
+            attempt.text_current_ui_pending = false;
+            attempt.text_current_ui_last_snapshot = None;
+            attempt.dispatch = Some(Dispatch {
+                attempt: attempt.id.clone(),
+                plan: DispatchPlan::RowViewportScroll(Box::new(plan)),
+                observation: execution_observation,
+                reply_corr: Some(observe_corr),
+                permit: None,
+                intent_id: None,
+                stage: Stage::Observing,
+                started_ms: now,
+            });
+        }
+        Ok(true)
+    }
+
+    fn start_row_popup_edit_dispatch(&mut self, plan: RowPopupEditActionPlan) -> Step {
+        let Some((attempt_id, attempt_deadline, sequence, action_count)) = self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .filter(|attempt| {
+                attempt.skill.skill() == Skill::SelectByLabel
+                    && attempt.subgoal == "choose-status"
+                    && attempt.dispatch.is_none()
+                    && attempt.admitted_effect_class
+                        == interaction_contracts::desktop::effect::EffectClass::ReversibleEdit
+            })
+            .map(|attempt| {
+                (
+                    attempt.id.clone(),
+                    attempt.deadline_ms,
+                    attempt.sequence,
+                    attempt.skill.actions(),
+                )
+            })
+        else {
+            return self.input_never_left(
+                FailureCode::EffectNotAuthorized,
+                "LIST-04 popup action does not belong to the frozen select-status attempt",
+            );
+        };
+        let sequence_matches = match plan.kind {
+            RowPopupEditActionKind::Open => sequence == 0 && action_count == 1,
+            RowPopupEditActionKind::Choice => sequence == 1 && action_count == 2,
+        };
+        let proof_supports_stage = match plan.kind {
+            RowPopupEditActionKind::Open => plan.binding.proof.supports_row_popup_edit_open(),
+            RowPopupEditActionKind::Choice => plan.binding.proof.supports_row_popup_edit_choice(),
+        };
+        let scope_matches_stage = match (&plan.binding.dynamic_scope, plan.kind) {
+            (
+                RowPopupBindingScope::Opener {
+                    attempt_deadline_ms,
+                    ..
+                },
+                RowPopupEditActionKind::Open,
+            ) => *attempt_deadline_ms == attempt_deadline,
+            (RowPopupBindingScope::Item { opened_by, .. }, RowPopupEditActionKind::Choice) => {
+                opened_by.attempt_id == attempt_id
+                    && opened_by.attempt_deadline_ms == attempt_deadline
+            }
+            _ => false,
+        };
+        if !sequence_matches
+            || !proof_supports_stage
+            || !scope_matches_stage
+            || plan.binding.proof.binding.as_str() != plan.binding.semantic_target.as_str()
+            || plan.binding.proof.row_popup_edit_target_semantic()
+                != Some(plan.binding.semantic_target.as_str())
+            || plan.binding.proof.continuity.source_sequence == 0
+        {
+            return self.input_never_left(
+                FailureCode::EvidenceExpired,
+                "LIST-04 popup action proof does not match its exact stage and attempt",
+            );
+        }
+        let Some(run) = self.run.as_ref() else {
+            return self
+                .input_never_left(FailureCode::ContextUnresolved, "there is no row edit root");
+        };
+        let Some(row) = run.goal.target.row.as_ref() else {
+            return self.input_never_left(
+                FailureCode::EffectNotAuthorized,
+                "LIST-04 row scope is absent",
+            );
+        };
+        let current_scope = match plan.kind {
+            RowPopupEditActionKind::Open => self.state.row_scope_usable(
+                &row.table_scope,
+                self.now_ms,
+                self.cfg.evidence_max_age_ms,
+            ),
+            RowPopupEditActionKind::Choice => self.row_popup_edit_choice_source_usable(),
+        };
+        if !current_scope {
+            return self.input_never_left(
+                FailureCode::SourceInvalid,
+                "the current LIST-04 row popup Source proof is unavailable",
+            );
+        }
+        let Some(env) = self.state.latest().cloned() else {
+            return self.input_never_left(
+                FailureCode::SourceInvalid,
+                "there is no current row edit evidence",
+            );
+        };
+        let root_deadline = self
+            .tasks
+            .active()
+            .and_then(|active| active.row.deadline_ms)
+            .unwrap_or(self.now_ms);
+        let observation = match self.device.row_popup_edit_observation(
+            &env,
+            &plan.binding,
+            self.cfg.evidence_ttl_ms,
+            root_deadline.min(attempt_deadline),
+            self.now_ms,
+            self.cfg.evidence_max_age_ms,
+        ) {
+            Ok(observation) => observation,
+            Err(reason) => {
+                self.note(format!(
+                    "the LIST-04 proof cannot be sent to the Device: {reason}"
+                ));
+                return self.input_never_left(FailureCode::SourceInvalid, reason);
+            }
+        };
+        if observation.source_sequence != plan.binding.proof.continuity.source_sequence {
+            return self.input_never_left(
+                FailureCode::EvidenceExpired,
+                "the LIST-04 popup Source sequence changed before observation",
+            );
+        }
+        let execution_observation = ExecutionObservation::Native {
+            observation: Box::new(observation.clone()),
+        };
+        let observe_corr = self.send(
+            Expect::Observe {
+                attempt: attempt_id,
+                observation_id: observation.observation_id.clone(),
+            },
+            DeviceCommand::Observe(execution_observation.clone()),
+        );
+        let now = self.now_ms;
+        if self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .is_none_or(|attempt| {
+                attempt.sequence != sequence || attempt.skill.actions() != action_count
+            })
+        {
+            return self.input_never_left(
+                FailureCode::ContextUnresolved,
+                "the LIST-04 attempt advanced before its observation was recorded",
+            );
+        }
+        if let Some(attempt) = self.run.as_mut().and_then(|run| run.attempt.as_mut()) {
+            attempt.last_input_path = None;
+            attempt.last_input_binding = None;
+            attempt.last_input_text = None;
+            attempt.last_input_window = env.snapshot.window_context.clone();
+            attempt.last_input_intent_id = None;
+            attempt.dispatch = Some(Dispatch {
+                attempt: attempt.id.clone(),
+                plan: DispatchPlan::RowPopupEdit(Box::new(plan)),
+                observation: execution_observation,
+                reply_corr: Some(observe_corr),
+                permit: None,
+                intent_id: None,
+                stage: Stage::Observing,
+                started_ms: now,
+            });
+        }
+        Ok(true)
+    }
+
+    fn start_modal_action_dispatch(&mut self, plan: ModalActionPlan) -> Step {
+        let Some((attempt_id, attempt_deadline, sequence, actions_submitted, scope)) =
+            self.run.as_ref().and_then(|run| {
+                let attempt = run.attempt.as_ref()?;
+                let modal = attempt.modal.as_ref()?;
+                Some((
+                    attempt.id.clone(),
+                    attempt.deadline_ms,
+                    attempt.sequence,
+                    modal.actions_submitted,
+                    modal.allowed_scope.clone(),
+                ))
+            })
+        else {
+            return self.input_never_left(
+                FailureCode::EffectNotAuthorized,
+                "MODAL action has no admitted typed handler attempt",
+            );
+        };
+        let expected_sequence = match plan.kind {
+            ModalActionKind::Button | ModalActionKind::CategoryOpen => 0,
+            ModalActionKind::CategoryChoice => 1,
+        };
+        let proof_stage_matches = match plan.kind {
+            ModalActionKind::Button => plan.binding.proof.supports_modal_button(),
+            ModalActionKind::CategoryOpen => plan.binding.proof.supports_modal_category_open(),
+            ModalActionKind::CategoryChoice => plan.binding.proof.supports_modal_category_choice(),
+        };
+        let scope_matches_kind = matches!(
+            (&scope, plan.kind),
+            (
+                interaction_contracts::desktop::task::AllowedModalScope::SetReminderCategory { .. },
+                ModalActionKind::CategoryOpen | ModalActionKind::CategoryChoice,
+            ) | (
+                interaction_contracts::desktop::task::AllowedModalScope::DismissNotice { .. }
+                    | interaction_contracts::desktop::task::AllowedModalScope::KeepPreferences { .. },
+                ModalActionKind::Button,
+            )
+        );
+        if self.run.as_ref().is_none_or(|run| {
+            run.goal.allowed_modal_scope.as_ref() != Some(&scope)
+                || run.goal.validate().is_err()
+                || run.goal.execution_domain
+                    != interaction_contracts::desktop::domain::ExecutionDomain::ForegroundNative
+                || run.goal.scope.app != run.pack.bundle_id
+                || run.goal.target.semantic_target != plan.binding.semantic_target
+        }) || plan.attempt_id != attempt_id
+            || plan.deadline_ms != attempt_deadline
+            || self.now_ms >= attempt_deadline
+            || sequence != expected_sequence
+            || actions_submitted != expected_sequence
+            || !scope_matches_kind
+            || !proof_stage_matches
+            || plan.binding.proof.binding.as_str() != plan.binding.semantic_target.as_str()
+            || plan.binding.proof.modal_target_semantic()
+                != Some(plan.binding.semantic_target.as_str())
+            || plan.binding.proof.continuity.source_sequence == 0
+        {
+            self.fail_modal_attempt(
+                FailureCode::EffectNotAuthorized,
+                "MODAL action stage differs from its exact Host-frozen attempt",
+            );
+            return self.finish_modal_failure();
+        }
+        let Some(parent) = self.cfg.native_window_scope.as_ref() else {
+            self.fail_modal_attempt(
+                FailureCode::ContextUnresolved,
+                "MODAL has no trusted Host parent window identity",
+            );
+            return self.finish_modal_failure();
+        };
+        let Some(env) = self.state.latest().cloned() else {
+            return self.attempt_await(self.now_ms.saturating_add(1));
+        };
+        if !super::modal::current_source_matches(&env.snapshot, &scope, &parent.window)
+            || env.snapshot.app.bundle_id != parent.app
+            || env.snapshot.app.pid != parent.pid
+            || env.snapshot.identity_boundary.as_ref() != plan.binding.identity_boundary.as_ref()
+        {
+            return self.attempt_await(env.snapshot.observed_ms.saturating_add(1));
+        }
+        let root_deadline = self
+            .tasks
+            .active()
+            .and_then(|active| active.row.deadline_ms)
+            .unwrap_or(self.now_ms);
+        let observation = match self.device.modal_action_observation(
+            &env,
+            &plan.binding,
+            &parent.window,
+            self.cfg.evidence_ttl_ms,
+            root_deadline.min(attempt_deadline),
+            crate::environment::state_core::EvidenceFreshness {
+                now_ms: self.now_ms,
+                max_age_ms: self.cfg.evidence_max_age_ms,
+            },
+        ) {
+            Ok(observation) => observation,
+            Err(reason) => {
+                self.note(format!(
+                    "the MODAL proof cannot be sent to Device: {reason}"
+                ));
+                return self.attempt_await(env.snapshot.observed_ms.saturating_add(1));
+            }
+        };
+        if observation.source_sequence != plan.binding.proof.continuity.source_sequence {
+            return self.attempt_await(env.snapshot.observed_ms.saturating_add(1));
+        }
+        let (observations_used, observation_quota) = self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .map(|attempt| (attempt.observations_used, attempt.quota.observations))
+            .unwrap_or((u32::MAX, 0));
+        if observations_used >= observation_quota {
+            self.fail_modal_attempt(
+                FailureCode::BudgetExhausted,
+                "MODAL handler used all of its bounded observations",
+            );
+            return self.finish_modal_failure();
+        }
+        let execution_observation = ExecutionObservation::Native {
+            observation: Box::new(observation.clone()),
+        };
+        if self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .is_none_or(|attempt| {
+                attempt.id != attempt_id
+                    || attempt.sequence != sequence
+                    || attempt.dispatch.is_some()
+                    || attempt
+                        .modal
+                        .as_ref()
+                        .is_none_or(|modal| modal.actions_submitted != actions_submitted)
+            })
+        {
+            self.fail_modal_attempt(
+                FailureCode::ContextUnresolved,
+                "MODAL attempt changed before its observation was recorded",
+            );
+            return self.finish_modal_failure();
+        }
+        let observe_corr = self.send(
+            Expect::Observe {
+                attempt: attempt_id,
+                observation_id: observation.observation_id.clone(),
+            },
+            DeviceCommand::Observe(execution_observation.clone()),
+        );
+        if let Some(attempt) = self.run.as_mut().and_then(|run| run.attempt.as_mut()) {
+            attempt.observations_used += 1;
+            attempt.dispatch = Some(Dispatch {
+                attempt: attempt.id.clone(),
+                plan: DispatchPlan::Modal(Box::new(plan)),
+                observation: execution_observation,
+                reply_corr: Some(observe_corr),
+                permit: None,
+                intent_id: None,
+                stage: Stage::Observing,
+                started_ms: self.now_ms,
+            });
+        }
+        Ok(true)
+    }
+
+    fn fail_modal_attempt(&mut self, code: FailureCode, reason: impl Into<String>) {
+        if let Some(run) = self.run.as_mut() {
+            run.verification.revoke_modal_action_input();
+        }
+        if let Some(attempt) = self.run.as_mut().and_then(|run| run.attempt.as_mut())
+            && let Some(modal) = attempt.modal.as_mut()
+        {
+            modal.fail(code, reason);
+        }
+    }
+
+    fn finish_modal_failure(&mut self) -> Step {
+        let failure = self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .and_then(|attempt| attempt.modal.as_ref())
+            .and_then(|modal| match &modal.progress {
+                ModalAttemptProgress::Failed { code, reason } => Some((*code, reason.clone())),
+                _ => None,
+            });
+        let Some((code, reason)) = failure else {
+            return Ok(false);
+        };
+        self.finish_attempt(SkillResult::Failed { code, reason })?;
         Ok(true)
     }
 
@@ -3804,7 +5628,12 @@ impl Engine {
             )?;
             return Ok(());
         }
-        if !self.row_selection_dispatch_matches_current(&dispatch) {
+        if !self.row_selection_dispatch_matches_current(&dispatch)
+            || !self.row_viewport_scroll_dispatch_matches_current(&dispatch)
+            || !self.row_popup_edit_dispatch_matches_current(&dispatch)
+            || !self.row_revisit_navigation_dispatch_matches_current(&dispatch)
+            || !self.modal_dispatch_matches_current(&dispatch)
+        {
             self.abort_dispatch(
                 Some(FailureCode::SourceInvalid),
                 "the row Source read changed before its observation was acknowledged",
@@ -3910,7 +5739,12 @@ impl Engine {
             );
             return Ok(());
         }
-        if !self.row_selection_dispatch_matches_current(&dispatch) {
+        if !self.row_selection_dispatch_matches_current(&dispatch)
+            || !self.row_viewport_scroll_dispatch_matches_current(&dispatch)
+            || !self.row_popup_edit_dispatch_matches_current(&dispatch)
+            || !self.row_revisit_navigation_dispatch_matches_current(&dispatch)
+            || !self.modal_dispatch_matches_current(&dispatch)
+        {
             if let GrantOutcome::Granted { permit } = &outcome {
                 self.revoke_late_grant(
                     permit,
@@ -3933,10 +5767,13 @@ impl Engine {
             .native()
             .and_then(|observation| observation.owned_document_proof.as_deref())
             .cloned();
-        if bound_ref
-            .as_ref()
-            .is_some_and(|reference| !self.bindings.contains_binding_ref(reference))
-        {
+        if bound_ref.as_ref().is_some_and(|reference| {
+            !matches!(&dispatch.plan, DispatchPlan::RowViewportScroll(_))
+                && !matches!(&dispatch.plan, DispatchPlan::RowPopupEdit(_))
+                && !matches!(&dispatch.plan, DispatchPlan::RowRevisitNavigation(_))
+                && !matches!(&dispatch.plan, DispatchPlan::Modal(_))
+                && !self.bindings.contains_binding_ref(reference)
+        }) {
             if let GrantOutcome::Granted { permit } = &outcome {
                 self.revoke_late_grant(
                     permit,
@@ -3985,7 +5822,11 @@ impl Engine {
                 return Ok(());
             }
         };
-        if !self.scoped_revisit_dispatch_matches_current(&dispatch) {
+        if !self.scoped_revisit_dispatch_matches_current(&dispatch)
+            || !self.row_popup_edit_dispatch_matches_current(&dispatch)
+            || !self.row_revisit_navigation_dispatch_matches_current(&dispatch)
+            || !self.modal_dispatch_matches_current(&dispatch)
+        {
             self.revoke_late_grant(
                 &permit,
                 "the scoped revisit binding or Source changed before activation",
@@ -4048,6 +5889,85 @@ impl Engine {
                             start_slack_ms: self.cfg.start_slack_ms,
                             duration_ms: self.cfg.action_duration_ms.min(1_500),
                         })
+                }),
+            DispatchPlan::RowRevisitNavigation(plan) => dispatch
+                .observation
+                .native()
+                .ok_or("LIST-01 navigation has non-native observation")
+                .and_then(|observation| {
+                    self.device.row_revisit_navigation_intent(
+                        &crate::execution::RowRevisitNavigationIntentSpec {
+                            attempt: &dispatch.attempt,
+                            root: &root,
+                            task_revision,
+                            root_epoch,
+                            permit: &permit,
+                            observation,
+                            plan,
+                            sequence,
+                            now_ms: self.now_ms,
+                            start_slack_ms: self.cfg.start_slack_ms,
+                            duration_ms: self.cfg.action_duration_ms.min(1_500),
+                        },
+                    )
+                }),
+            DispatchPlan::RowViewportScroll(plan) => dispatch
+                .observation
+                .native()
+                .ok_or("row viewport scroll has non-native observation")
+                .and_then(|observation| {
+                    self.device
+                        .row_viewport_scroll_intent(&RowViewportScrollIntentSpec {
+                            attempt: &dispatch.attempt,
+                            root: &root,
+                            task_revision,
+                            root_epoch,
+                            permit: &permit,
+                            observation,
+                            plan,
+                            sequence,
+                            now_ms: self.now_ms,
+                            start_slack_ms: self.cfg.start_slack_ms,
+                            duration_ms: self.cfg.action_duration_ms.min(1_500),
+                        })
+                }),
+            DispatchPlan::RowPopupEdit(plan) => dispatch
+                .observation
+                .native()
+                .ok_or("row popup edit has non-native observation")
+                .and_then(|observation| {
+                    self.device.row_popup_edit_intent(&RowPopupEditIntentSpec {
+                        attempt: &dispatch.attempt,
+                        root: &root,
+                        task_revision,
+                        root_epoch,
+                        permit: &permit,
+                        observation,
+                        plan,
+                        sequence,
+                        now_ms: self.now_ms,
+                        start_slack_ms: self.cfg.start_slack_ms,
+                        duration_ms: self.cfg.action_duration_ms.min(1_500),
+                    })
+                }),
+            DispatchPlan::Modal(plan) => dispatch
+                .observation
+                .native()
+                .ok_or("MODAL action has non-native observation")
+                .and_then(|observation| {
+                    self.device.modal_action_intent(&ModalIntentSpec {
+                        attempt: &dispatch.attempt,
+                        root: &root,
+                        task_revision,
+                        root_epoch,
+                        permit: &permit,
+                        observation,
+                        plan,
+                        sequence,
+                        now_ms: self.now_ms,
+                        start_slack_ms: self.cfg.start_slack_ms,
+                        duration_ms: self.cfg.action_duration_ms.min(1_500),
+                    })
                 }),
             DispatchPlan::OwnedDocument(plan) => self
                 .cfg
@@ -4119,7 +6039,14 @@ impl Engine {
                 attempt.last_input_intent_id = Some(intent_id.clone());
             }
         }
-        if let Some(binding) = bound_ref {
+        if let Some(binding) = bound_ref
+            && !matches!(
+                &dispatch.plan,
+                DispatchPlan::RowPopupEdit(_)
+                    | DispatchPlan::RowRevisitNavigation(_)
+                    | DispatchPlan::Modal(_)
+            )
+        {
             self.permit_bindings.insert(permit.id.clone(), binding);
         }
         if let Some(proof) = owned_proof {
@@ -4129,6 +6056,15 @@ impl Engine {
             dispatch.permit = Some(permit);
             dispatch.intent_id = Some(intent_id.clone());
             dispatch.stage = Stage::Submitting;
+        }
+        if matches!(&dispatch.plan, DispatchPlan::Modal(_))
+            && let Some(modal) = self
+                .run
+                .as_mut()
+                .and_then(|run| run.attempt.as_mut())
+                .and_then(|attempt| attempt.modal.as_mut())
+        {
+            modal.actions_submitted = modal.actions_submitted.saturating_add(1);
         }
         self.send(Expect::Submit { intent_id }, DeviceCommand::Submit(submit));
         Ok(())
@@ -4176,7 +6112,12 @@ impl Engine {
     ) -> Result<(), EngineError> {
         if matches!(
             plan,
-            DispatchPlan::OwnedDocument(_) | DispatchPlan::Browser(_)
+            DispatchPlan::OwnedDocument(_)
+                | DispatchPlan::RowViewportScroll(_)
+                | DispatchPlan::RowPopupEdit(_)
+                | DispatchPlan::RowRevisitNavigation(_)
+                | DispatchPlan::Modal(_)
+                | DispatchPlan::Browser(_)
         ) {
             self.finish_attempt(SkillResult::Failed {
                 code: FailureCode::EvidenceExpired,
@@ -4191,6 +6132,7 @@ impl Engine {
     pub(super) fn abort_dispatch(&mut self, code: Option<FailureCode>, reason: &str) {
         self.note(format!("the device refused the input: {reason}"));
         let now = self.now_ms;
+        let mut modal_dispatch = false;
         if let Some(run) = self.run.as_mut() {
             // A stop the host has not processed yet: the answer is to wait for
             // it, not to count a failure.
@@ -4198,9 +6140,25 @@ impl Engine {
                 run.stop_wait_since.get_or_insert(now);
             }
             if let Some(attempt) = run.attempt.as_mut() {
+                modal_dispatch = attempt
+                    .dispatch
+                    .as_ref()
+                    .is_some_and(|dispatch| matches!(&dispatch.plan, DispatchPlan::Modal(_)));
                 attempt.dispatch = None;
                 attempt.skill.acted(ActionOutcome::Rejected(code));
+                if modal_dispatch {
+                    if attempt.input_reached || attempt.mechanical_unknown {
+                        run.verification.record_unknown_input(now);
+                    }
+                    run.verification.revoke_modal_action_input();
+                }
             }
+        }
+        if modal_dispatch {
+            self.fail_modal_attempt(
+                code.unwrap_or(FailureCode::InputRejected),
+                format!("the exact MODAL dispatch was rejected: {reason}"),
+            );
         }
     }
 
@@ -4209,6 +6167,9 @@ impl Engine {
         // Input that reached the application counts as input whenever its
         // receipt arrives, even after the attempt stopped waiting for it.
         self.record_receipt_input(&receipt);
+        if self.first_save_pending_submit(&receipt.intent_id) {
+            return self.on_owned_first_save_receipt(receipt);
+        }
         let matches_dispatch = self
             .run
             .as_ref()
@@ -4220,11 +6181,20 @@ impl Engine {
                             &dispatch.plan,
                             DispatchPlan::OwnedDocument(_)
                                 | DispatchPlan::RowSelection(_)
+                                | DispatchPlan::RowViewportScroll(_)
+                                | DispatchPlan::RowPopupEdit(_)
+                                | DispatchPlan::RowRevisitNavigation(_)
+                                | DispatchPlan::Modal(_)
                                 | DispatchPlan::Browser(_)
                         ) || receipt.attempt_id.as_deref() == Some(attempt.id.as_str()))
                         && (!matches!(
                             &dispatch.plan,
-                            DispatchPlan::RowSelection(_) | DispatchPlan::Browser(_)
+                            DispatchPlan::RowSelection(_)
+                                | DispatchPlan::RowViewportScroll(_)
+                                | DispatchPlan::RowPopupEdit(_)
+                                | DispatchPlan::RowRevisitNavigation(_)
+                                | DispatchPlan::Modal(_)
+                                | DispatchPlan::Browser(_)
                         ) || self.device.session_epoch() == Some(receipt.session_epoch))
                         && (attempt.computer_step.is_none()
                             || (receipt.attempt_id.as_deref() == Some(attempt.id.as_str())
@@ -4232,6 +6202,63 @@ impl Engine {
                 })
             });
         if !matches_dispatch {
+            let unmatched_row_revisit_receipt = self
+                .run
+                .as_ref()
+                .and_then(|run| run.attempt.as_ref())
+                .and_then(|attempt| attempt.dispatch.as_ref())
+                .is_some_and(|dispatch| {
+                    matches!(&dispatch.plan, DispatchPlan::RowRevisitNavigation(_))
+                        && dispatch.intent_id.as_deref() == Some(receipt.intent_id.as_str())
+                });
+            if unmatched_row_revisit_receipt {
+                if let Some(run) = self.run.as_mut() {
+                    run.verification.record_unknown_input(receipt.at_ms);
+                    if let Some(attempt) = run.attempt.as_mut() {
+                        attempt.input_reached = true;
+                        attempt.mechanical_unknown = true;
+                        attempt.dispatch = None;
+                        attempt.skill.acted(ActionOutcome::Unknown {
+                            at_ms: receipt.at_ms,
+                        });
+                    }
+                }
+                self.finish_attempt(SkillResult::Failed {
+                    code: FailureCode::EffectUnknown,
+                    reason: "the LIST-01 receipt did not match its admitted Attempt and Device session; navigation will not be replayed".into(),
+                })?;
+                return Ok(());
+            }
+            let unmatched_modal_receipt = self
+                .run
+                .as_ref()
+                .and_then(|run| run.attempt.as_ref())
+                .and_then(|attempt| attempt.dispatch.as_ref())
+                .is_some_and(|dispatch| {
+                    matches!(&dispatch.plan, DispatchPlan::Modal(_))
+                        && dispatch.intent_id.as_deref() == Some(receipt.intent_id.as_str())
+                });
+            if unmatched_modal_receipt {
+                if let Some(run) = self.run.as_mut() {
+                    run.verification.record_unknown_input(receipt.at_ms);
+                    run.verification.revoke_modal_action_input();
+                    if let Some(attempt) = run.attempt.as_mut() {
+                        attempt.input_reached = true;
+                        attempt.mechanical_unknown = true;
+                        attempt.dispatch = None;
+                        attempt.skill.acted(ActionOutcome::Unknown {
+                            at_ms: receipt.at_ms,
+                        });
+                        if let Some(modal) = attempt.modal.as_mut() {
+                            modal.fail(
+                                FailureCode::EffectUnknown,
+                                "a MODAL receipt could not be correlated to its frozen attempt and Device session",
+                            );
+                        }
+                    }
+                }
+                self.finish_modal_failure()?;
+            }
             return Ok(());
         }
         let delivered_attempt = self
@@ -4313,17 +6340,87 @@ impl Engine {
             }
             ReceiptStatus::Accepted | ReceiptStatus::Running => return Ok(()),
         };
+        let modal_parent_activation_plan = self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .and_then(|attempt| attempt.dispatch.as_ref())
+            .and_then(|dispatch| match &dispatch.plan {
+                DispatchPlan::Generic(plan)
+                    if matches!(
+                        &plan.binding.continuity.scope,
+                        BindingProofScope::ModalParentActivationV1 { .. }
+                    ) =>
+                {
+                    Some(plan.as_ref().clone())
+                }
+                _ => None,
+            });
+        let modal_parent_activation_span = modal_parent_activation_plan
+            .as_ref()
+            .and_then(|plan| exact_single_primitive_span(&receipt, &plan.primitive));
+        let modal_parent_activation_dispatch = modal_parent_activation_plan.is_some();
+        let modal_parent_activation_receipt_valid = modal_parent_activation_plan.as_ref().is_some_and(|plan| {
+            let Some((observation, proof)) = self
+                .run
+                .as_ref()
+                .and_then(|run| run.attempt.as_ref())
+                .and_then(|attempt| attempt.dispatch.as_ref())
+                .and_then(|dispatch| {
+                    let observation = dispatch.observation.native()?;
+                    let proof = observation.binding_proof.as_ref()?;
+                    Some((observation, proof))
+                })
+            else {
+                return false;
+            };
+            let modal_scope = matches!(
+                &plan.binding.continuity.scope,
+                BindingProofScope::ModalParentActivationV1 { .. }
+            );
+            receipt.status == ReceiptStatus::Completed
+                && receipt.attempt_id.as_deref() == Some(delivered_attempt.as_str())
+                && self.device.session_epoch() == Some(receipt.session_epoch)
+                && modal_scope
+                && plan.path == ExecutionPath::Window
+                && matches!(&plan.primitive, Primitive::ActivateWindow { .. })
+                && observation.purpose == interaction_contracts::desktop::device::ObservationPurpose::WindowActivation
+                && proof.binding == plan.binding.binding_ref
+                && proof.instance == plan.binding.instance
+                && proof.snapshot_id == plan.binding.snapshot_id
+                && proof.fingerprint.digest() == plan.binding.fingerprint_digest
+                && proof.continuity == plan.binding.continuity
+                && proof.device_context == plan.binding.device_context
+                && proof.supports_window_activation()
+                && proof.validate().is_ok()
+                && modal_parent_activation_span.is_some()
+        });
+        let modal_parent_activation_input_end_ms = modal_parent_activation_receipt_valid
+            .then(|| modal_parent_activation_span.map(|(_, span)| span.to_ms))
+            .flatten();
+        let outcome =
+            if modal_parent_activation_dispatch && receipt.status == ReceiptStatus::Completed {
+                match modal_parent_activation_input_end_ms {
+                    Some(end_ms) => ActionOutcome::Completed { end_ms },
+                    None => ActionOutcome::Unknown {
+                        at_ms: receipt.at_ms,
+                    },
+                }
+            } else {
+                outcome
+            };
         let browser_action = self
             .run
             .as_ref()
             .and_then(|run| run.attempt.as_ref())
             .and_then(|attempt| attempt.dispatch.as_ref())
             .and_then(|dispatch| match &dispatch.plan {
-                DispatchPlan::Browser(plan) => Some(plan.action),
+                DispatchPlan::Browser(plan) => Some(plan.action.clone()),
                 _ => None,
             });
-        let browser_span =
-            browser_action.and_then(|action| exact_single_browser_action_span(&receipt, action));
+        let browser_span = browser_action
+            .as_ref()
+            .and_then(|action| exact_single_browser_action_span(&receipt, action));
         let browser_dispatch = browser_action.is_some();
         let browser_receipt_valid = browser_dispatch
             && receipt.status == ReceiptStatus::Completed
@@ -4376,6 +6473,389 @@ impl Engine {
         } else {
             outcome
         };
+        let row_viewport_scroll_span = self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .and_then(|attempt| attempt.dispatch.as_ref())
+            .and_then(|dispatch| match &dispatch.plan {
+                DispatchPlan::RowViewportScroll(plan) => {
+                    exact_single_primitive_span(&receipt, &plan.primitive)
+                }
+                _ => None,
+            });
+        let row_viewport_scroll_dispatch = self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .and_then(|attempt| attempt.dispatch.as_ref())
+            .is_some_and(|dispatch| matches!(&dispatch.plan, DispatchPlan::RowViewportScroll(_)));
+        let row_viewport_scroll_receipt_valid = row_viewport_scroll_dispatch
+            && receipt.status == ReceiptStatus::Completed
+            && receipt.attempt_id.as_deref() == Some(delivered_attempt.as_str())
+            && self.device.session_epoch() == Some(receipt.session_epoch)
+            && row_viewport_scroll_span.is_some();
+        let outcome = if row_viewport_scroll_dispatch && receipt.status == ReceiptStatus::Completed
+        {
+            match row_viewport_scroll_span {
+                Some((end_ms, _)) if row_viewport_scroll_receipt_valid => {
+                    ActionOutcome::Completed { end_ms }
+                }
+                _ => ActionOutcome::Unknown {
+                    at_ms: receipt.at_ms,
+                },
+            }
+        } else {
+            outcome
+        };
+        let row_popup_edit_primitive = self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .and_then(|attempt| attempt.dispatch.as_ref())
+            .and_then(|dispatch| match &dispatch.plan {
+                DispatchPlan::RowPopupEdit(plan) => Some(match plan.kind {
+                    RowPopupEditActionKind::Open => Primitive::AxAction {
+                        action: AxActionKind::ShowMenu,
+                    },
+                    RowPopupEditActionKind::Choice => Primitive::AxAction {
+                        action: AxActionKind::Press,
+                    },
+                }),
+                _ => None,
+            });
+        let row_popup_edit_span = row_popup_edit_primitive
+            .as_ref()
+            .and_then(|primitive| exact_single_primitive_span(&receipt, primitive));
+        let row_popup_edit_dispatch = row_popup_edit_primitive.is_some();
+        let row_popup_edit_receipt_valid = row_popup_edit_dispatch
+            && receipt.status == ReceiptStatus::Completed
+            && receipt.attempt_id.as_deref() == Some(delivered_attempt.as_str())
+            && self.device.session_epoch() == Some(receipt.session_epoch)
+            && row_popup_edit_span.is_some();
+        let outcome = if row_popup_edit_dispatch && receipt.status == ReceiptStatus::Completed {
+            match row_popup_edit_span {
+                Some((end_ms, _)) if row_popup_edit_receipt_valid => {
+                    ActionOutcome::Completed { end_ms }
+                }
+                _ => ActionOutcome::Unknown {
+                    at_ms: receipt.at_ms,
+                },
+            }
+        } else {
+            outcome
+        };
+        let modal_plan = self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .and_then(|attempt| attempt.dispatch.as_ref())
+            .and_then(|dispatch| match &dispatch.plan {
+                DispatchPlan::Modal(plan) => Some(plan.as_ref().clone()),
+                _ => None,
+            });
+        let modal_dispatch = modal_plan.is_some();
+        let modal_primitive = modal_plan.as_ref().map(|plan| match plan.kind {
+            ModalActionKind::Button | ModalActionKind::CategoryChoice => Primitive::AxAction {
+                action: AxActionKind::Press,
+            },
+            ModalActionKind::CategoryOpen => Primitive::AxAction {
+                action: AxActionKind::ShowMenu,
+            },
+        });
+        let modal_span = modal_primitive
+            .as_ref()
+            .and_then(|primitive| exact_single_primitive_span(&receipt, primitive));
+        let modal_receipt_valid = modal_dispatch
+            && receipt.status == ReceiptStatus::Completed
+            && receipt.attempt_id.as_deref() == Some(delivered_attempt.as_str())
+            && self.device.session_epoch() == Some(receipt.session_epoch)
+            && modal_span.is_some();
+        let mut modal_final_input_accepted = false;
+        let mut modal_failure = None;
+        if let Some(plan) = modal_plan.as_ref() {
+            if modal_receipt_valid {
+                let (_, input_span) = modal_span.expect("validated modal receipt has one span");
+                match plan.kind {
+                    ModalActionKind::CategoryOpen => {
+                        let anchor =
+                            plan.binding
+                                .proof
+                                .modal_scope
+                                .as_ref()
+                                .and_then(|stage| match stage {
+                                    ModalBindingScope::CategoryOpener { anchor, .. } => {
+                                        Some(anchor.as_ref().clone())
+                                    }
+                                    _ => None,
+                                });
+                        let recorded = anchor.is_some_and(|anchor| {
+                            self.run
+                                .as_mut()
+                                .and_then(|run| run.attempt.as_mut())
+                                .and_then(|attempt| attempt.modal.as_mut())
+                                .is_some_and(|modal| {
+                                    modal.opener_completed(anchor, receipt.intent_id.clone())
+                                })
+                        });
+                        if !recorded {
+                            modal_failure = Some((
+                                FailureCode::EffectUnknown,
+                                "the known ShowMenu receipt could not be tied to this MODAL attempt"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                    ModalActionKind::Button | ModalActionKind::CategoryChoice => {
+                        let registration = self.run.as_mut().is_some_and(|run| {
+                            let Some(scope) = run.goal.allowed_modal_scope.clone() else {
+                                return false;
+                            };
+                            let Some(identity_boundary) = plan.binding.identity_boundary.clone()
+                            else {
+                                return false;
+                            };
+                            run.verification
+                                .record_modal_action_input(
+                                    scope,
+                                    plan.binding.proof.clone(),
+                                    plan.binding.source_context.clone(),
+                                    identity_boundary,
+                                    input_span,
+                                )
+                                .is_ok()
+                        });
+                        let completed = registration
+                            && self
+                                .run
+                                .as_mut()
+                                .and_then(|run| run.attempt.as_mut())
+                                .and_then(|attempt| attempt.modal.as_mut())
+                                .is_some_and(ModalAttempt::final_action_completed);
+                        if completed {
+                            modal_final_input_accepted = true;
+                        } else {
+                            if let Some(run) = self.run.as_mut() {
+                                run.verification.record_unknown_input(receipt.at_ms);
+                                run.verification.revoke_modal_action_input();
+                            }
+                            modal_failure = Some((
+                                FailureCode::EffectUnknown,
+                                "the final MODAL receipt did not register one exact known action"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                if (matches!(
+                    receipt.status,
+                    ReceiptStatus::Unknown | ReceiptStatus::Partial
+                ) || receipt.status == ReceiptStatus::Cancelled
+                    && receipt
+                        .submitted
+                        .iter()
+                        .any(|submitted| !submitted.cleanup())
+                    || receipt.status == ReceiptStatus::Completed)
+                    && let Some(run) = self.run.as_mut()
+                {
+                    run.verification.record_unknown_input(receipt.at_ms);
+                }
+                if let Some(run) = self.run.as_mut() {
+                    run.verification.revoke_modal_action_input();
+                }
+                let (code, reason) = match receipt.status {
+                    ReceiptStatus::Cancelled => (
+                        FailureCode::Cancelled,
+                        "the MODAL input was cancelled and will not be replayed".to_string(),
+                    ),
+                    ReceiptStatus::Rejected => (
+                        receipt.reason_code.unwrap_or(FailureCode::InputRejected),
+                        "the Device rejected the exact MODAL action".to_string(),
+                    ),
+                    _ => (
+                        FailureCode::EffectUnknown,
+                        "the MODAL receipt did not prove one completed exact primitive".to_string(),
+                    ),
+                };
+                modal_failure = Some((code, reason));
+            }
+            if let Some((code, reason)) = modal_failure.as_ref() {
+                self.fail_modal_attempt(*code, reason.clone());
+            }
+        }
+        let outcome = if modal_dispatch {
+            if modal_receipt_valid && modal_failure.is_none() {
+                ActionOutcome::Completed {
+                    end_ms: modal_span.expect("validated modal receipt has one span").0,
+                }
+            } else {
+                match receipt.status {
+                    ReceiptStatus::Cancelled
+                        if !receipt
+                            .submitted
+                            .iter()
+                            .any(|submitted| !submitted.cleanup()) =>
+                    {
+                        ActionOutcome::Cancelled
+                    }
+                    ReceiptStatus::Rejected => ActionOutcome::Rejected(receipt.reason_code),
+                    _ => ActionOutcome::Unknown {
+                        at_ms: receipt.at_ms,
+                    },
+                }
+            }
+        } else {
+            outcome
+        };
+        let row_revisit_plan = self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt.as_ref())
+            .and_then(|attempt| attempt.dispatch.as_ref())
+            .and_then(|dispatch| match &dispatch.plan {
+                DispatchPlan::RowRevisitNavigation(plan) => Some(plan.as_ref().clone()),
+                _ => None,
+            });
+        let row_revisit_span = row_revisit_plan
+            .as_ref()
+            .and_then(|plan| exact_single_primitive_span(&receipt, &plan.primitive()));
+        let row_revisit_dispatch = row_revisit_plan.is_some();
+        let row_revisit_proof_matches = row_revisit_plan.as_ref().is_some_and(|plan| {
+            let Some((observation_target, proof)) = self
+                .run
+                .as_ref()
+                .and_then(|run| run.attempt.as_ref())
+                .and_then(|attempt| attempt.dispatch.as_ref())
+                .and_then(|dispatch| dispatch.observation.native())
+                .and_then(|observation| {
+                    observation
+                        .binding_proof
+                        .as_ref()
+                        .map(|proof| (observation.target_ref.as_str(), proof))
+                })
+            else {
+                return false;
+            };
+            let Ok(scope) = interaction_contracts::desktop::binding::RowRevisitNavigationBindingScope::from_navigation_proof(&plan.proof) else {
+                return false;
+            };
+            let Ok(destination) = scope.destination_semantic() else {
+                return false;
+            };
+            observation_target == destination
+                && proof.binding.as_str() == destination
+                && proof.instance == plan.proof.target_instance_ref
+                && proof.snapshot_id == plan.proof.read.snapshot_id
+                && proof.continuity.source_sequence == plan.proof.read.source_sequence
+                && proof.display_frame == plan.proof.navigation_frame
+                && proof.continuity.scope
+                    == (BindingProofScope::RowRevisitNavigationV1 { scope })
+                && proof.row_revisit_navigation_target_semantic() == Some(destination)
+                && proof.supports_row_revisit_navigation()
+                && proof.validate().is_ok()
+        });
+        let row_revisit_receipt_valid = row_revisit_dispatch
+            && receipt.status == ReceiptStatus::Completed
+            && receipt.attempt_id.as_deref() == Some(delivered_attempt.as_str())
+            && self.device.session_epoch() == Some(receipt.session_epoch)
+            && row_revisit_span.is_some()
+            && row_revisit_proof_matches;
+        let row_revisit_away_authorized = if row_revisit_receipt_valid
+            && row_revisit_plan.as_ref().is_some_and(|plan| {
+                plan.proof.transition
+                    == interaction_contracts::desktop::row_revisit::RowRevisitTransition::HomeToAway
+            }) {
+            let Some((_, span)) = row_revisit_span else {
+                return Ok(());
+            };
+            self.run
+                .as_mut()
+                .and_then(|run| run.attempt.as_mut())
+                .and_then(|attempt| attempt.row_revisit_authority.as_mut())
+                .is_some_and(|authority| {
+                    let Some(plan) = row_revisit_plan.as_ref() else {
+                        return false;
+                    };
+                    authority.record_away_completion(
+                        &delivered_attempt,
+                        &receipt.intent_id,
+                        receipt.session_epoch,
+                        &plan.proof,
+                        span,
+                    )
+                })
+        } else {
+            true
+        };
+        let row_revisit_completed = row_revisit_receipt_valid && row_revisit_away_authorized;
+        if row_revisit_completed
+            && row_revisit_plan.as_ref().is_some_and(|plan| {
+                plan.proof.transition
+                    == interaction_contracts::desktop::row_revisit::RowRevisitTransition::HomeToAway
+            })
+            && let Some((end_ms, _)) = row_revisit_span.as_ref()
+            && let Some(run) = self.run.as_mut()
+        {
+            run.verification.visits.arm(*end_ms);
+        }
+        let already_admitted_away = if row_revisit_completed
+            && let Some(plan) = row_revisit_plan.as_ref()
+            && plan.proof.transition
+                == interaction_contracts::desktop::row_revisit::RowRevisitTransition::HomeToAway
+            && let Some((_, input_span)) = row_revisit_span.as_ref()
+        {
+            self.tasks.active().and_then(|active| {
+                self.run.as_ref().and_then(|run| {
+                    let scope = frozen_list01_row_revisit_scope(active, &run.goal, &run.pack)?;
+                    let env = self.state.latest()?;
+                    let projection = env.snapshot.row_revisit.as_ref()?;
+                    (env.snapshot.observed_ms > input_span.to_ms
+                        && env.snapshot.source_sequence > plan.proof.read.source_sequence
+                        && self.state.row_revisit_usable(
+                            &scope,
+                            self.now_ms,
+                            self.cfg.evidence_max_age_ms,
+                        ))
+                    .then(|| {
+                        (
+                            row_revisit_page_label(
+                                &scope,
+                                interaction_contracts::desktop::row_revisit::RowRevisitPage::Home,
+                            )
+                            .to_owned(),
+                            row_revisit_page_label(&scope, projection.current_page).to_owned(),
+                            env.snapshot.observed_ms,
+                        )
+                    })
+                })
+            })
+        } else {
+            None
+        };
+        if let Some((home, current, observed_ms)) = already_admitted_away
+            && let Some(run) = self.run.as_mut()
+            && run.verification.visits.target_page() == Some(home.as_str())
+        {
+            run.verification
+                .visits
+                .observe(Some(current.as_str()), observed_ms);
+        }
+        let outcome = if row_revisit_dispatch && receipt.status == ReceiptStatus::Completed {
+            if row_revisit_completed {
+                ActionOutcome::Completed {
+                    end_ms: row_revisit_span
+                        .expect("a validated LIST-01 receipt has one exact input span")
+                        .0,
+                }
+            } else {
+                ActionOutcome::Unknown {
+                    at_ms: receipt.at_ms,
+                }
+            }
+        } else {
+            outcome
+        };
         let (owned_dispatch, owned_primitive, text_expected, owned_save) =
             self.run
                 .as_ref()
@@ -4388,6 +6868,10 @@ impl Engine {
                             DispatchPlan::OwnedDocument(plan) => Some(plan),
                             DispatchPlan::Generic(_)
                             | DispatchPlan::RowSelection(_)
+                            | DispatchPlan::RowViewportScroll(_)
+                            | DispatchPlan::RowPopupEdit(_)
+                            | DispatchPlan::RowRevisitNavigation(_)
+                            | DispatchPlan::Modal(_)
                             | DispatchPlan::Browser(_) => None,
                         });
                     let expected = if owned_plan.is_some() {
@@ -4505,6 +6989,10 @@ impl Engine {
                 DispatchPlan::RowSelection(plan) => {
                     exact_single_primitive_span(&receipt, &plan.primitive()).is_some()
                 }
+                DispatchPlan::RowViewportScroll(_) => false,
+                DispatchPlan::RowPopupEdit(_) => false,
+                DispatchPlan::RowRevisitNavigation(_) => false,
+                DispatchPlan::Modal(_) => false,
                 DispatchPlan::OwnedDocument(_) => false,
                 DispatchPlan::Browser(_) => false,
             });
@@ -4544,6 +7032,9 @@ impl Engine {
                 attempt.text_input_end_ms = Some(end_ms);
                 attempt.text_input_span = Some(span);
             }
+            if let Some(end_ms) = modal_parent_activation_input_end_ms {
+                attempt.modal_parent_activation_input_end_ms = Some(end_ms);
+            }
             if let Some(span) = browser_span {
                 attempt.browser_input_span = Some(span);
             }
@@ -4571,6 +7062,13 @@ impl Engine {
                         "the owned action receipt did not prove one completed matching primitive"
                             .into(),
                 })?;
+            }
+        }
+        if modal_dispatch {
+            if modal_final_input_accepted {
+                self.finish_attempt(SkillResult::Succeeded)?;
+            } else if let Some((code, reason)) = modal_failure {
+                self.finish_attempt(SkillResult::Failed { code, reason })?;
             }
         }
         Ok(())
@@ -4725,6 +7223,12 @@ impl Engine {
         let Some(mut attempt) = self.run.as_mut().and_then(|run| run.attempt.take()) else {
             return Ok(());
         };
+        if attempt.modal.is_some()
+            && !matches!(result, SkillResult::AlreadyDone | SkillResult::Succeeded)
+            && let Some(run) = self.run.as_mut()
+        {
+            run.verification.revoke_modal_action_input();
+        }
         self.device.forget_attempt_waits();
         let now = self.now_ms;
         let name = attempt.skill.skill().name();
@@ -5139,17 +7643,33 @@ impl Engine {
                 StoreError::Corrupt("scroll attempt without semantic targets".into())
             })?;
             let floor = attempt.skill.input_floor().unwrap_or(0);
-            if !crate::verification::scroll_target_bound(
-                &self.state,
-                &self.bindings,
-                container,
-                destination,
-                now,
-                self.cfg.evidence_max_age_ms,
-                floor,
-            )
-            .is_true()
-            {
+            let row_viewport_scroll = attempt.skill.row_viewport_scroll_enabled();
+            let row_target = self
+                .run
+                .as_ref()
+                .map(|run| run.goal.target.clone())
+                .ok_or_else(|| StoreError::Corrupt("scroll attempt has no frozen goal".into()))?;
+            let visible = if row_viewport_scroll {
+                crate::verification::row_viewport_target_visible(
+                    &self.state,
+                    &mut self.bindings,
+                    &row_target,
+                    now,
+                    self.cfg.evidence_max_age_ms,
+                    floor,
+                )
+            } else {
+                crate::verification::scroll_target_bound(
+                    &self.state,
+                    &self.bindings,
+                    container,
+                    destination,
+                    now,
+                    self.cfg.evidence_max_age_ms,
+                    floor,
+                )
+            };
+            if !visible.is_true() {
                 result = SkillResult::Failed {
                     code: FailureCode::ContextUnresolved,
                     reason: "scroll destination lacks fresh container-scoped binding evidence"
@@ -5212,8 +7732,93 @@ impl Engine {
                     _ => None,
                 }
             });
+            let modal_parent_activation_binding = attempt
+                .last_input_binding
+                .as_ref()
+                .and_then(|binding| {
+                    let BindingProofScope::ModalParentActivationV1 {
+                        allowed_scope,
+                        parent_window_id,
+                    } = &binding.continuity.scope
+                    else {
+                        return None;
+                    };
+                    let interaction_contracts::desktop::binding::DeviceContextWitness::ModalParentActivationV1 {
+                        context,
+                    } = &binding.device_context
+                    else {
+                        return None;
+                    };
+                    Some((binding, allowed_scope, parent_window_id, context.as_ref()))
+                });
             let env = self.state.latest().cloned();
-            let verified = if let Some((binding, table_scope)) = scoped_binding {
+            let modal_parent_activation_verified = modal_parent_activation_binding.is_some_and(
+                |(binding, allowed_scope, parent_window_id, original)| {
+                    let Some(input_end_ms) = attempt.modal_parent_activation_input_end_ms else {
+                        return false;
+                    };
+                    let Some(env) = env.as_ref() else {
+                        return false;
+                    };
+                    let Some(source) = env.snapshot.modal_context.as_ref() else {
+                        return false;
+                    };
+                    let Some(active) = self.tasks.active() else {
+                        return false;
+                    };
+                    !attempt.mechanical_unknown
+                        && input
+                        && attempt.skill.input_floor() == Some(input_end_ms)
+                        && binding.rule == "window_activation"
+                        && binding.semantic_target.as_str() == "native-window"
+                        && binding.continuity.source_sequence == original.verified_source_sequence
+                        && binding.observed_ms == original.verified_observed_ms
+                        && self.device.session_epoch() == Some(original.session_epoch)
+                        && !active.row.cancel_requested
+                        && self.run.as_ref().is_some_and(|run| {
+                            run.stop_wait_since.is_none()
+                                && run.goal.allowed_modal_scope.as_ref() == Some(allowed_scope)
+                        })
+                        && scope.app == original.app.bundle_id
+                        && scope.app == env.snapshot.app.bundle_id
+                        && scope.pid == original.app.pid
+                        && scope.pid == env.snapshot.app.pid
+                        && scope.window == *parent_window_id
+                        && original.parent.window_id == scope.window
+                        && binding.identity_boundary.as_ref()
+                            == env.snapshot.identity_boundary.as_ref()
+                        && env.snapshot.observed_ms > input_end_ms
+                        && env.snapshot.source_sequence > original.verified_source_sequence
+                        && source.allowed_scope == *allowed_scope
+                        && source.source_session_id == original.source_session_id
+                        && source.session_epoch == original.session_epoch
+                        && source.process == original.process
+                        && source.parent.window_id == original.parent.window_id
+                        && source.parent.frame == original.parent.frame
+                        && source.parent.z_index == original.parent.z_index
+                        && source.sheet.window_id == original.sheet.window_id
+                        && source.sheet.parent_window_id == original.sheet.parent_window_id
+                        && source.sheet.frame == original.sheet.frame
+                        && source.sheet.z_index == original.sheet.z_index
+                        && source.sheet.ax_modal == original.sheet.ax_modal
+                        && source.focused_window_id == original.sheet.window_id
+                        && source.verified_source_sequence == env.snapshot.source_sequence
+                        && source.verified_observed_ms == env.snapshot.observed_ms
+                        && source.verified_observed_ms > input_end_ms
+                        && source.validate_against_snapshot(&env.snapshot).is_ok()
+                        && self.state.modal_action_source_available(
+                            allowed_scope,
+                            &scope.app,
+                            scope.pid,
+                            &scope.window,
+                            now,
+                            self.cfg.evidence_max_age_ms,
+                        )
+                },
+            );
+            let verified = if modal_parent_activation_binding.is_some() {
+                modal_parent_activation_verified
+            } else if let Some((binding, table_scope)) = scoped_binding {
                 let source_floor = binding.continuity.source_sequence;
                 !attempt.mechanical_unknown
                     && env.as_ref().is_some_and(|env| {
@@ -5243,7 +7848,7 @@ impl Engine {
                 .is_true()
             };
             if !verified {
-                if scoped_binding.is_some() {
+                if scoped_binding.is_some() || modal_parent_activation_binding.is_some() {
                     result = SkillResult::Failed {
                         code: if attempt.mechanical_unknown {
                             FailureCode::EffectUnknown
@@ -5252,6 +7857,9 @@ impl Engine {
                         },
                         reason: if attempt.mechanical_unknown {
                             "the device outcome is unknown; a new scoped Source read cannot make it a success".into()
+                        } else if modal_parent_activation_binding.is_some() {
+                            "MODAL parent activation lacks its exact fresh input-bound active sheet context"
+                                .into()
                         } else {
                             "WindowRoot activation lacks a fresh same-read post-input focus witness"
                                 .into()
@@ -5307,6 +7915,7 @@ impl Engine {
                     },
                 )?;
                 self.run.as_mut().unwrap().window_activated = true;
+                self.restore_source_evidence();
             }
         }
         let validation_gated_ensure = self.run.as_ref().is_some_and(|run| {
@@ -5363,6 +7972,57 @@ impl Engine {
         match result {
             SkillResult::AlreadyDone | SkillResult::Succeeded => {
                 let already = matches!(result, SkillResult::AlreadyDone);
+                let row_revisit_rebound = if attempt.skill.skill() == Skill::Revisit
+                    && input
+                    && !attempt.mechanical_unknown
+                {
+                    attempt.skill.row_revisit_scope().and_then(|skill_scope| {
+                        let active = self.tasks.active()?;
+                        let run = self.run.as_ref()?;
+                        let frozen_scope =
+                            frozen_list01_row_revisit_scope(active, &run.goal, &run.pack)?;
+                        if &frozen_scope != skill_scope {
+                            return None;
+                        }
+                        let env = self.state.latest()?;
+                        let projection = env.snapshot.row_revisit.as_ref()?;
+                        if projection.current_page
+                            != interaction_contracts::desktop::row_revisit::RowRevisitPage::Home
+                            || !self.state.row_revisit_usable(
+                                skill_scope,
+                                now,
+                                self.cfg.evidence_max_age_ms,
+                            )
+                            || !self.state.row_scope_usable(
+                                &skill_scope.target.table_scope,
+                                now,
+                                self.cfg.evidence_max_age_ms,
+                            )
+                        {
+                            return None;
+                        }
+                        let binding = self
+                            .bindings
+                            .current_row(&run.goal.target.semantic_target)?;
+                        if binding.table_scope != skill_scope.target.table_scope
+                            || binding.snapshot_id != env.snapshot.snapshot_id
+                            || binding.source.source_sequence != env.snapshot.source_sequence
+                            || binding.source.selected != Some(true)
+                        {
+                            return None;
+                        }
+                        Some((
+                            binding.observed_ms,
+                            super::row_revisit::row_revisit_page_label(
+                                skill_scope,
+                                interaction_contracts::desktop::row_revisit::RowRevisitPage::Home,
+                            )
+                            .to_owned(),
+                        ))
+                    })
+                } else {
+                    None
+                };
                 self.tasks.attempt_ended(
                     &mut self.storage,
                     &attempt.id,
@@ -5370,6 +8030,11 @@ impl Engine {
                     !input,
                 )?;
                 if let Some(run) = self.run.as_mut() {
+                    if let Some((bound_at_ms, page)) = row_revisit_rebound.as_ref() {
+                        run.verification
+                            .visits
+                            .note_bound(*bound_at_ms, Some(page.as_str()));
+                    }
                     if !is_computer {
                         run.done.insert(attempt.subgoal.clone());
                     }
@@ -5856,7 +8521,7 @@ mod background_candidate_admission_tests {
             .unwrap();
         let outputs = engine.handle(
             now + 2,
-            super::super::Input::Operator(
+            super::super::Input::operator(
                 interaction_contracts::desktop::operator::OperatorCommand::ConfirmGoal {
                     confirmation_id: confirmation.confirmation_id,
                     approved: true,

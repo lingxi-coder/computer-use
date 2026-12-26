@@ -107,20 +107,38 @@ impl Engine {
                     observation_id,
                 },
                 DeviceReply::Ack(ack),
-            ) => self.observed(&attempt, &observation_id, corr, ack),
+            ) => {
+                if self.first_save_pending_observe(corr) {
+                    self.owned_first_save_observed(corr, ack)
+                } else {
+                    self.observed(&attempt, &observation_id, corr, ack)
+                }
+            }
             (
                 Expect::Grant {
                     attempt,
                     observation_id,
                 },
                 DeviceReply::Grant(outcome),
-            ) => self.granted(&attempt, &observation_id, corr, outcome),
+            ) => {
+                if self.first_save_pending_grant(corr) {
+                    self.owned_first_save_granted(corr, outcome)
+                } else {
+                    self.granted(&attempt, &observation_id, corr, outcome)
+                }
+            }
             (Expect::Submit { .. }, DeviceReply::Receipt(Some(receipt))) => {
                 self.on_receipt(*receipt)
             }
             (Expect::Submit { intent_id }, DeviceReply::Receipt(None)) => {
-                self.note(format!("the device has no receipt for {intent_id}"));
-                Ok(())
+                if self.first_save_pending_submit(&intent_id) {
+                    self.fail_owned_first_save(
+                        "the first-save Device returned no receipt; the stage will not be replayed",
+                    )
+                } else {
+                    self.note(format!("the device has no receipt for {intent_id}"));
+                    Ok(())
+                }
             }
             (Expect::Query { intent_id }, DeviceReply::Receipt(receipt)) => {
                 self.reconciled(&intent_id, receipt.map(|boxed| *boxed))
@@ -175,12 +193,28 @@ impl Engine {
         }
     }
 
-    fn on_manifest(&mut self, manifest: CapabilityManifest) -> Result<(), EngineError> {
+    pub(super) fn on_manifest(&mut self, manifest: CapabilityManifest) -> Result<(), EngineError> {
         let epoch = manifest.identity.session_epoch;
         if let Some(progress) = self.owned_revisit.as_ref() {
+            let first_save_origin = matches!(
+                &progress.origin,
+                super::owned_revisit::OwnedRevisitOrigin::FirstSave(_)
+            );
             let expected = epoch == progress.challenge.expected_device_session_epoch
                 && self.now_ms < progress.challenge.deadline_ms
                 && manifest.backend == BackendKind::Macos
+                && (!first_save_origin
+                    || (manifest.validate().is_ok()
+                        && manifest.execution_domain
+                            == interaction_contracts::desktop::domain::ExecutionDomain::ForegroundNative
+                        && manifest.human_input == CapabilityState::Unavailable
+                        && manifest.hit_test == CapabilityState::Unavailable
+                        && manifest.identity.surface.epoch
+                            == progress.challenge.expected_device_session_epoch
+                        && manifest.identity.clock_domain
+                            == super::owned_revisit::native_macos_wall_clock_domain(
+                                progress.challenge.expected_device_session_epoch,
+                            )))
                 && manifest.input == CapabilityState::Unavailable
                 && manifest.max_uninterruptible_ms == 0
                 && self.tasks.active().is_some_and(|active| {
@@ -229,6 +263,12 @@ impl Engine {
                 return Ok(());
             }
             let transition = progress.challenge.transition_id.clone();
+            if first_save_origin {
+                return self.fail_owned_first_save_revisit(
+                    &transition,
+                    "unexpected device manifest during first-save close/reopen verification",
+                );
+            }
             self.cancel_owned_revisit(
                 &transition,
                 self.now_ms,
@@ -294,6 +334,21 @@ impl Engine {
     /// will never be confirmed: it is suspended with its cleanup unknown, and
     /// going on needs the operator, a new device session and a fresh look.
     pub(super) fn on_device_lost(&mut self, reason: &str) -> Result<(), EngineError> {
+        if let Some(runtime) = self.owned_first_save.as_ref() {
+            if runtime.awaiting_handoff {
+                // Main deliberately stops the old Device as part of the
+                // acknowledged promotion handoff. The new manifest is
+                // accepted only through OwnedFirstSaveHandoffReady.
+                self.device.forget();
+                self.source_gate_closed = true;
+                self.last_lease_ms = None;
+                self.note("the old first-save Device closed during Main handoff");
+                return Ok(());
+            }
+            return self.fail_owned_first_save(&format!(
+                "the first-save Device was lost before its dedicated transaction finished: {reason}"
+            ));
+        }
         if let Some(progress) = self.owned_revisit.as_ref() {
             let planned = progress.phase == OwnedRevisitPhase::PeerRestart
                 && self.now_ms < progress.challenge.deadline_ms
@@ -328,6 +383,15 @@ impl Engine {
                 return Ok(());
             }
             let transition = progress.challenge.transition_id.clone();
+            if matches!(
+                &progress.origin,
+                super::owned_revisit::OwnedRevisitOrigin::FirstSave(_)
+            ) {
+                return self.fail_owned_first_save_revisit(
+                    &transition,
+                    "the first-save close/reopen Device session ended unexpectedly",
+                );
+            }
             self.cancel_owned_revisit(
                 &transition,
                 self.now_ms,
@@ -382,7 +446,24 @@ impl Engine {
             DeviceEventKind::Resumed { .. } => Ok(()),
             DeviceEventKind::HumanInput => {
                 self.note("a person touched the keyboard or pointer");
-                Ok(())
+                if self.owned_first_save.is_some() {
+                    self.pause_root("human input invalidated the private first-save grant")
+                } else if let Some(transition_id) =
+                    self.owned_revisit.as_ref().and_then(|progress| {
+                        matches!(
+                            &progress.origin,
+                            super::owned_revisit::OwnedRevisitOrigin::FirstSave(_)
+                        )
+                        .then(|| progress.challenge.transition_id.clone())
+                    })
+                {
+                    self.fail_owned_first_save_revisit(
+                        &transition_id,
+                        "human input invalidated the close/reopen verification",
+                    )
+                } else {
+                    Ok(())
+                }
             }
             DeviceEventKind::DependencyChanged { name, revision, .. } => {
                 self.device.note_dependency(&name, revision);
@@ -395,7 +476,20 @@ impl Engine {
             DeviceEventKind::ChannelIsolated { reason } => {
                 self.note(format!("the input channel is isolated: {reason}"));
                 self.stop_status = StopStatus::StopUnconfirmed;
-                self.pause_root("the input channel is isolated")
+                if let Some(transition_id) = self.owned_revisit.as_ref().and_then(|progress| {
+                    matches!(
+                        &progress.origin,
+                        super::owned_revisit::OwnedRevisitOrigin::FirstSave(_)
+                    )
+                    .then(|| progress.challenge.transition_id.clone())
+                }) {
+                    self.fail_owned_first_save_revisit(
+                        &transition_id,
+                        "the Device channel isolated during close/reopen verification",
+                    )
+                } else {
+                    self.pause_root("the input channel is isolated")
+                }
             }
             DeviceEventKind::ChannelRecovered => {
                 self.note("the input channel recovered");
@@ -446,6 +540,7 @@ impl Engine {
     }
 
     fn follow_cancel(&mut self, ack: &StopAck, state: RootState) -> Result<(), EngineError> {
+        self.cancel_first_save_revisit_for_stop("the frozen Root was stopped")?;
         if state != RootState::Cancelling {
             let directive = self.tasks.stop_requested(&mut self.storage, self.now_ms)?;
             self.abandon_work()?;
@@ -470,6 +565,7 @@ impl Engine {
     }
 
     fn follow_pause(&mut self, ack: &StopAck, state: RootState) -> Result<(), EngineError> {
+        self.cancel_first_save_revisit_for_stop("the frozen Root was paused")?;
         if matches!(
             state,
             RootState::Running
@@ -497,6 +593,24 @@ impl Engine {
         Ok(())
     }
 
+    fn cancel_first_save_revisit_for_stop(&mut self, reason: &str) -> Result<(), EngineError> {
+        let Some(transition_id) = self.owned_revisit.as_ref().and_then(|progress| {
+            matches!(
+                &progress.origin,
+                super::owned_revisit::OwnedRevisitOrigin::FirstSave(_)
+            )
+            .then(|| progress.challenge.transition_id.clone())
+        }) else {
+            return Ok(());
+        };
+        self.cancel_owned_revisit(&transition_id, self.now_ms, reason)
+            .map_err(|error| {
+                EngineError::Store(crate::infrastructure::storage::StoreError::Conflict(
+                    error.to_string(),
+                ))
+            })
+    }
+
     pub(super) fn on_resume_ack(
         &mut self,
         ack: interaction_contracts::desktop::device::ResumeAck,
@@ -519,6 +633,13 @@ impl Engine {
             self.tasks
                 .resume_requested(&mut self.storage, self.now_ms)?;
             self.clear_confirmed_stop();
+            let browser_root = self.run.as_ref().is_some_and(|run| {
+                run.goal.execution_domain
+                    == interaction_contracts::desktop::domain::ExecutionDomain::HeadlessBrowser
+            });
+            if browser_root {
+                self.require_fresh_browser_read_after(self.now_ms);
+            }
             if let Some(run) = self.run.as_mut() {
                 run.revalidate_floor = None;
             }
@@ -534,6 +655,9 @@ impl Engine {
             .device
             .timed_out(self.now_ms, self.cfg.command_timeout_ms);
         for (corr, expect) in late {
+            if self.first_save_timeout_or_failed(corr, &expect)? {
+                continue;
+            }
             match expect {
                 Expect::Submit { intent_id } => {
                     // Whether the input happened is not known. It is checked,
@@ -671,14 +795,20 @@ impl Engine {
         let Some(run) = self.run.as_ref() else {
             return Ok(false);
         };
-        // A browser read scope is one-time and cannot be rebound to an
-        // existing Root after a pause or restart. Unknown receipts remain
-        // available for audit/reconciliation, but this Root may not spend its
-        // observation budget waiting on native Source or a replacement page.
-        if run.goal.execution_domain
-            == interaction_contracts::desktop::domain::ExecutionDomain::HeadlessBrowser
-        {
-            return Ok(false);
+        let browser_root = run.goal.execution_domain
+            == interaction_contracts::desktop::domain::ExecutionDomain::HeadlessBrowser;
+        if browser_root {
+            let Some(root_id) = self.tasks.active().map(|active| active.row.root_id.clone()) else {
+                return Ok(false);
+            };
+            // A Root can keep its original fixed page only within this live
+            // Engine session and only before any attempt or unknown receipt.
+            // Restored roots intentionally have no in-memory scope provenance.
+            if !self.browser_preproof_scope_matches(&root_id, false)
+                || !self.browser_resume_stop_latch_is_clear()
+            {
+                return Ok(false);
+            }
         }
         if !run.resume_authorized
             || self.mode != RunMode::Execute
@@ -714,7 +844,17 @@ impl Engine {
             let run = self.run.as_mut().expect("checked above");
             *run.revalidate_floor.get_or_insert(now)
         };
-        if self.state.latest_since(floor).is_none() {
+        let source_ready = if browser_root {
+            self.browser_revalidation_source_ready(floor)
+        } else {
+            self.state.latest_since(floor).is_some()
+        };
+        if !source_ready {
+            if browser_root {
+                // Main continues sampling this already-installed fixed page.
+                // No native Source refresh or new browser scope is requested.
+                return Ok(false);
+            }
             if self.run.as_ref().is_some_and(|run| run.wait.is_some()) {
                 return Ok(false);
             }
@@ -935,6 +1075,9 @@ impl Engine {
             window_activated: false,
             keyboard_result_context: None,
             verification,
+            // A process restart cannot prove this live Chrome document is the
+            // one the prior Root originally owned. Resume stays fail-closed.
+            original_browser_scope: None,
             goal,
             pack,
             grant,

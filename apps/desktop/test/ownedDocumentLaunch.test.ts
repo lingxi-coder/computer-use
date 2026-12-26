@@ -1,16 +1,32 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { chmodSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test, { after, before } from 'node:test';
 import {
   activateOwnedDocumentForObservation, createOwnedDocumentLaunchRunnerForTesting,
-  encodeOwnedDocumentRevisitLineage, encodeOwnedDocumentSourceBootstrap,
-  OwnedDocumentRegistration, type OwnedDocumentLaunchRunner,
+  encodeOwnedDocumentRevisitLineage, encodeOwnedDocumentSourceBootstrap, encodeOwnedDocumentUntitledSourceBootstrap,
+  encodeOwnedFirstSaveDeviceBootstrap,
+  ownedDocumentDirectoryPolicy,
+  isAllowedOwnedDocumentFileName, OWNED_DOCUMENT_FILE_NAMES,
+  OwnedDocumentRegistration, OwnedFirstSaveAuthorization, type FrozenTextEditTaskId, type OwnedDocumentLaunchTestOptions, type OwnedDocumentLaunchRunner,
+  type OwnedFirstSavePromotionCompletion,
 } from '../src/main/ownedDocumentLaunch.js';
+import {
+  encodeOwnedDocumentSourceBootstrapRecord, encodeOwnedDocumentUntitledBootstrapRecord,
+  ownedFirstSaveContentCommitment, ownedFirstSaveDirectoryCommitment, ownedFirstSaveReceiptChainSha256,
+  ownedFirstSaveTargetPathCommitment,
+  ownedFirstSaveCompletedReceiptFromDevice,
+  validateOwnedFirstSaveSavedDocumentProof,
+  type OwnedFirstSaveDeviceAuthorization, type OwnedFirstSavePromotionChallenge,
+  type OwnedFirstSaveCompletedReceipt, type OwnedFirstSaveOneShotGrant, type OwnedFirstSaveScope, type OwnedFirstSaveStage,
+  type OwnedDocumentSourceBootstrap,
+  type OwnedDocumentUntitledSourceBootstrap,
+} from '../src/main/ownedDocumentBootstrap.js';
+import type { FrozenTaskCatalog } from '../src/main/frozenTaskCatalog.js';
 
 const HELPER = 'cu-macos-owned-document-launcher';
 const TEXTEDIT_EXEC = '/System/Applications/TextEdit.app/Contents/MacOS/TextEdit';
@@ -70,6 +86,8 @@ class FixtureChild extends EventEmitter {
   activationPID: number | null = null;
   activationCalls = 0;
   launchCalls = 0;
+  launchUntitledCalls = 0;
+  readonly launchCommands: Record<string, unknown>[] = [];
   closed = false;
   stopCalls = 0;
   quitCalls = 0;
@@ -80,6 +98,7 @@ class FixtureChild extends EventEmitter {
   documentPath = '';
   runID = '';
   documentSHA256 = '';
+  receiptChanges: Record<string, unknown> = {};
   onStop: (() => void) | null = null;
   afterLaunchReceipt: ((launchCount: number) => void) | null = null;
 
@@ -96,8 +115,45 @@ class FixtureChild extends EventEmitter {
   kill(): boolean { setImmediate(() => this.close()); return true; }
 
   private handle(command: Record<string, unknown>): void {
+    if (command.op === 'launch_untitled') {
+      this.launchUntitledCalls += 1;
+      this.runID = String(command.run_id);
+      const taskId = String(command.task_id) as FrozenTextEditTaskId;
+      const outputDirectory = String(command.output_directory);
+      const documentName = `cu-mvp-${taskId.toLowerCase()}.txt`;
+      this.documentPath = join(outputDirectory, documentName);
+      const now = Date.now();
+      const startedAt = Math.max(now - this.receiptAgeMs, this.lastTargetStartedAt + 1);
+      this.lastTargetStartedAt = startedAt;
+      this.targetStartSeconds = Math.floor(startedAt / 1000);
+      this.targetStartMicros = (startedAt % 1000) * 1000;
+      const targetIdentity = {
+        pid: this.targetPID, parent_pid: 1, start_seconds: this.targetStartSeconds,
+        start_microseconds: this.targetStartMicros, executable_path: this.targetExecutable,
+        parent_executable_path: '/sbin/launchd',
+      };
+      const directoryStat = lstatSync(outputDirectory);
+      const receipt = {
+        version: 1, run_id: this.runID, launcher_id: this.launcherID,
+        launcher_identity: this.launcherIdentity, target_identity: targetIdentity,
+        bundle_identifier: 'com.apple.TextEdit', application_path: '/System/Applications/TextEdit.app',
+        executable_path: TEXTEDIT_EXEC, task_id: taskId, output_directory: outputDirectory,
+        document_name: documentName, document_path: this.documentPath,
+        directory_dev: directoryStat.dev, directory_ino: directoryStat.ino,
+        preexisting_textedit_pids: [], preexisting_text_edit_applications: [],
+        launch_start_unix_milliseconds: startedAt - 1, launch_finish_unix_milliseconds: startedAt,
+        new_pid_excluded_from_preexisting_set: true, target_started_within_launch_interval: true,
+        creates_new_application_instance: true, adds_to_recent_items: false, activates_new_instance: false,
+        arguments: ['-ApplePersistenceIgnoreState', 'YES'], target_parent_is_launchd: true,
+        no_document_url_supplied: true, target_file_absent: true, no_input_authority: true,
+      };
+      this.emitLine({ kind: 'untitled_launch_receipt', launcher_id: this.launcherID, receipt: { ...receipt, ...this.receiptChanges } });
+      this.afterLaunchReceipt?.(this.launchUntitledCalls);
+      return;
+    }
     if (command.op === 'launch') {
       this.launchCalls += 1;
+      this.launchCommands.push({ ...command });
       if (this.launchCalls > 1) this.targetPID += 1;
       this.runID = String(command.run_id);
       this.documentPath = String(command.document_path);
@@ -112,19 +168,24 @@ class FixtureChild extends EventEmitter {
         start_microseconds: this.targetStartMicros, executable_path: this.targetExecutable,
         parent_executable_path: '/sbin/launchd',
       };
+      const documentStat = lstatSync(this.documentPath);
+      const directoryStat = lstatSync(dirname(this.documentPath));
       const receipt = {
         version: 1, run_id: this.runID, launcher_id: this.launcherID,
         launcher_identity: this.launcherIdentity, target_identity: targetIdentity,
         bundle_identifier: 'com.apple.TextEdit', application_path: '/System/Applications/TextEdit.app',
         executable_path: TEXTEDIT_EXEC, document_path: this.documentPath,
-        document_sha256: this.documentSHA256, preexisting_textedit_pids: [],
+        document_sha256: this.documentSHA256,
+        document_dev: documentStat.dev, document_ino: documentStat.ino,
+        directory_dev: directoryStat.dev, directory_ino: directoryStat.ino,
+        preexisting_textedit_pids: [],
         preexisting_text_edit_applications: [], launch_start_unix_milliseconds: startedAt - 1,
         launch_finish_unix_milliseconds: startedAt, new_pid_excluded_from_preexisting_set: true,
         target_started_within_launch_interval: true, creates_new_application_instance: true,
         adds_to_recent_items: false, activates_new_instance: false,
         arguments: ['-ApplePersistenceIgnoreState', 'YES'], target_parent_is_launchd: true, no_input_authority: true,
       };
-      this.emitLine({ kind: 'launch_receipt', launcher_id: this.launcherID, receipt });
+      this.emitLine({ kind: 'launch_receipt', launcher_id: this.launcherID, receipt: { ...receipt, ...this.receiptChanges } });
       this.afterLaunchReceipt?.(this.launchCalls);
       return;
     }
@@ -156,6 +217,7 @@ function runnerFixture(
   t: { after(callback: () => void): void },
   configure?: (child: FixtureChild) => void,
   documentWriter?: (fd: number, text: string) => void,
+  options: OwnedDocumentLaunchTestOptions = {},
 ): {
   runner: OwnedDocumentLaunchRunner; children: FixtureChild[]; tempBase: string;
 } {
@@ -168,7 +230,7 @@ function runnerFixture(
     children.push(child);
     return child;
   };
-  return { runner: createOwnedDocumentLaunchRunnerForTesting(spawnChild, tempBase, documentWriter), children, tempBase };
+  return { runner: createOwnedDocumentLaunchRunnerForTesting(spawnChild, tempBase, documentWriter, options), children, tempBase };
 }
 
 function savedVersionExpectation(text: string): { sha256: string; byteLength: number } {
@@ -177,6 +239,904 @@ function savedVersionExpectation(text: string): { sha256: string; byteLength: nu
     byteLength: Buffer.byteLength(text, 'utf8'),
   };
 }
+
+function frozenCatalogForUntitled(taskId: string, outputDirectory: string, fileName = `cu-mvp-${taskId.toLowerCase()}.txt`): FrozenTaskCatalog {
+  return {
+    status: () => ({ state: 'available' }),
+    list: () => [],
+    snapshot: () => ({ status: { state: 'available' }, tasks: [] }),
+    resolve: () => null,
+    resolveTextEditLaunchTarget: (candidate: string) => candidate === taskId
+      ? { task_id: taskId, output_directory: outputDirectory, file_name: fileName,
+        requested_content: 'approved test contents\n' }
+      : null,
+  } as unknown as FrozenTaskCatalog;
+}
+
+function outputDirectoryFixture(t: { after(callback: () => void): void }): string {
+  const outputDirectory = mkdtempSync(join(tmpdir(), 'cu-frozen-textedit-output-'));
+  t.after(() => rmSync(outputDirectory, { recursive: true, force: true }));
+  return outputDirectory;
+}
+
+const FIRST_SAVE_CONTENT = 'approved test contents\n';
+const FIRST_SAVE_CONTEXT = Object.freeze({
+  root_task_id: 'root-first-save-test', task_revision: 1, root_epoch: 1,
+  attempt_id: 'attempt-first-save-test', session_epoch: 9,
+});
+const FIRST_SAVE_CLOCK = 'supervisor-shared-clock-test';
+const FIRST_SAVE_BOUNDARY = Object.freeze({ namespace: '22222222-2222-4222-8222-222222222222', generation: 1 });
+const FIRST_SAVE_TARGET_REFS: Record<OwnedFirstSaveStage, string> = {
+  edit_receiver: 'owned-first-save:text-receiver',
+  open_save_panel: 'owned-first-save:save-as-menu-item',
+  set_directory: 'owned-first-save:save-panel:directory',
+  set_filename: 'owned-first-save:save-panel:filename',
+  commit_save: 'owned-first-save:save-panel:save',
+};
+
+function firstSaveScope(
+  child: FixtureChild,
+  taskId: FrozenTextEditTaskId,
+  registrationId: string,
+  outputDirectory: string,
+  documentPath: string,
+): OwnedFirstSaveScope {
+  const content = ownedFirstSaveContentCommitment(FIRST_SAVE_CONTENT);
+  return {
+    ...FIRST_SAVE_CONTEXT,
+    task_id: taskId,
+    untitled_registration_id: registrationId,
+    owner_process: { pid: child.targetPID, start_seconds: child.targetStartSeconds, start_micros: child.targetStartMicros },
+    owner_window_id: 'window-owner-42',
+    target_path_sha256: ownedFirstSaveTargetPathCommitment(documentPath),
+    target_directory_sha256: ownedFirstSaveDirectoryCommitment(outputDirectory),
+    requested_content_sha256: content.sha256,
+    requested_content_byte_count: content.byteLength,
+  };
+}
+
+function firstSaveSourceProof(
+  scope: OwnedFirstSaveScope,
+  stage: OwnedFirstSaveStage,
+  sequence: number,
+  observedMs: number,
+): Record<string, unknown> {
+  const read = {
+    source_session_id: 'source-session-first-save-test', session_epoch: scope.session_epoch,
+    snapshot_id: `snapshot-first-save-${sequence}`, clock_domain: FIRST_SAVE_CLOCK,
+    identity_boundary: { ...FIRST_SAVE_BOUNDARY }, source_sequence: sequence,
+    observed_ms: observedMs, valid_until_ms: observedMs + 5_000,
+  };
+  const receiver = {
+    registration_id: scope.untitled_registration_id, task_id: scope.task_id,
+    profile: 'owned_untitled_text_edit_receiver_v1',
+    provenance: { identity_boundary: { ...read.identity_boundary }, snapshot_id: read.snapshot_id,
+      source_sequence: sequence, observed_ms: observedMs, valid_until_ms: read.valid_until_ms, clock_domain: FIRST_SAVE_CLOCK },
+    process: { ...scope.owner_process }, window_id: scope.owner_window_id,
+    window_object_ref: 'window-object-42', window_frame: { x: 0, y: 0, width: 800, height: 600 },
+    actual_object_ref: 'receiver-42', receiver_frame: { x: 10, y: 10, width: 780, height: 500 },
+    application_focused_object_ref: 'receiver-42', system_focused_object_ref: 'receiver-42',
+    ancestry: [{ object_ref: 'scroll-42', role: 'AXScrollArea' }, { object_ref: 'window-object-42', role: 'AXWindow' }],
+    owned_window_count: 1, eligible_receiver_count: 1, scope_complete: true, profile_eligible: true,
+    marked_range_stable_unmarked: true, observer_state: 'continuous', secure: false,
+    ax_document: {
+      before: { status: { status: 'no_value', code: -25212 }, observed_ms: observedMs + 5, timely: true },
+      after: { status: { status: 'unsupported', code: -25205 }, observed_ms: observedMs + 10, timely: true },
+    },
+    role: { status: 'value', value: 'AXTextArea' }, subrole: { status: 'value', value: '' },
+    enabled: { status: 'value', value: true }, focused: { status: 'value', value: true },
+    value_settable: { status: 'value', value: true },
+    marked_range_before: { receiver_object_ref: 'receiver-42', receiver_same_cf_as_actual_object_ref: true,
+      observed_ms: observedMs + 12, observation: { status: 'value', value: { location: 0, length: 0 } } },
+    marked_range_after: { receiver_object_ref: 'receiver-42', receiver_same_cf_as_actual_object_ref: true,
+      observed_ms: observedMs + 15, observation: { status: 'value', value: { location: 0, length: 0 } } },
+  };
+  const panel = {
+    owner_process: { ...scope.owner_process }, owner_window_id: scope.owner_window_id,
+    panel_process: { pid: 310_042, start_seconds: 1_700_000_001, start_micros: 123_456 },
+    panel_window_id: 'save-panel-99', panel_parent_window_id: scope.owner_window_id,
+    owner_sheet_window_ids: ['save-panel-99'], application_focused_window_id: 'save-panel-99',
+    system_focused_window_id: 'save-panel-99', census_complete: true, plain_text: true,
+  };
+  const identifier = stage === 'edit_receiver' ? null : `first-save-${stage}`;
+  const label = stage === 'edit_receiver' ? null : `First Save ${stage}`;
+  const targetRole = stage === 'edit_receiver' ? 'text_receiver'
+    : stage === 'open_save_panel' ? 'save_as_menu_item'
+      : stage === 'set_directory' ? 'save_panel_directory_field'
+        : stage === 'set_filename' ? 'save_panel_filename_field' : 'save_panel_save_button';
+  const axRole = stage === 'edit_receiver' ? 'AXTextArea'
+    : stage === 'open_save_panel' ? 'AXMenuItem'
+      : stage === 'commit_save' ? 'AXButton' : 'AXTextField';
+  const actionFrame = stage === 'edit_receiver'
+    ? receiver.receiver_frame : { x: 20, y: 20, width: 120, height: 24 };
+  const actionTarget = {
+    object_ref: stage === 'edit_receiver' ? receiver.actual_object_ref : `target-${stage}-${sequence}`,
+    parent_object_ref: stage === 'edit_receiver' ? 'scroll-42' : `parent-${stage}-${sequence}`,
+    containing_window_id: stage === 'set_directory' || stage === 'set_filename' || stage === 'commit_save'
+      ? panel.panel_window_id : scope.owner_window_id,
+    parent_role: stage === 'edit_receiver' ? 'AXScrollArea' : stage === 'open_save_panel' ? 'AXMenu' : 'AXSheet',
+    role: targetRole, identifier, label, frame: actionFrame,
+    parent_children: [{ object_ref: stage === 'edit_receiver' ? receiver.actual_object_ref : `target-${stage}-${sequence}`,
+      role: axRole, ...(identifier === null ? {} : { identifier }), ...(label === null ? {} : { label }), frame: actionFrame }],
+    target_child_index: 0, parent_census_complete: true, enabled: true, secure: false,
+    value_settable: stage === 'edit_receiver' || stage === 'set_directory' || stage === 'set_filename',
+    press_action: stage === 'open_save_panel' || stage === 'commit_save',
+  };
+  let fact: Record<string, unknown>;
+  switch (stage) {
+    case 'edit_receiver':
+      fact = { kind: 'untitled_receiver', receiver, plain_text: true };
+      break;
+    case 'open_save_panel':
+      fact = { kind: 'edited_receiver', receiver,
+        value_readback: { receiver_object_ref: receiver.actual_object_ref, receiver_same_cf_as_actual_object_ref: true,
+          value_sha256: scope.requested_content_sha256, value_byte_count: scope.requested_content_byte_count,
+          observed_ms: observedMs + 20 }, plain_text: true };
+      break;
+    case 'set_directory':
+      fact = { kind: 'save_panel', panel };
+      break;
+    case 'set_filename':
+      fact = { kind: 'directory_selected', panel, observed_directory_sha256: scope.target_directory_sha256, plain_text: true };
+      break;
+    case 'commit_save':
+      fact = { kind: 'target_selected', panel, observed_target_path_sha256: scope.target_path_sha256, plain_text: true };
+      break;
+  }
+  return {
+    scope, stage, read, target_ref: FIRST_SAVE_TARGET_REFS[stage],
+    document_format: { document_format: 'plain_text', format_menu_census_complete: true,
+      enabled_make_rich_text_item_count: 1, make_plain_text_item_count: 0 },
+    action_target: actionTarget, fact,
+  };
+}
+
+function firstSaveEngineGrant(proofValue: Record<string, unknown>, issuedMs: number): OwnedFirstSaveOneShotGrant {
+  const scope = proofValue['scope'] as OwnedFirstSaveScope;
+  const stage = proofValue['stage'] as OwnedFirstSaveStage;
+  const read = proofValue['read'] as Record<string, unknown>;
+  const sequence = read['source_sequence'] as number;
+  return {
+    scope, stage, grant_id: `engine-grant-${sequence}`, intent_id: `engine-intent-${sequence}`,
+    source_proof: proofValue as unknown as OwnedFirstSaveOneShotGrant['source_proof'],
+    issued_ms: issuedMs, expires_ms: Math.min(issuedMs + 1_000, read['valid_until_ms'] as number),
+  };
+}
+
+function firstSaveDeviceCompletion(authorization: OwnedFirstSaveDeviceAuthorization, nowMs: number) {
+  const grant = authorization.grant;
+  const value = grant.stage === 'edit_receiver' ? authorization.requested_contents
+    : grant.stage === 'set_directory' ? dirname(authorization.target_path)
+      : grant.stage === 'set_filename' ? authorization.target_path.slice(authorization.target_path.lastIndexOf('/') + 1)
+        : undefined;
+  const primitive = value === undefined
+    ? { type: 'ax_action', payload: { action: { kind: 'press' } } }
+    : { type: 'ax_action', payload: { action: { kind: 'set_value', value } } };
+  const intent = {
+    intent_id: grant.intent_id, attempt_id: grant.scope.attempt_id, task_id: grant.scope.root_task_id,
+    task_revision: grant.scope.task_revision, root_epoch: grant.scope.root_epoch,
+    session_epoch: grant.scope.session_epoch, execution_domain: 'foreground_native',
+    permit: { id: 'first-save-permit', generation: 1 },
+    surface: { id: 'main', epoch: grant.scope.session_epoch },
+    target_ref: grant.source_proof.target_ref, binding_fingerprint: null,
+    binding_proof: null, owned_document_proof: null, coordinate_space: 'display_points',
+    dependencies: { binding: 1 }, evidence_id: grant.source_proof.read.snapshot_id,
+    latest_start_ms: grant.issued_ms + 50, duration_ms: 100,
+    steps: [{ offset_ms: 0, primitive }],
+  };
+  const submittedAt = grant.issued_ms + 10;
+  const receipt = {
+    intent_id: grant.intent_id, attempt_id: grant.scope.attempt_id, session_epoch: grant.scope.session_epoch,
+    status: 'completed', reason_code: null, reason: 'atomic input returned; effect not verified', release_status: 'not_needed',
+    submitted: [{ kind: 'native', at_ms: submittedAt, primitive, cleanup: false }],
+    input_end_ms: submittedAt + 10, command_end_ms: submittedAt + 70, at_ms: submittedAt + 20,
+  };
+  return { intent, receipt, nowMs: Math.max(nowMs, receipt.at_ms) };
+}
+
+function firstSaveTestDeviceAuthorization(
+  grant: OwnedFirstSaveOneShotGrant,
+  registration: OwnedDocumentUntitledSourceBootstrap,
+  targetPath: string,
+): OwnedFirstSaveDeviceAuthorization {
+  return {
+    grant,
+    registration,
+    target_path: targetPath,
+    ...(grant.stage === 'edit_receiver' ? { requested_contents: FIRST_SAVE_CONTENT } : {}),
+  };
+}
+
+function authorizeTestFirstSaveIntent(
+  flow: OwnedFirstSaveAuthorization,
+  grant: OwnedFirstSaveOneShotGrant,
+  intent: Record<string, unknown>,
+  nowMs: number,
+): OwnedFirstSaveDeviceAuthorization {
+  flow.authorizeExecutionRequest({ grant, intent, acked_stop_seq: 0 }, nowMs, FIRST_SAVE_CLOCK);
+  return flow.deviceAuthorization();
+}
+
+async function promotedFirstSaveFixture(
+  t: { after(callback: () => void): void },
+  outputDirectoryMode?: number,
+  configureChild?: (child: FixtureChild) => void,
+): Promise<{ f: ReturnType<typeof runnerFixture>; child: FixtureChild; outputDirectory: string;
+  targetPath: string; registration: OwnedDocumentRegistration }> {
+  const taskId = 'TEXTEDIT-01' as const;
+  const outputDirectory = outputDirectoryFixture(t);
+  if (outputDirectoryMode !== undefined) chmodSync(outputDirectory, outputDirectoryMode);
+  const f = runnerFixture(t, configureChild, undefined, {
+    frozenTaskId: taskId, frozenTaskCatalog: frozenCatalogForUntitled(taskId, outputDirectory),
+  });
+  const untitled = await f.runner.launchFrozenUntitled!();
+  const child = f.children[0]!;
+  const bootstrap = JSON.parse(encodeOwnedDocumentUntitledSourceBootstrap(untitled).subarray(4).toString('utf8')) as OwnedDocumentUntitledSourceBootstrap;
+  const targetPath = join(realpathSync(outputDirectory), bootstrap.document_name);
+  const scope = firstSaveScope(child, taskId, bootstrap.registration_id, realpathSync(outputDirectory), targetPath);
+  const stages: OwnedFirstSaveStage[] = [
+    'edit_receiver', 'open_save_panel', 'set_directory', 'set_filename', 'commit_save',
+  ];
+  let flow: OwnedFirstSaveAuthorization | null = null;
+  let previous: OwnedFirstSaveCompletedReceipt | null = null;
+  for (let index = 0; index < stages.length; index += 1) {
+    const observed = previous ? previous.input_end_ms + 1 : 1_000;
+    const proof = firstSaveSourceProof(scope, stages[index]!, index + 1, observed);
+    const issued = previous ? Math.max(observed + 30, previous.receipt_at_ms + 1) : 1_030;
+    if (flow === null) {
+      flow = untitled.beginFirstSave(FIRST_SAVE_CONTEXT, firstSaveEngineGrant(proof, issued), issued, FIRST_SAVE_CLOCK);
+    } else {
+      flow.adoptNextGrant(firstSaveEngineGrant(proof, issued), issued, FIRST_SAVE_CLOCK);
+    }
+    const grant = flow.currentGrant();
+    const authorization = firstSaveTestDeviceAuthorization(grant, bootstrap, targetPath);
+    const completion = firstSaveDeviceCompletion(authorization, issued + 5);
+    authorizeTestFirstSaveIntent(flow, grant, completion.intent, completion.nowMs);
+    previous = flow.acceptCompleted(completion.intent.intent_id, completion.receipt, completion.nowMs, FIRST_SAVE_CLOCK);
+  }
+
+  writeFileSync(targetPath, FIRST_SAVE_CONTENT, { mode: 0o600 });
+  chmodSync(targetPath, 0o600);
+  const savedObserved = Math.max(2_000, previous!.receipt_at_ms + 1);
+  const savedProof: OwnedFirstSavePromotionChallenge['saved_document_proof'] = {
+    scope, source_session_id: 'source-session-first-save-test', session_epoch: scope.session_epoch,
+    snapshot_id: 'saved-document-snapshot', clock_domain: FIRST_SAVE_CLOCK,
+    identity_boundary: { ...FIRST_SAVE_BOUNDARY }, source_sequence: 6,
+    observed_ms: savedObserved, valid_until_ms: savedObserved + 5_000,
+    owner_process: { ...scope.owner_process }, owner_window_id: scope.owner_window_id,
+    document_format: { document_format: 'plain_text', format_menu_census_complete: true,
+      enabled_make_rich_text_item_count: 1, make_plain_text_item_count: 0 },
+    no_active_save_panel: true, receiver_object_ref: 'receiver-42',
+    ax_document_path_sha256_before: scope.target_path_sha256,
+    ax_document_path_sha256_after: scope.target_path_sha256,
+    ax_document_read_before_ms: savedObserved + 5, ax_document_read_after_ms: savedObserved + 10,
+    value_sha256: scope.requested_content_sha256, value_byte_count: scope.requested_content_byte_count,
+    value_observed_ms: savedObserved + 7, application_focused_object_ref: 'receiver-42',
+    system_focused_object_ref: 'receiver-42', scope_complete: true, observer_state: 'continuous', secure: false,
+  };
+  const chain = flow!.receiptChain();
+  const challenge: OwnedFirstSavePromotionChallenge = {
+    scope, challenge_id: 'first-save-lifecycle-test',
+    receipt_chain_sha256: ownedFirstSaveReceiptChainSha256(chain), receipt_chain: chain,
+    saved_document_proof: savedProof, issued_ms: savedObserved + 20, expires_ms: savedObserved + 4_000,
+  };
+  const promoted = flow!.promote(challenge, savedObserved + 30, FIRST_SAVE_CLOCK, Date.now());
+  t.after(async () => { await f.runner.stopAll(); });
+  return { f, child, outputDirectory, targetPath, registration: promoted.registration };
+}
+
+test('Main-only owned document filename allowlist is closed over the legacy and 20 frozen leaves', async (t) => {
+  assert.deepEqual(OWNED_DOCUMENT_FILE_NAMES, [
+    'document.txt',
+    ...Array.from({ length: 20 }, (_, index) => `cu-mvp-textedit-${String(index + 1).padStart(2, '0')}.txt`),
+  ]);
+  for (const documentName of OWNED_DOCUMENT_FILE_NAMES) {
+    assert.equal(isAllowedOwnedDocumentFileName(documentName), true);
+    const text = `private content for ${documentName}\n`;
+    const f = runnerFixture(t, undefined, undefined, { documentName });
+    const registration = await f.runner.launch(text);
+    assert.equal(ownedDocumentDirectoryPolicy(registration), undefined,
+      'ordinary private registration does not acquire catalog policy from its filename');
+    const child = f.children[0]!;
+    assert.equal(child.documentPath.endsWith(`/${documentName}`), true);
+    assert.deepEqual(readdirSync(dirname(child.documentPath)), [documentName]);
+    assert.equal(readFileSync(child.documentPath, 'utf8'), text);
+    const frame = encodeOwnedDocumentSourceBootstrap(registration);
+    const record = JSON.parse(frame.subarray(4).toString('utf8')) as Record<string, unknown>;
+    assert.equal(Object.hasOwn(record, 'document_path'), true);
+    assert.equal(record['document_path'], child.documentPath);
+    assert.equal(Object.hasOwn(record, 'document_sha256'), true);
+    assert.equal(record['document_sha256'], createHash('sha256').update(text, 'utf8').digest('hex'));
+    assert.throws(() => encodeOwnedDocumentSourceBootstrapRecord({
+      ...record as unknown as OwnedDocumentSourceBootstrap,
+      document_path: `${dirname(child.documentPath)}/not-a-frozen-leaf.txt`,
+    }), /bootstrap facts are invalid/);
+    assert.equal(await registration.stop(), 'stopped');
+    assert.deepEqual(readdirSync(f.tempBase), []);
+  }
+});
+
+test('frozen TextEdit launch derives the existing-file bytes and never accepts caller goal text', async (t) => {
+  for (let task = 11; task <= 20; task += 1) {
+    const frozenTaskId = `TEXTEDIT-${String(task).padStart(2, '0')}` as FrozenTextEditTaskId;
+    const f = runnerFixture(t, undefined, undefined, { frozenTaskId });
+    await assert.rejects(f.runner.launch('target contents must be written by TextEdit'), /caller-supplied/);
+    assert.equal(f.children.length, 0);
+    assert.deepEqual(readdirSync(f.tempBase), []);
+
+    const registration = await f.runner.launchFrozenExistingFile();
+    const child = f.children[0]!;
+    assert.equal(child.documentPath.endsWith(`/cu-mvp-textedit-${String(task).padStart(2, '0')}.txt`), true);
+    assert.equal(readFileSync(child.documentPath, 'utf8'), `Disposable initial fixture content for ${frozenTaskId}.\n`);
+    assert.equal(await registration.stop(), 'stopped');
+    assert.deepEqual(readdirSync(f.tempBase), []);
+  }
+});
+
+test('frozen absent-file tasks fail before filesystem or helper work until untitled first-save launch exists', async (t) => {
+  for (let task = 1; task <= 10; task += 1) {
+    const frozenTaskId = `TEXTEDIT-${String(task).padStart(2, '0')}` as FrozenTextEditTaskId;
+    const f = runnerFixture(t, undefined, undefined, { frozenTaskId });
+    await assert.rejects(f.runner.launchFrozenExistingFile(), /untitled first-save launch is unavailable/);
+    assert.equal(f.children.length, 0);
+    assert.deepEqual(readdirSync(f.tempBase), []);
+  }
+});
+
+test('frozen TEXTEDIT-01..10 launch without precreating the catalog destination or fabricating file identity', async (t) => {
+  for (let task = 1; task <= 10; task += 1) {
+    const frozenTaskId = `TEXTEDIT-${String(task).padStart(2, '0')}` as FrozenTextEditTaskId;
+    const outputDirectory = outputDirectoryFixture(t);
+    const canonicalOutputDirectory = realpathSync(outputDirectory);
+    const documentName = `cu-mvp-${frozenTaskId.toLowerCase()}.txt`;
+    const f = runnerFixture(t, undefined, undefined, {
+      frozenTaskId, frozenTaskCatalog: frozenCatalogForUntitled(frozenTaskId, outputDirectory),
+    });
+    await assert.rejects(f.runner.launch('caller text must not seed an untitled task'), /caller-supplied/);
+    await assert.rejects(f.runner.launchFrozenExistingFile(), /untitled first-save launch is unavailable/);
+    assert.equal(f.children.length, 0);
+
+    const launchUntitled = f.runner.launchFrozenUntitled;
+    assert.ok(launchUntitled);
+    const registration = await launchUntitled.call(f.runner);
+    const child = f.children[0]!;
+    assert.equal(child.launchCalls, 0);
+    assert.equal(child.launchUntitledCalls, 1);
+    assert.equal(child.documentPath, join(canonicalOutputDirectory, documentName));
+    assert.equal(lstatSync(outputDirectory).isDirectory(), true);
+    assert.throws(() => lstatSync(child.documentPath), { code: 'ENOENT' });
+
+    const frame = encodeOwnedDocumentUntitledSourceBootstrap(registration);
+    const record = JSON.parse(frame.subarray(4).toString('utf8')) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(record).sort(), [
+      'bundle_id', 'directory_dev', 'directory_ino', 'document_name', 'executable_path', 'issued_unix_ms',
+      'kind', 'output_directory', 'pid', 'registration_id', 'start_micros', 'start_seconds', 'target_file_absent',
+      'task_id', 'version',
+    ].sort());
+    assert.equal(record.kind, 'untitled_textedit_v1');
+    assert.equal(record.task_id, frozenTaskId);
+    assert.equal(record.output_directory, canonicalOutputDirectory);
+    assert.equal(record.document_name, documentName);
+    assert.equal(record.target_file_absent, true);
+    assert.equal(Object.hasOwn(record, 'document_path'), false);
+    assert.equal(Object.hasOwn(record, 'document_sha256'), false);
+    assert.equal(Object.hasOwn(record, 'document_ino'), false);
+    assert.throws(() => encodeOwnedDocumentUntitledBootstrapRecord({
+      ...record, task_id: 'TEXTEDIT-11',
+    } as unknown as OwnedDocumentUntitledSourceBootstrap), /bootstrap facts are invalid/);
+    assert.throws(() => encodeOwnedDocumentUntitledBootstrapRecord({
+      ...record, document_name: `cu-mvp-textedit-${task === 1 ? '02' : '01'}.txt`,
+    } as OwnedDocumentUntitledSourceBootstrap), /bootstrap facts are invalid/);
+    assert.throws(() => encodeOwnedDocumentUntitledBootstrapRecord({
+      ...record, document_ino: 1,
+    } as unknown as OwnedDocumentUntitledSourceBootstrap), /bootstrap facts are invalid/);
+    assert.throws(() => encodeOwnedDocumentSourceBootstrap(registration as unknown as OwnedDocumentRegistration), /invalid owned document registration/);
+    assert.equal(await registration.activateForObservation(), true);
+    assert.equal(await registration.stop(), 'stopped');
+    assert.throws(() => lstatSync(child.documentPath), { code: 'ENOENT' });
+  }
+});
+
+test('first-save grants are same-clock, ordered, actual-receipt-bound and promotion preserves the catalog file', async (t) => {
+  const taskId = 'TEXTEDIT-01' as const;
+  const outputDirectory = outputDirectoryFixture(t);
+  const priorTaskFile = join(outputDirectory, 'cu-mvp-textedit-02.txt');
+  writeFileSync(priorTaskFile, 'prior task bytes\n', { mode: 0o600 });
+  chmodSync(priorTaskFile, 0o600);
+  chmodSync(outputDirectory, 0o755);
+  const f = runnerFixture(t, undefined, undefined, {
+    frozenTaskId: taskId, frozenTaskCatalog: frozenCatalogForUntitled(taskId, outputDirectory),
+  });
+  const registration = await f.runner.launchFrozenUntitled!();
+  const child = f.children[0]!;
+  const bootstrap = JSON.parse(encodeOwnedDocumentUntitledSourceBootstrap(registration).subarray(4).toString('utf8')) as OwnedDocumentUntitledSourceBootstrap;
+  const deviceBootstrapFrame = encodeOwnedFirstSaveDeviceBootstrap(registration, FIRST_SAVE_CONTENT);
+  const deviceBootstrap = JSON.parse(deviceBootstrapFrame.subarray(4).toString('utf8')) as Record<string, unknown>;
+  deviceBootstrapFrame.fill(0);
+  assert.deepEqual(Object.keys(deviceBootstrap).sort(), ['registration', 'requested_contents']);
+  assert.deepEqual(deviceBootstrap['registration'], bootstrap);
+  assert.equal(deviceBootstrap['requested_contents'], FIRST_SAVE_CONTENT);
+  const targetPath = join(realpathSync(outputDirectory), bootstrap.document_name);
+  const scope = firstSaveScope(child, taskId, bootstrap.registration_id, realpathSync(outputDirectory), targetPath);
+  const firstProof = firstSaveSourceProof(scope, 'edit_receiver', 1, 1_000);
+  const firstGrant = firstSaveEngineGrant(firstProof, 1_030);
+  const flow = registration.beginFirstSave(FIRST_SAVE_CONTEXT, firstGrant, 1_030, FIRST_SAVE_CLOCK);
+  let previousSummary: OwnedFirstSaveCompletedReceipt | null = null;
+
+  for (let index = 0; index < 5; index += 1) {
+    if (index > 0) {
+      const sequence = index + 1;
+      const observed = previousSummary!.input_end_ms + 1;
+      const proof = firstSaveSourceProof(scope, [
+        'edit_receiver', 'open_save_panel', 'set_directory', 'set_filename', 'commit_save',
+      ][index] as OwnedFirstSaveStage, sequence, observed);
+      assert.ok(observed > previousSummary!.input_end_ms);
+      assert.ok(observed < previousSummary!.receipt_at_ms);
+      const issued = Math.max(observed + 30, previousSummary!.receipt_at_ms + 1);
+      const grant = flow.adoptNextGrant(firstSaveEngineGrant(proof, issued), issued, FIRST_SAVE_CLOCK);
+      assert.ok(grant.issued_ms > previousSummary!.receipt_at_ms);
+    }
+    const grant = flow.currentGrant();
+    const expectedAuthorization = firstSaveTestDeviceAuthorization(grant, bootstrap, targetPath);
+    const completion = firstSaveDeviceCompletion(expectedAuthorization, grant.issued_ms + 5);
+    assert.equal(completion.receipt.reason, 'atomic input returned; effect not verified');
+    assert.ok(completion.receipt.at_ms < completion.receipt.command_end_ms,
+      'the receipt records the actual input return before the authority-bound command end');
+    const deviceAuthorization = authorizeTestFirstSaveIntent(flow, grant, completion.intent, grant.issued_ms + 5);
+    assert.deepEqual(deviceAuthorization, expectedAuthorization);
+    assert.equal(deviceAuthorization.registration.registration_id, bootstrap.registration_id);
+    assert.equal(deviceAuthorization.target_path, targetPath);
+    if (index === 0) assert.equal(deviceAuthorization.requested_contents, FIRST_SAVE_CONTENT);
+    else assert.equal(Object.hasOwn(deviceAuthorization, 'requested_contents'), false);
+    const summary = flow.acceptCompleted(completion.intent.intent_id, completion.receipt, completion.nowMs, FIRST_SAVE_CLOCK);
+    assert.ok(summary.receipt_at_ms >= summary.input_end_ms);
+    assert.ok(summary.receipt_at_ms < summary.command_end_ms);
+    assert.equal(summary.stage, [
+      'edit_receiver', 'open_save_panel', 'set_directory', 'set_filename', 'commit_save',
+    ][index]);
+    previousSummary = summary;
+  }
+
+  const chain = flow.receiptChain();
+  assert.equal(chain.receipts.length, 5);
+  assert.equal(chain.receipts[4]!.predecessor_receipt_id, chain.receipts[3]!.intent_id);
+  writeFileSync(targetPath, FIRST_SAVE_CONTENT, { mode: 0o600 });
+  chmodSync(targetPath, 0o600);
+  const savedObserved = 2_000;
+  const savedProof: OwnedFirstSavePromotionChallenge['saved_document_proof'] = {
+    scope, source_session_id: 'source-session-first-save-test', session_epoch: scope.session_epoch,
+    snapshot_id: 'saved-document-snapshot', clock_domain: FIRST_SAVE_CLOCK,
+    identity_boundary: { ...FIRST_SAVE_BOUNDARY }, source_sequence: 6,
+    observed_ms: savedObserved, valid_until_ms: savedObserved + 5_000,
+    owner_process: { ...scope.owner_process }, owner_window_id: scope.owner_window_id,
+    document_format: { document_format: 'plain_text', format_menu_census_complete: true,
+      enabled_make_rich_text_item_count: 1, make_plain_text_item_count: 0 },
+    no_active_save_panel: true, receiver_object_ref: 'receiver-42',
+    ax_document_path_sha256_before: scope.target_path_sha256,
+    ax_document_path_sha256_after: scope.target_path_sha256,
+    ax_document_read_before_ms: savedObserved + 5, ax_document_read_after_ms: savedObserved + 10,
+    value_sha256: scope.requested_content_sha256, value_byte_count: scope.requested_content_byte_count,
+    value_observed_ms: savedObserved + 7, application_focused_object_ref: 'receiver-42',
+    system_focused_object_ref: 'receiver-42', scope_complete: true, observer_state: 'continuous', secure: false,
+  };
+  const validateSavedProof = (proof: typeof savedProof): void => validateOwnedFirstSaveSavedDocumentProof(
+    proof, scope, 'source-session-first-save-test', FIRST_SAVE_CLOCK, FIRST_SAVE_BOUNDARY,
+    5, savedObserved - 1, 'receiver-42', savedObserved + 30,
+  );
+  validateSavedProof(savedProof);
+  assert.throws(() => validateSavedProof({ ...savedProof, value_observed_ms: savedObserved + 4 }), /invalid or stale/);
+  assert.throws(() => validateSavedProof({ ...savedProof, value_observed_ms: savedObserved + 11 }), /invalid or stale/);
+  const challenge: OwnedFirstSavePromotionChallenge = {
+    scope, challenge_id: 'first-save-promotion-challenge',
+    receipt_chain_sha256: ownedFirstSaveReceiptChainSha256(chain), receipt_chain: chain,
+    saved_document_proof: savedProof, issued_ms: savedObserved + 20, expires_ms: savedObserved + 4_000,
+  };
+  const promoted = flow.promote(challenge, savedObserved + 30, FIRST_SAVE_CLOCK, Date.now());
+  assert.equal(ownedDocumentDirectoryPolicy(promoted.registration), 'frozen_catalog_output');
+  const completionRecord: OwnedFirstSavePromotionCompletion = promoted.completion;
+  assert.equal(completionRecord.scope.untitled_registration_id, bootstrap.registration_id);
+  assert.notEqual(completionRecord.registration.registration_id, bootstrap.registration_id);
+  assert.equal(completionRecord.registration.document_path, targetPath);
+  assert.equal(completionRecord.registration.document_sha256, scope.requested_content_sha256);
+  assert.equal(completionRecord.file_byte_count, Buffer.byteLength(FIRST_SAVE_CONTENT, 'utf8'));
+  const sourceRecord = JSON.parse(encodeOwnedDocumentSourceBootstrap(promoted.registration).subarray(4).toString('utf8')) as Record<string, unknown>;
+  assert.equal(sourceRecord['registration_id'], completionRecord.registration.registration_id);
+  assert.equal(sourceRecord['document_path'], targetPath);
+  assert.equal(readFileSync(targetPath, 'utf8'), FIRST_SAVE_CONTENT);
+  const registrationBeforeReopen = promoted.registration.captureSavedVersion(savedVersionExpectation(FIRST_SAVE_CONTENT));
+  const ticket = await registrationBeforeReopen.retainForRevisit();
+  assert.equal(child.stopCalls, 1);
+  const reopened = await ticket.reopen();
+  const reopenCommand = child.launchCommands[0]!;
+  const reopenedRecord = JSON.parse(encodeOwnedDocumentSourceBootstrap(reopened).subarray(4).toString('utf8')) as Record<string, unknown>;
+  assert.equal(reopenCommand['owned_document_directory_policy'], 'frozen_catalog_output');
+  assert.equal(reopenCommand['document_path'], targetPath);
+  assert.equal(reopenCommand['document_sha256'], completionRecord.registration.document_sha256);
+  assert.equal(reopenCommand['document_dev'], completionRecord.registration.document_dev);
+  assert.equal(reopenCommand['document_ino'], completionRecord.registration.document_ino);
+  assert.equal(reopenCommand['directory_dev'], completionRecord.registration.directory_dev);
+  assert.equal(reopenCommand['directory_ino'], completionRecord.registration.directory_ino);
+  assert.notEqual(reopenedRecord['registration_id'], completionRecord.registration.registration_id);
+  assert.equal(reopenedRecord['document_path'], targetPath);
+  assert.equal(reopenedRecord['document_sha256'], completionRecord.registration.document_sha256);
+  assert.notDeepEqual(
+    [reopenedRecord['pid'], reopenedRecord['start_seconds'], reopenedRecord['start_micros']],
+    [completionRecord.registration.pid, completionRecord.registration.start_seconds, completionRecord.registration.start_micros],
+  );
+  const lineage = encodeOwnedDocumentRevisitLineage(ticket, reopened);
+  assert.equal(lineage.directory_dev, completionRecord.registration.directory_dev);
+  assert.equal(lineage.directory_ino, completionRecord.registration.directory_ino);
+  assert.deepEqual(lineage.before_close, lineage.after_close);
+  assert.deepEqual(lineage.before_close, lineage.after_reopen);
+  assert.equal(lineage.before_close.dev, completionRecord.registration.document_dev);
+  assert.equal(lineage.before_close.ino, completionRecord.registration.document_ino);
+  assert.equal(lineage.before_close.sha256, completionRecord.registration.document_sha256);
+  assert.equal(lineage.before_close.size, Buffer.byteLength(FIRST_SAVE_CONTENT, 'utf8'));
+  assert.equal(lstatSync(outputDirectory).mode & 0o777, 0o755,
+    'catalog output keeps the owner-controlled no-group/world-write policy');
+  assert.equal(lstatSync(targetPath).mode & 0o777, 0o600);
+  assert.equal(await reopened.stop(), 'stopped');
+  assert.equal(readFileSync(targetPath, 'utf8'), FIRST_SAVE_CONTENT);
+  assert.equal(readFileSync(priorTaskFile, 'utf8'), 'prior task bytes\n');
+  assert.equal(await registration.stop(), 'unknown');
+});
+
+test('promoted catalog capture rejects changed bytes, replaced inodes, and unsafe file or directory permissions', async t => {
+  const faults = ['content', 'inode', 'file_mode', 'directory_mode'] as const;
+  for (const fault of faults) {
+    const fixture = await promotedFirstSaveFixture(t);
+    if (fault === 'content') {
+      writeFileSync(fixture.targetPath, 'different content\n', { mode: 0o600 });
+      chmodSync(fixture.targetPath, 0o600);
+    } else if (fault === 'inode') {
+      const replacement = `${fixture.targetPath}.replacement`;
+      writeFileSync(replacement, FIRST_SAVE_CONTENT, { mode: 0o600 });
+      chmodSync(replacement, 0o600);
+      renameSync(replacement, fixture.targetPath);
+    } else if (fault === 'file_mode') {
+      chmodSync(fixture.targetPath, 0o644);
+    } else {
+      chmodSync(fixture.outputDirectory, 0o775);
+    }
+    assert.throws(() => fixture.registration.captureSavedVersion(savedVersionExpectation(FIRST_SAVE_CONTENT)),
+      /saved_version_unavailable/, fault);
+    await fixture.f.runner.stopAll();
+  }
+});
+
+test('promoted catalog retention rechecks its pinned inode after TextEdit closes', async t => {
+  const fixture = await promotedFirstSaveFixture(t);
+  const saved = fixture.registration.captureSavedVersion(savedVersionExpectation(FIRST_SAVE_CONTENT));
+  fixture.child.onStop = () => {
+    const replacement = `${fixture.targetPath}.replacement`;
+    writeFileSync(replacement, FIRST_SAVE_CONTENT, { mode: 0o600 });
+    chmodSync(replacement, 0o600);
+    renameSync(replacement, fixture.targetPath);
+  };
+  await assert.rejects(saved.retainForRevisit(), /saved_version_changed/);
+  assert.equal(fixture.child.stopCalls, 1);
+  assert.equal(fixture.child.launchCalls, 0, 'a changed file is never reopened');
+  await fixture.f.runner.stopAll();
+});
+
+test('promoted catalog retention rejects an Unknown close and a reused TextEdit process birth', async t => {
+  const unknown = await promotedFirstSaveFixture(t, undefined, child => { child.firstStopStatus = 'unknown'; });
+  const unknownSaved = unknown.registration.captureSavedVersion(savedVersionExpectation(FIRST_SAVE_CONTENT));
+  await assert.rejects(unknownSaved.retainForRevisit(), /saved_version_changed/);
+  assert.equal(unknown.child.launchCalls, 0);
+  await unknown.f.runner.stopAll();
+
+  const reused = await promotedFirstSaveFixture(t);
+  const initial = JSON.parse(encodeOwnedDocumentSourceBootstrap(reused.registration).subarray(4).toString('utf8')) as Record<string, unknown>;
+  const saved = reused.registration.captureSavedVersion(savedVersionExpectation(FIRST_SAVE_CONTENT));
+  const ticket = await saved.retainForRevisit();
+  reused.child.receiptChanges = {
+    target_identity: {
+      pid: initial['pid'], parent_pid: 1, start_seconds: initial['start_seconds'],
+      start_microseconds: initial['start_micros'], executable_path: TEXTEDIT_EXEC,
+      parent_executable_path: '/sbin/launchd',
+    },
+  };
+  await assert.rejects(ticket.reopen(), /reopen_identity_reused/);
+  assert.equal(reused.child.launchCalls, 1);
+  await reused.f.runner.stopAll();
+});
+
+test('Main accepts the exact Core Completed reason and receipt-before-command-end timing, rejecting invalid fences', async (t) => {
+  const taskId = 'TEXTEDIT-01' as const;
+  const outputDirectory = outputDirectoryFixture(t);
+  const f = runnerFixture(t, undefined, undefined, {
+    frozenTaskId: taskId, frozenTaskCatalog: frozenCatalogForUntitled(taskId, outputDirectory),
+  });
+  const registration = await f.runner.launchFrozenUntitled!();
+  const bootstrap = JSON.parse(encodeOwnedDocumentUntitledSourceBootstrap(registration).subarray(4).toString('utf8')) as OwnedDocumentUntitledSourceBootstrap;
+  const child = f.children[0]!;
+  const targetPath = join(realpathSync(outputDirectory), bootstrap.document_name);
+  const scope = firstSaveScope(child, taskId, bootstrap.registration_id, realpathSync(outputDirectory), targetPath);
+  const grant = firstSaveEngineGrant(firstSaveSourceProof(scope, 'edit_receiver', 1, 18_000), 18_030);
+  const authorization = firstSaveTestDeviceAuthorization(grant, bootstrap, targetPath);
+  const completion = firstSaveDeviceCompletion(authorization, 18_035);
+  const summary = ownedFirstSaveCompletedReceiptFromDevice(grant, authorization, completion.intent,
+    completion.receipt, null, completion.nowMs);
+  assert.equal(summary.receipt_at_ms, completion.receipt.at_ms);
+  assert.ok(summary.receipt_at_ms >= summary.input_end_ms);
+  assert.ok(summary.receipt_at_ms < summary.command_end_ms);
+
+  const reject = (receipt: Record<string, unknown>): void => assert.throws(() =>
+    ownedFirstSaveCompletedReceiptFromDevice(grant, authorization, completion.intent, receipt,
+      null, completion.nowMs));
+  reject({ ...completion.receipt, at_ms: (completion.receipt.input_end_ms as number) - 1 });
+  reject({ ...completion.receipt, command_end_ms: completion.intent.latest_start_ms + completion.intent.duration_ms + 1 });
+  reject({ ...completion.receipt, reason: 'atomic input returned; effect pending' });
+  reject({ ...completion.receipt, reason_code: 'native_action_failed' });
+  assert.deepEqual(await f.runner.stopAll(), ['stopped']);
+});
+
+test('Unknown first-save receipt terminates the token and cannot issue a replacement grant', async (t) => {
+  const taskId = 'TEXTEDIT-01' as const;
+  const outputDirectory = outputDirectoryFixture(t);
+  const f = runnerFixture(t, undefined, undefined, {
+    frozenTaskId: taskId, frozenTaskCatalog: frozenCatalogForUntitled(taskId, outputDirectory),
+  });
+  const registration = await f.runner.launchFrozenUntitled!();
+  const bootstrap = JSON.parse(encodeOwnedDocumentUntitledSourceBootstrap(registration).subarray(4).toString('utf8')) as OwnedDocumentUntitledSourceBootstrap;
+  const child = f.children[0]!;
+  const scope = firstSaveScope(child, taskId, bootstrap.registration_id, realpathSync(outputDirectory), join(realpathSync(outputDirectory), bootstrap.document_name));
+  const grant = firstSaveEngineGrant(firstSaveSourceProof(scope, 'edit_receiver', 1, 10_000), 10_030);
+  const flow = registration.beginFirstSave(FIRST_SAVE_CONTEXT, grant, 10_030, FIRST_SAVE_CLOCK);
+  const targetPath = join(realpathSync(outputDirectory), bootstrap.document_name);
+  const expectedAuthorization = firstSaveTestDeviceAuthorization(grant, bootstrap, targetPath);
+  const badCompletion = firstSaveDeviceCompletion(expectedAuthorization, 10_035);
+  authorizeTestFirstSaveIntent(flow, grant, badCompletion.intent, 10_035);
+  assert.throws(() => flow.acceptCompleted(badCompletion.intent.intent_id,
+    { ...badCompletion.receipt, status: 'unknown' }, badCompletion.nowMs, FIRST_SAVE_CLOCK), /known single-action completion/);
+  assert.throws(() => flow.currentGrant(), /revoked or consumed/);
+  assert.throws(() => flow.adoptNextGrant(firstSaveEngineGrant(
+    firstSaveSourceProof(scope, 'open_save_panel', 2, 11_000), 11_030), 11_030, FIRST_SAVE_CLOCK), /revoked or consumed/);
+  assert.deepEqual(await f.runner.stopAll(), ['stopped']);
+});
+
+test('first-save Main admission rejects a changed Root tuple, clock domain, or frozen path scope', async (t) => {
+  const taskId = 'TEXTEDIT-01' as const;
+  const outputDirectory = outputDirectoryFixture(t);
+  const f = runnerFixture(t, undefined, undefined, {
+    frozenTaskId: taskId, frozenTaskCatalog: frozenCatalogForUntitled(taskId, outputDirectory),
+  });
+  const registration = await f.runner.launchFrozenUntitled!();
+  const bootstrap = JSON.parse(encodeOwnedDocumentUntitledSourceBootstrap(registration).subarray(4).toString('utf8')) as OwnedDocumentUntitledSourceBootstrap;
+  const child = f.children[0]!;
+  const scope = firstSaveScope(child, taskId, bootstrap.registration_id, realpathSync(outputDirectory), join(realpathSync(outputDirectory), bootstrap.document_name));
+  const proof = firstSaveSourceProof(scope, 'edit_receiver', 1, 15_000);
+  const grant = firstSaveEngineGrant(proof, 15_030);
+  assert.throws(() => registration.beginFirstSave({ ...FIRST_SAVE_CONTEXT, root_epoch: 2 }, grant, 15_030, FIRST_SAVE_CLOCK), /scope does not match/);
+  assert.throws(() => registration.beginFirstSave(FIRST_SAVE_CONTEXT, grant, 15_030, 'different-clock'), /scope does not match/);
+  const alteredScope = { ...scope, target_path_sha256: 'a'.repeat(64) };
+  const changedPath = { ...grant, scope: alteredScope,
+    source_proof: { ...grant.source_proof, scope: alteredScope } };
+  assert.throws(() => registration.beginFirstSave(FIRST_SAVE_CONTEXT, changedPath, 15_030, FIRST_SAVE_CLOCK), /scope does not match/);
+  assert.deepEqual(await f.runner.stopAll(), ['stopped']);
+});
+
+test('one untitled registration can issue only one first-save flow', async (t) => {
+  const taskId = 'TEXTEDIT-01' as const;
+  const outputDirectory = outputDirectoryFixture(t);
+  const f = runnerFixture(t, undefined, undefined, {
+    frozenTaskId: taskId, frozenTaskCatalog: frozenCatalogForUntitled(taskId, outputDirectory),
+  });
+  const registration = await f.runner.launchFrozenUntitled!();
+  const bootstrap = JSON.parse(encodeOwnedDocumentUntitledSourceBootstrap(registration).subarray(4).toString('utf8')) as OwnedDocumentUntitledSourceBootstrap;
+  const child = f.children[0]!;
+  const realDirectory = realpathSync(outputDirectory);
+  const scope = firstSaveScope(child, taskId, bootstrap.registration_id, realDirectory,
+    join(realDirectory, bootstrap.document_name));
+  const proof = firstSaveSourceProof(scope, 'edit_receiver', 1, 12_000);
+  const grant = firstSaveEngineGrant(proof, 12_030);
+  const flow = registration.beginFirstSave(FIRST_SAVE_CONTEXT, grant, 12_030, FIRST_SAVE_CLOCK);
+  const firstGrant = flow.currentGrant();
+
+  assert.throws(() => registration.beginFirstSave(FIRST_SAVE_CONTEXT, grant, 12_030, FIRST_SAVE_CLOCK),
+    /not eligible for first-save/);
+  assert.equal(flow.currentGrant().grant_id, firstGrant.grant_id);
+  assert.deepEqual(await f.runner.stopAll(), ['stopped']);
+});
+
+test('first-save next stage requires a Source read newer than input end and a grant newer than receipt', async (t) => {
+  const taskId = 'TEXTEDIT-01' as const;
+  const outputDirectory = outputDirectoryFixture(t);
+  const f = runnerFixture(t, undefined, undefined, {
+    frozenTaskId: taskId, frozenTaskCatalog: frozenCatalogForUntitled(taskId, outputDirectory),
+  });
+  const registration = await f.runner.launchFrozenUntitled!();
+  const bootstrap = JSON.parse(encodeOwnedDocumentUntitledSourceBootstrap(registration).subarray(4).toString('utf8')) as OwnedDocumentUntitledSourceBootstrap;
+  const child = f.children[0]!;
+  const scope = firstSaveScope(child, taskId, bootstrap.registration_id, realpathSync(outputDirectory), join(realpathSync(outputDirectory), bootstrap.document_name));
+  const firstProof = firstSaveSourceProof(scope, 'edit_receiver', 1, 20_000);
+  const firstGrant = firstSaveEngineGrant(firstProof, 20_030);
+  const flow = registration.beginFirstSave(FIRST_SAVE_CONTEXT, firstGrant, 20_030, FIRST_SAVE_CLOCK);
+  const targetPath = join(realpathSync(outputDirectory), bootstrap.document_name);
+  const first = firstSaveDeviceCompletion(firstSaveTestDeviceAuthorization(firstGrant, bootstrap, targetPath), 20_035);
+  authorizeTestFirstSaveIntent(flow, firstGrant, first.intent, 20_035);
+  const firstSummary = flow.acceptCompleted(first.intent.intent_id, first.receipt, first.nowMs, FIRST_SAVE_CLOCK);
+  const observedBetweenInputAndReceipt = firstSummary.input_end_ms + 1;
+  assert.ok(observedBetweenInputAndReceipt < firstSummary.receipt_at_ms);
+  const second = firstSaveSourceProof(scope, 'open_save_panel', 2, observedBetweenInputAndReceipt);
+  const nextGrantIssued = Math.max(observedBetweenInputAndReceipt + 30, firstSummary.receipt_at_ms + 1);
+  const secondGrant = flow.adoptNextGrant(firstSaveEngineGrant(second, nextGrantIssued), nextGrantIssued, FIRST_SAVE_CLOCK);
+  assert.ok(secondGrant.issued_ms > firstSummary.receipt_at_ms);
+  const secondCompletion = firstSaveDeviceCompletion(firstSaveTestDeviceAuthorization(secondGrant, bootstrap, targetPath), secondGrant.issued_ms + 5);
+  authorizeTestFirstSaveIntent(flow, secondGrant, secondCompletion.intent, secondGrant.issued_ms + 5);
+  const secondSummary = flow.acceptCompleted(secondCompletion.intent.intent_id, secondCompletion.receipt,
+    secondCompletion.nowMs, FIRST_SAVE_CLOCK);
+  const thirdReadBetweenFloors = secondSummary.input_end_ms + 1;
+  assert.ok(thirdReadBetweenFloors < secondSummary.receipt_at_ms);
+  const thirdProof = firstSaveSourceProof(scope, 'set_directory', 3, thirdReadBetweenFloors);
+  const thirdGrant = firstSaveEngineGrant(thirdProof, secondSummary.receipt_at_ms);
+  assert.throws(() => flow.adoptNextGrant(thirdGrant, secondSummary.receipt_at_ms + 1, FIRST_SAVE_CLOCK),
+    /prior input and receipt fences/);
+  assert.throws(() => flow.currentGrant(), /revoked or consumed/);
+  assert.deepEqual(await f.runner.stopAll(), ['stopped']);
+});
+
+test('untitled native receipt must prove process birth, no document URL, and exact absent target identity', async (t) => {
+  const frozenTaskId = 'TEXTEDIT-01' as const;
+  const processObservedAt = Date.now();
+  const malformedTargetIdentity = {
+    pid: 310_002, parent_pid: 2, start_seconds: Math.floor(processObservedAt / 1000),
+    start_microseconds: (processObservedAt % 1000) * 1000,
+    executable_path: TEXTEDIT_EXEC, parent_executable_path: '/sbin/launchd',
+  };
+  const staleTargetIdentity = {
+    ...malformedTargetIdentity, parent_pid: 1, start_seconds: 1_700_000_000, start_microseconds: 0,
+  };
+  for (const receiptChanges of [
+    { target_file_absent: false },
+    { no_document_url_supplied: false },
+    { directory_dev: 999 },
+    { directory_ino: 999 },
+    { target_parent_is_launchd: false },
+    { target_identity: malformedTargetIdentity },
+    { target_identity: staleTargetIdentity },
+    { document_sha256: 'a'.repeat(64) },
+  ]) {
+    const outputDirectory = outputDirectoryFixture(t);
+    const f = runnerFixture(t, (child) => { child.receiptChanges = receiptChanges; }, undefined, {
+      frozenTaskId, frozenTaskCatalog: frozenCatalogForUntitled(frozenTaskId, outputDirectory),
+    });
+    await assert.rejects(f.runner.launchFrozenUntitled!.call(f.runner), /unavailable or unresolved/);
+    const child = f.children[0]!;
+    assert.equal(child.launchUntitledCalls, 1);
+    assert.throws(() => lstatSync(join(realpathSync(outputDirectory), 'cu-mvp-textedit-01.txt')), { code: 'ENOENT' });
+    assert.deepEqual(await f.runner.stopAll(), ['unknown']);
+  }
+});
+
+test('untitled launch requires the verified exact TEXTEDIT-01..10 target and leaves later file creation untouched', async (t) => {
+  for (const fault of ['wrong_leaf', 'existing_target', 'missing_catalog', 'existing_file_task'] as const) {
+    const frozenTaskId = (fault === 'existing_file_task' ? 'TEXTEDIT-11' : 'TEXTEDIT-01') as FrozenTextEditTaskId;
+    const outputDirectory = outputDirectoryFixture(t);
+    const documentPath = join(outputDirectory, `cu-mvp-${frozenTaskId.toLowerCase()}.txt`);
+    if (fault === 'existing_target') writeFileSync(documentPath, 'preexisting', { mode: 0o600 });
+    const options: OwnedDocumentLaunchTestOptions = {
+      frozenTaskId,
+      ...(fault === 'missing_catalog' ? {} : { frozenTaskCatalog: frozenCatalogForUntitled(
+        frozenTaskId, outputDirectory, fault === 'wrong_leaf' ? 'cu-mvp-textedit-02.txt' : undefined,
+      ) }),
+    };
+    const f = runnerFixture(t, undefined, undefined, options);
+    const launch = f.runner.launchFrozenUntitled;
+    assert.ok(launch);
+    await assert.rejects(launch.call(f.runner), /verified frozen TextEdit|exact absent-file|already exists|directory is unavailable/);
+    assert.equal(f.children.length, 0);
+  }
+
+  const frozenTaskId = 'TEXTEDIT-01' as const;
+  const outputDirectory = outputDirectoryFixture(t);
+  const f = runnerFixture(t, undefined, undefined, {
+    frozenTaskId, frozenTaskCatalog: frozenCatalogForUntitled(frozenTaskId, outputDirectory),
+  });
+  const registration = await f.runner.launchFrozenUntitled!.call(f.runner);
+  const documentPath = join(outputDirectory, 'cu-mvp-textedit-01.txt');
+  writeFileSync(documentPath, 'saved by an external/native dialog\n', { mode: 0o600 });
+  assert.throws(() => encodeOwnedDocumentUntitledSourceBootstrap(registration), /no longer eligible/);
+  assert.equal(await registration.stop(), 'stopped');
+  assert.equal(readFileSync(documentPath, 'utf8'), 'saved by an external/native dialog\n');
+});
+
+test('rejects hostile filename and path options before creating a directory or starting the helper', async (t) => {
+  for (const documentName of [
+    '../document.txt', '/private/tmp/document.txt', 'cu-mvp-textedit-00.txt', 'cu-mvp-textedit-21.txt',
+    'cu-mvp-textedit-1.txt', 'CU-MVP-TEXTEDIT-01.txt', 'document.txt/..', 'other.txt', 'document.txt\0',
+  ]) {
+    const f = runnerFixture(t);
+    assert.throws(() => createOwnedDocumentLaunchRunnerForTesting(
+      (helperPath) => { const child = new FixtureChild(helperPath); f.children.push(child); return child; },
+      f.tempBase,
+      undefined,
+      { documentName: documentName as never },
+    ), /Main-approved profile name/);
+    assert.deepEqual(f.children, []);
+    assert.deepEqual(readdirSync(f.tempBase), []);
+  }
+  const f = runnerFixture(t);
+  assert.throws(() => createOwnedDocumentLaunchRunnerForTesting(
+    (helperPath) => new FixtureChild(helperPath), f.tempBase, undefined,
+    { documentName: 'document.txt', directory: '/private/tmp' } as never,
+  ), /launch options are invalid/);
+  assert.deepEqual(readdirSync(f.tempBase), []);
+});
+
+test('frozen Main launch options accept only closed profile IDs and reject caller-selected leaves', (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'cu-owned-document-options-test-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  for (const frozenTaskId of ['TEXTEDIT-00', 'TEXTEDIT-21', 'TEXTEDIT-1', 'LIST-01', '../TEXTEDIT-11']) {
+    assert.throws(() => createOwnedDocumentLaunchRunnerForTesting(
+      (helperPath) => new FixtureChild(helperPath), base, undefined,
+      { frozenTaskId } as never,
+    ), /frozen task identity is invalid/);
+  }
+  assert.throws(() => createOwnedDocumentLaunchRunnerForTesting(
+    (helperPath) => new FixtureChild(helperPath), base, undefined,
+    { frozenTaskId: 'TEXTEDIT-11', documentName: 'cu-mvp-textedit-12.txt' } as never,
+  ), /frozen task identity is invalid/);
+  assert.deepEqual(readdirSync(base), []);
+});
+
+test('refuses a symlinked temporary parent before creating a private run directory', async (t) => {
+  const f = runnerFixture(t);
+  const aliasRoot = mkdtempSync(join(tmpdir(), 'cu-owned-document-alias-test-'));
+  t.after(() => rmSync(aliasRoot, { recursive: true, force: true }));
+  const alias = join(aliasRoot, 'temporary-parent');
+  symlinkSync(f.tempBase, alias, 'dir');
+  const children: FixtureChild[] = [];
+  const runner = createOwnedDocumentLaunchRunnerForTesting((helperPath) => {
+    const child = new FixtureChild(helperPath);
+    children.push(child);
+    return child;
+  }, alias);
+  await assert.rejects(runner.launch('no user-selected directory\n'), /could not be created or safely cleaned up/);
+  assert.deepEqual(children, []);
+  assert.deepEqual(readdirSync(f.tempBase), []);
+  assert.deepEqual(await runner.stopAll(), []);
+});
+
+test('creation rejects a symlinked document leaf and retains uncertain cleanup', async (t) => {
+  let tempBase = '';
+  let external = '';
+  const f = runnerFixture(t, undefined, (fd, text) => {
+    writeFileSync(fd, text, 'utf8');
+    const [directoryName] = readdirSync(tempBase);
+    assert.ok(directoryName);
+    const document = join(tempBase, directoryName, 'cu-mvp-textedit-01.txt');
+    external = join(tempBase, 'external.txt');
+    writeFileSync(external, 'external file must survive', { mode: 0o600 });
+    unlinkSync(document);
+    symlinkSync(external, document);
+  }, { documentName: 'cu-mvp-textedit-01.txt' });
+  tempBase = f.tempBase;
+  await assert.rejects(f.runner.launch('requested bytes\n'), /could not be created or safely cleaned up/);
+  assert.equal(f.children.length, 0);
+  assert.equal(readFileSync(external, 'utf8'), 'external file must survive');
+  assert.deepEqual(await f.runner.stopAll(), ['unknown']);
+});
+
+test('creation rejects a hard-linked document leaf and does not unlink the external alias', async (t) => {
+  let tempBase = '';
+  let external = '';
+  const f = runnerFixture(t, undefined, (fd, text) => {
+    writeFileSync(fd, text, 'utf8');
+    const [directoryName] = readdirSync(tempBase);
+    assert.ok(directoryName);
+    const document = join(tempBase, directoryName, 'cu-mvp-textedit-02.txt');
+    external = join(tempBase, 'external-hardlink.txt');
+    linkSync(document, external);
+  }, { documentName: 'cu-mvp-textedit-02.txt' });
+  tempBase = f.tempBase;
+  await assert.rejects(f.runner.launch('requested bytes\n'), /could not be created or safely cleaned up/);
+  assert.equal(f.children.length, 0);
+  assert.equal(lstatSync(external).nlink, 2);
+  assert.equal(readFileSync(external, 'utf8'), 'requested bytes\n');
+  assert.deepEqual(await f.runner.stopAll(), ['unknown']);
+});
 
 test('creates exact private multiline Unicode document and cleans its same-inode edited file after confirmed stop', async (t) => {
   const f = runnerFixture(t, (child) => { child.firstStopStatus = 'still_running'; });
@@ -196,6 +1156,25 @@ test('creates exact private multiline Unicode document and cleans its same-inode
   assert.equal(child.closed, true);
   assert.deepEqual(await f.runner.stopAll(), []);
   assert.equal(readdirSync(f.tempBase).length, 0);
+});
+
+test('launch receipt must repeat the exact private file and parent inode identity', async (t) => {
+  for (const changes of [
+    { document_path: '/private/tmp/other/cu-mvp-textedit-03.txt' },
+    { document_dev: 999 },
+    { document_ino: 999 },
+    { directory_dev: 999 },
+    { directory_ino: 999 },
+  ]) {
+    const f = runnerFixture(t, (child) => { child.receiptChanges = changes; }, undefined,
+      { documentName: 'cu-mvp-textedit-03.txt' });
+    await assert.rejects(f.runner.launch('exact initial bytes\n'), /launch is unavailable or unresolved/);
+    const child = f.children[0]!;
+    assert.equal(readFileSync(child.documentPath, 'utf8'), 'exact initial bytes\n');
+    assert.deepEqual(readdirSync(dirname(child.documentPath)), ['cu-mvp-textedit-03.txt']);
+    assert.deepEqual(await f.runner.stopAll(), ['unknown']);
+    assert.equal(readFileSync(child.documentPath, 'utf8'), 'exact initial bytes\n');
+  }
 });
 
 test('encodes a bounded exact bootstrap only from the current opaque registration', async (t) => {
@@ -267,6 +1246,8 @@ test('retains one exact document for a one-use revisit ticket and issues a fresh
 
   await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, 5));
   const revisited = await ticket.reopen();
+  assert.equal(Object.hasOwn(child.launchCommands[1]!, 'owned_document_directory_policy'), false,
+    'standalone private-document reopen keeps the 0700-only default policy');
   const revisitedFrame = encodeOwnedDocumentSourceBootstrap(revisited);
   const revisitedRecord = JSON.parse(revisitedFrame.subarray(4).toString('utf8')) as Record<string, unknown>;
   const revisitedStat = lstatSync(child.documentPath);
@@ -548,6 +1529,14 @@ test('a write failure after open removes only the exact partial private inode', 
     throw new Error('simulated filesystem write failure');
   });
   await assert.rejects(f.runner.launch('requested full document'));
+  assert.equal(f.children.length, 0);
+  assert.deepEqual(readdirSync(f.tempBase), []);
+  assert.deepEqual(await f.runner.stopAll(), []);
+});
+
+test('creation rejects same-length bytes that differ from the Main-owned initial content', async (t) => {
+  const f = runnerFixture(t, undefined, (fd) => { writeFileSync(fd, 'modified initial\n'); });
+  await assert.rejects(f.runner.launch('expected initial\n'), /could not be created or safely cleaned up/);
   assert.equal(f.children.length, 0);
   assert.deepEqual(readdirSync(f.tempBase), []);
   assert.deepEqual(await f.runner.stopAll(), []);

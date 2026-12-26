@@ -21,6 +21,7 @@ use interaction_contracts::desktop::planning::Subgoal;
 use interaction_contracts::desktop::task::{ExpectedValue, RootState, ScopedCommitKind};
 use interaction_contracts::desktop::verification::TriState;
 
+use super::row_revisit::{frozen_list01_row_revisit_scope, row_revisit_page_label};
 use super::{Engine, EngineError, Output, Step};
 use crate::environment::read::focused_window_id;
 use crate::environment::state_core::EnvSnapshot;
@@ -242,7 +243,9 @@ impl Engine {
         // Registered: only current evidence is missing.
         if !(self.goal_evidence_usable()
             || self.owned_root_evidence_usable()
+            || self.owned_first_save_root_evidence_usable()
             || self.row_root_evidence_usable()
+            || self.row_revisit_root_evidence_usable()
             || self.activation_pending() && self.window_evidence_usable())
         {
             if self.run.as_ref().is_some_and(|run| run.wait.is_some()) {
@@ -265,6 +268,28 @@ impl Engine {
     pub(super) fn step_running(&mut self) -> Step {
         if self.run.is_none() {
             return Ok(false);
+        }
+        if self.owned_revisit.as_ref().is_some_and(|progress| {
+            matches!(
+                &progress.origin,
+                super::owned_revisit::OwnedRevisitOrigin::FirstSave(_)
+            )
+        }) {
+            // First-save Roots retain their immutable owned-document scope
+            // after the write Attempt settles. The dedicated revisit reducer
+            // consumes only the current registration-bound read proof here;
+            // it never returns to first-save planning or input dispatch.
+            return self.advance_owned_revisit();
+        }
+        if self
+            .tasks
+            .active()
+            .is_some_and(|active| active.row.allowed_owned_document_scope.is_some())
+        {
+            // First-save owns its pre-promotion transaction and the later
+            // read-only handoff. Once settled, the wider Root deliberately
+            // remains open for follow-up lifecycle work in a later phase.
+            return self.step_owned_first_save_root();
         }
         if self.mode != RunMode::Execute {
             return Ok(false);
@@ -316,6 +341,7 @@ impl Engine {
         if !self.goal_evidence_usable()
             && !self.owned_root_evidence_usable()
             && !self.row_root_evidence_usable()
+            && !self.row_revisit_root_evidence_usable()
         {
             if self.run.as_ref().is_some_and(|run| run.wait.is_some()) {
                 return Ok(false);
@@ -386,7 +412,7 @@ impl Engine {
         self.choose_next(verdict)
     }
 
-    /// Execute the one Host-frozen browser checkbox skill through the same
+    /// Execute the one Host-frozen browser control skill through the same
     /// Running root, DecisionBook, effect gate, and durable Attempt admission
     /// path used by a direct native plan step.
     fn step_headless_browser(&mut self) -> Step {
@@ -402,16 +428,22 @@ impl Engine {
         }
         let Some((profile, target, desired)) = self.run.as_ref().and_then(|run| {
             let profile = run.goal.browser_page_profile?;
-            let ExpectedValue::Bool { value } = &run.goal.desired else {
-                return None;
+            let desired = match (&run.goal.desired, profile.is_text_input()) {
+                (ExpectedValue::Bool { value }, false) => value.to_string(),
+                (ExpectedValue::Text { value }, true)
+                    if value.len() <= 2_048 && !value.contains('\0') =>
+                {
+                    value.clone()
+                }
+                _ => return None,
             };
-            Some((profile, run.goal.target.semantic_target.clone(), *value))
+            Some((profile, run.goal.target.semantic_target.clone(), desired))
         }) else {
-            self.fail_root("the browser goal has no frozen boolean page profile")?;
+            self.fail_root("the browser goal has no value matching its frozen page profile")?;
             return Ok(true);
         };
         let Some(subgoal) = self.next_subgoal() else {
-            self.fail_root("the browser plan ended before its checkbox goal was verified")?;
+            self.fail_root("the browser plan ended before its control goal was verified")?;
             return Ok(true);
         };
         if subgoal.skill != "ui.ensure_value"
@@ -420,30 +452,34 @@ impl Engine {
             || subgoal.select.is_some()
             || target.as_str() != profile.semantic_target()
         {
-            self.fail_root("the browser plan does not match its frozen checkbox target")?;
+            self.fail_root("the browser plan does not match its frozen control target")?;
             return Ok(true);
         }
         let Some(observation) = self.browser_execution_observation(profile) else {
             return self.await_source(
                 self.now_ms,
-                "the browser checkbox binding is no longer current",
+                "the browser control binding is no longer current",
                 true,
             );
         };
         let mut parameters = std::collections::BTreeMap::new();
         parameters.insert("desired".into(), desired.to_string());
         let candidate = Candidate {
-            candidate_id: CandidateId::new("browser-checkbox").expect("fixed candidate id"),
+            candidate_id: CandidateId::new("browser-control").expect("fixed candidate id"),
             skill: "ui.ensure_value".into(),
             semantic_target: Some(target),
             binding: Some(observation.binding_ref),
             parameters,
             effect_class: EffectClass::ReversibleEdit,
             precondition: Precondition::Executable,
-            description: format!(
-                "Set the fixed browser checkbox \"{}\" to {desired}",
-                profile.label()
-            ),
+            description: if profile.is_text_input() {
+                format!("Set the fixed browser text input \"{}\"", profile.label())
+            } else {
+                format!(
+                    "Set the fixed browser checkbox \"{}\" to {desired}",
+                    profile.label()
+                )
+            },
         };
         self.run_direct(candidate)
     }
@@ -862,6 +898,16 @@ impl Engine {
                 return Ok(true);
             }
         }
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.goal.allowed_modal_scope.is_some())
+        {
+            if let Some(subgoal) = self.next_subgoal() {
+                return self.decide_modal_step(&subgoal, &env);
+            }
+            return self.plan_exhausted(&verdict);
+        }
         if modal_in_front(&env) {
             return self.decide_layer(&env);
         }
@@ -869,6 +915,59 @@ impl Engine {
             return self.plan_exhausted(&verdict);
         };
         self.decide_step(&subgoal, &env)
+    }
+
+    /// MODAL is one Host-frozen typed transaction. It bypasses generic layer
+    /// controls and model selection; until the exact parent-bound Source
+    /// context exists, it can only request another observation.
+    fn decide_modal_step(&mut self, subgoal: &Subgoal, env: &EnvSnapshot) -> Step {
+        let (goal, pack, plan, profile, parent) = {
+            let Some(run) = self.run.as_ref() else {
+                return Ok(false);
+            };
+            let Some(active) = self.tasks.active() else {
+                return Ok(false);
+            };
+            (
+                run.goal.clone(),
+                run.pack.clone(),
+                active.row.plan.clone(),
+                active.row.frozen_profile.clone(),
+                self.cfg.native_window_scope.clone(),
+            )
+        };
+        let Some(candidate) = super::modal::handler_candidate(
+            &goal,
+            &pack,
+            profile.as_ref(),
+            plan.as_ref(),
+            Some(subgoal),
+            env,
+        ) else {
+            self.fail_root("the MODAL plan no longer matches its frozen operation")?;
+            return Ok(true);
+        };
+        let source_ready = parent.as_ref().is_some_and(|parent| {
+            super::modal::current_source_matches(
+                &env.snapshot,
+                goal.allowed_modal_scope
+                    .as_ref()
+                    .expect("MODAL goal was checked"),
+                &parent.window,
+            ) && env.snapshot.app.bundle_id == parent.app
+                && env.snapshot.app.pid == parent.pid
+        });
+        if !source_ready || candidate.precondition == Precondition::NeedsObservation {
+            return self.request_refresh(
+                self.now_ms,
+                "waiting for the exact focused parent-bound MODAL Source proof",
+            );
+        }
+        if candidate.precondition != Precondition::Executable {
+            self.fail_root("the MODAL handler candidate is not executable")?;
+            return Ok(true);
+        }
+        self.run_direct(candidate)
     }
 
     /// The first sub-goal whose dependencies are done and which is not.
@@ -1124,6 +1223,34 @@ impl Engine {
                 "row selection needs healthy fresh Source evidence".into(),
             );
         }
+        let revisit_scope = self
+            .tasks
+            .active()
+            .and_then(|active| frozen_list01_row_revisit_scope(active, &run.goal, &run.pack));
+        let bound_page = match revisit_scope.as_ref() {
+            Some(scope)
+                if self.state.row_revisit_usable(
+                    scope,
+                    self.now_ms,
+                    self.cfg.evidence_max_age_ms,
+                ) =>
+            {
+                env.snapshot
+                    .row_revisit
+                    .as_ref()
+                    .filter(|projection| {
+                        projection.current_page
+                            == interaction_contracts::desktop::row_revisit::RowRevisitPage::Home
+                    })
+                    .map(|projection| {
+                        row_revisit_page_label(scope, projection.current_page).to_owned()
+                    })
+            }
+            // Do not infer the frozen LIST-01 Home label from a generic page
+            // title when its exact same-read page pair is unavailable.
+            Some(_) => None,
+            None => env.page.clone(),
+        };
         let target = run.goal.target.clone();
         match self
             .bindings
@@ -1131,10 +1258,10 @@ impl Engine {
         {
             Ok(binding) => {
                 if let Some(run) = self.run.as_mut() {
-                    run.verification.visits.set_target_page(env.page.clone());
+                    run.verification.visits.set_target_page(bound_page.clone());
                     run.verification
                         .visits
-                        .note_bound(binding.observed_ms, env.page.as_deref());
+                        .note_bound(binding.observed_ms, bound_page.as_deref());
                 }
                 Resolution::Row(Box::new(binding))
             }
@@ -1441,7 +1568,7 @@ impl Engine {
         Ok(true)
     }
 
-    fn run_direct(
+    pub(super) fn run_direct(
         &mut self,
         candidate: interaction_contracts::desktop::decision::Candidate,
     ) -> Step {

@@ -56,6 +56,10 @@ fn identity_rejects_non_normalized_paths_and_foreign_process_shapes() {
         "/private/var/./document.txt",
         "/private/var/document.txt/",
         "/private/var/\n/document.txt",
+        "/private/var/other.txt",
+        "/private/var/cu-mvp-textedit-00.txt",
+        "/private/var/cu-mvp-textedit-21.txt",
+        "/private/var/cu-mvp-textedit-01.txt/../document.txt",
     ] {
         let mut registration: OwnedDocumentRegistration =
             serde_json::from_value(payload()).unwrap();
@@ -77,6 +81,17 @@ fn identity_rejects_non_normalized_paths_and_foreign_process_shapes() {
         changed[field] = value;
         let registration: OwnedDocumentRegistration = serde_json::from_value(changed).unwrap();
         assert!(registration.validate_identity().is_err());
+    }
+}
+
+#[test]
+fn identity_accepts_only_the_legacy_name_or_exact_frozen_textedit_names() {
+    let mut names = vec!["document.txt".to_owned()];
+    names.extend((1..=20).map(|index| format!("cu-mvp-textedit-{index:02}.txt")));
+    for name in names {
+        let mut registration: OwnedDocumentRegistration = serde_json::from_value(payload()).unwrap();
+        registration.document_path = format!("/private/var/folders/owned/{name}");
+        assert!(registration.validate_identity().is_ok(), "rejected allowed leaf {name}");
     }
 }
 

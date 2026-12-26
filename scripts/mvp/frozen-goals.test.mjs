@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fixtureTaskIds, textEditTaskIds } from './business-results.mjs';
+import { projectFixtureList02RowScope, projectFixtureList03RowScope, projectFixtureList04RowEditScope,
+  projectFixtureListRowScope, projectFixtureModalScope } from './frozen-fixture-scope.mjs';
 import { buildTaskProfileBundle, canonicalSha256, projectTaskRequestForModel, sha256, stableJson } from './task-profiles.mjs';
 import { buildFrozenGoalCatalog, frozenGoalSha256, writeFrozenGoalCatalog } from './frozen-goals.mjs';
 
@@ -72,9 +74,38 @@ test('goal-only catalog preserves all 120 identities and exposes only projected 
   assert.deepEqual(Object.keys(catalog.files).sort(), ['goal-catalog-manifest.json', 'task-goals.json']);
   for (const row of catalog.taskGoals.records) {
     assert.deepEqual(Object.keys(row).sort(), ['goal', 'seed', 'selector', 'suite', 'task_id']);
-    assert.deepEqual(Object.keys(row.goal).sort(), ['allowed_scope', 'objective']);
+    const isListRow = row.suite === 'fixture'
+      && (row.task_id === 'LIST-01' || row.task_id === 'LIST-02' || row.task_id === 'LIST-03');
+    const isListEdit = row.suite === 'fixture' && row.task_id === 'LIST-04';
+    const isModal = row.suite === 'fixture' && row.task_id.startsWith('MODAL-');
+    assert.deepEqual(Object.keys(row.goal).sort(), isListRow
+      ? ['allowed_row_scope', 'objective'] : isListEdit ? ['allowed_row_edit_scope', 'objective']
+        : isModal ? ['allowed_modal_scope', 'objective'] : ['allowed_scope', 'objective']);
     assert.match(row.selector, /^[a-f0-9]{64}$/);
     assert.doesNotMatch(JSON.stringify(row.goal), /initial_state|evaluator_truth|expected_|driver_answer|confirmation_id/);
+    if (row.task_id === 'LIST-03') {
+      assert.doesNotMatch(JSON.stringify(row.goal), /restore-view|ui\.scroll_to|dependencies|recovery_branches/,
+        'the canonical execution plan is verification policy, not model input');
+    }
+    if (isListRow) {
+      const request = bundle.onlineRequests.records.find(item => item.task_id === row.task_id && item.seed === row.seed);
+      const project = row.task_id === 'LIST-01' ? projectFixtureListRowScope
+        : row.task_id === 'LIST-02' ? projectFixtureList02RowScope : projectFixtureList03RowScope;
+      assert.deepEqual(row.goal.allowed_row_scope,
+        project(request.task_request.allowed_scope, row.task_id, row.seed));
+    }
+    if (isListEdit) {
+      const request = bundle.onlineRequests.records.find(item => item.task_id === row.task_id && item.seed === row.seed);
+      assert.deepEqual(row.goal.allowed_row_edit_scope,
+        projectFixtureList04RowEditScope(request.task_request.allowed_scope, row.task_id, row.seed));
+      assert.doesNotMatch(JSON.stringify(row.goal), /initial_state|evaluator_truth|row_identity_must_survive_reorder|record_[0-9]+/);
+    }
+    if (isModal) {
+      const request = bundle.onlineRequests.records.find(item => item.task_id === row.task_id && item.seed === row.seed);
+      assert.deepEqual(row.goal.allowed_modal_scope,
+        projectFixtureModalScope(request.task_request.allowed_scope, row.task_id, row.seed));
+      assert.doesNotMatch(JSON.stringify(row.goal), /initial_state|evaluator_truth|known_informational|background_input|modal_remains_open|modal_control/);
+    }
   }
   for (const row of catalog.taskGoals.records.filter(item => item.suite === 'fixture' && item.task_id.startsWith('SET-'))) {
     assert.deepEqual(Object.keys(row.goal.allowed_scope.targets[0]).sort(), row.task_id === 'SET-06'
@@ -122,6 +153,72 @@ test('goal export rejects profile-shaped extras and missing fixture group scope 
     requests.records[100].task_request.allowed_scope.task_directory = '/tmp/other';
   });
   assert.throws(() => buildFrom(bundle, arbitraryPath), /path-like field|unexpected shape/);
+
+  const mismatchedListProfile = rehashSource(bundle, requests => {
+    const record = requests.records.find(item => item.task_id === 'LIST-01' && item.seed === 2);
+    record.task_request.allowed_scope.targets[0].target = 'Quarterly review 03';
+  });
+  assert.throws(() => buildFrom(bundle, mismatchedListProfile), /locale and seed/);
+
+  const mismatchedList02Owner = rehashSource(bundle, requests => {
+    const record = requests.records.find(item => item.task_id === 'LIST-02' && item.seed === 1);
+    record.task_request.allowed_scope.targets[0].owner = 'Omar';
+  });
+  assert.throws(() => buildFrom(bundle, mismatchedList02Owner), /seed/);
+
+  const mismatchedList02Status = rehashSource(bundle, requests => {
+    const record = requests.records.find(item => item.task_id === 'LIST-02' && item.seed === 2);
+    record.task_request.allowed_scope.targets[0].status = 'Review';
+  });
+  assert.throws(() => buildFrom(bundle, mismatchedList02Status), /seed/);
+
+  const mismatchedList03Row = rehashSource(bundle, requests => {
+    const record = requests.records.find(item => item.task_id === 'LIST-03' && item.seed === 2);
+    record.task_request.allowed_scope.targets[0].target = record.task_request.allowed_scope.targets[0].list === '归档'
+      ? '已归档项目 103' : 'Archived item 103';
+  });
+  assert.throws(() => buildFrom(bundle, mismatchedList03Row), /locale and seed/);
+
+  const mismatchedList04Editor = rehashSource(bundle, requests => {
+    const record = requests.records.find(item => item.task_id === 'LIST-04' && item.seed === 3);
+    record.task_request.allowed_scope.targets[0].editor = 'Owner';
+  });
+  assert.throws(() => buildFrom(bundle, mismatchedList04Editor), /editor column differs/);
+
+  const mismatchedList04Desired = rehashSource(bundle, requests => {
+    const record = requests.records.find(item => item.task_id === 'LIST-04' && item.seed === 3);
+    record.task_request.allowed_scope.targets[0].desired = 'Open';
+  });
+  assert.throws(() => buildFrom(bundle, mismatchedList04Desired), /requested value differs/);
+
+  const mismatchedList04Locale = rehashSource(bundle, requests => {
+    const record = requests.records.find(item => item.task_id === 'LIST-04' && item.seed === 1);
+    Object.assign(record.task_request.allowed_scope.targets[0], {
+      list: '记录', target: '北区团队记录 01', editor: '状态', desired: '已审核',
+    });
+  });
+  assert.throws(() => buildFrom(bundle, mismatchedList04Locale), /locale/,
+    're-hashing a full locale substitution must not change the seed language assignment');
+
+  const privateList04Id = rehashSource(bundle, requests => {
+    const record = requests.records.find(item => item.task_id === 'LIST-04' && item.seed === 3);
+    record.task_request.allowed_scope.targets[0].record_id = 'record_03';
+  });
+  assert.throws(() => buildFrom(bundle, privateList04Id), /unexpected shape/);
+
+  const mismatchedModalLocale = rehashSource(bundle, requests => {
+    const record = requests.records.find(item => item.task_id === 'MODAL-01' && item.seed === 1);
+    Object.assign(record.task_request.allowed_scope.targets[0], {
+      modal: 'Session notice', control: 'Continue',
+    });
+  });
+  assert.throws(() => buildFrom(bundle, mismatchedModalLocale), /frozen language|frozen locale|modal label differs|control differs/);
+
+  const mismatchedModalChoice = rehashSource(bundle, requests => {
+    const record = requests.records.find(item => item.task_id === 'MODAL-02' && item.seed === 1);
+    record.task_request.allowed_scope.targets[0].desired = 'Work';
+  });
+  assert.throws(() => buildFrom(bundle, mismatchedModalChoice), /desired choice differs/);
 });
 
 test('goal export rejects noncanonical bytes and freeze/request mismatches', t => {

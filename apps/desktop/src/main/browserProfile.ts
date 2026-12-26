@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 export const FIXTURE_BACKGROUND_OPTION_PROFILE = { kind: 'fixture_background_option' } as const;
+export const FIXTURE_TEXT_INPUT_PROFILE = { kind: 'fixture_text_input' } as const;
 const FIXTURE_PARTS = ['fixtures', 'headless', 'readonly-page.html'] as const;
 const CHROME_PARTS = ['Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'] as const;
 const MAX_FIXTURE_BYTES = 1_048_576;
@@ -18,6 +19,11 @@ export interface BrowserProfileRuntimePaths {
 
 export interface FixtureBackgroundOptionSupervisorOptions {
   browserPageProfile: typeof FIXTURE_BACKGROUND_OPTION_PROFILE;
+  browserSource: { chromeExecutable: string; fixturePath: string };
+}
+
+export interface FixtureTextInputSupervisorOptions {
+  browserPageProfile: typeof FIXTURE_TEXT_INPUT_PROFILE;
   browserSource: { chromeExecutable: string; fixturePath: string };
 }
 
@@ -54,5 +60,16 @@ export function fixtureBackgroundOptionSupervisorOptions(
   return {
     browserPageProfile: FIXTURE_BACKGROUND_OPTION_PROFILE,
     browserSource: { chromeExecutable, fixturePath },
+  };
+}
+
+/** Resolves the same fixed local asset with authority limited to its text input. */
+export function fixtureTextInputSupervisorOptions(
+  runtime: Partial<BrowserProfileRuntimePaths> & Pick<BrowserProfileRuntimePaths, 'isPackaged' | 'resourcesPath' | 'moduleDirectory'>,
+): FixtureTextInputSupervisorOptions {
+  const options = fixtureBackgroundOptionSupervisorOptions(runtime);
+  return {
+    browserPageProfile: FIXTURE_TEXT_INPUT_PROFILE,
+    browserSource: options.browserSource,
   };
 }

@@ -7,6 +7,55 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
+#[test]
+fn clearing_refresh_override_preserves_immutable_native_read_scope() {
+    let scope = interaction_contracts::desktop::task::RowTableScope {
+        scroll_path: vec![
+            interaction_contracts::desktop::task::RowContainerScope {
+                role: interaction_contracts::desktop::task::RowContainerRole::AxScrollArea,
+                label: "Preferences content".into(),
+            },
+            interaction_contracts::desktop::task::RowContainerScope {
+                role: interaction_contracts::desktop::task::RowContainerRole::AxScrollArea,
+                label: "Saved views".into(),
+            },
+        ],
+        column_headers: vec!["Entry".into()],
+    };
+    let base = crate::config::NativeConfig {
+        helper_path: "/tmp/native-helper".into(),
+        bundle_id: "com.lingxi.computer-user.mvp-fixture".into(),
+        pid: Some(42),
+        assets_dir: "/tmp/native-assets".into(),
+        timeout_ms: 1_500,
+        mode: NativeCaptureMode::Watch,
+        text_policy: Some(crate::config::TextReadPolicy::RegisteredEditor {
+            window_id: "window-1".into(),
+        }),
+        table_scope: Some(scope.clone()),
+        row_popup_scope: None,
+        row_revisit_scope: None,
+        modal_scope: None,
+        modal_parent_window_id: None,
+        background_target: None,
+        owned_document_bootstrap: None,
+        owned_untitled_document_bootstrap: None,
+        owned_first_save_scope: None,
+    };
+
+    let after_clear = watch_config_with_scope(&base, &None);
+    assert_eq!(after_clear.table_scope, Some(scope.clone()));
+    let after_same_scope_refresh = watch_config_with_scope(&base, &Some(scope.clone()));
+    assert_eq!(after_same_scope_refresh.table_scope, Some(scope));
+
+    let mut unconfigured = base;
+    unconfigured.table_scope = None;
+    assert_eq!(
+        watch_config_with_scope(&unconfigured, &None).table_scope,
+        None
+    );
+}
+
 fn complete(
     conn: &mut Connection,
 ) -> (
@@ -49,6 +98,13 @@ fn explicit_refresh_replaces_an_active_watch_and_coalesces_a_burst() {
     let helper = directory.path().join("helper");
     let request_log = directory.path().join("watch-requests.jsonl");
     let request_log_path = request_log.display().to_string();
+    let scope = interaction_contracts::desktop::task::RowTableScope {
+        scroll_path: vec![interaction_contracts::desktop::task::RowContainerScope {
+            role: interaction_contracts::desktop::task::RowContainerRole::AxScrollArea,
+            label: "Archive".into(),
+        }],
+        column_headers: vec!["Name".into()],
+    };
     let frame = json!({
         "protocol_version":1, "kind":"frame", "stream_id":"WATCH_ID", "sequence":1,
         "received_uptime_ns":1_000_000, "received_unix_ms":clock.origin_unix_ms(),
@@ -101,12 +157,18 @@ exec /bin/sleep 10
             assets_dir: assets.clone(),
             timeout_ms: 1_500,
             mode: NativeCaptureMode::Watch,
-            table_scope: None,
+            table_scope: Some(scope.clone()),
+            row_popup_scope: None,
+            row_revisit_scope: None,
+            modal_scope: None,
+            modal_parent_window_id: None,
             background_target: None,
             text_policy: Some(crate::config::TextReadPolicy::RegisteredEditor {
                 window_id: "window-1".into(),
             }),
             owned_document_bootstrap: None,
+            owned_untitled_document_bootstrap: None,
+            owned_first_save_scope: None,
         })),
         // The fixture's capture timestamp is deliberately fixed at startup;
         // long-cadence source validation permits concurrent test scheduling.
@@ -207,13 +269,6 @@ exec /bin/sleep 10
         1
     );
 
-    let scope = interaction_contracts::desktop::task::RowTableScope {
-        scroll_path: vec![interaction_contracts::desktop::task::RowContainerScope {
-            role: interaction_contracts::desktop::task::RowContainerRole::AxScrollArea,
-            label: "Archive".into(),
-        }],
-        column_headers: vec!["Name".into()],
-    };
     let scoped_request = host
         .link
         .send(Message::SourceCommand(SourceCommand::RefreshNow {
@@ -261,9 +316,18 @@ exec /bin/sleep 10
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(requests.len(), 4);
-    assert!(
-        requests[3]["table_scope"].is_null(),
-        "a reconnect starts from the configured watch scope, not the old task scope"
+    assert_eq!(
+        requests[0]["table_scope"],
+        serde_json::to_value(&scope).unwrap()
+    );
+    assert_eq!(
+        requests[1]["table_scope"],
+        serde_json::to_value(&scope).unwrap()
+    );
+    assert_eq!(
+        requests[3]["table_scope"],
+        serde_json::to_value(&scope).unwrap(),
+        "a reconnect restores the immutable configured read scope"
     );
     assert!(
         !Command::new("/bin/kill")
@@ -323,9 +387,10 @@ exec /bin/sleep 10
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(requests.len(), 6);
-    assert!(
-        requests[5]["table_scope"].is_null(),
-        "None clears the prior scope"
+    assert_eq!(
+        requests[5]["table_scope"],
+        serde_json::to_value(&scope).unwrap(),
+        "RefreshNow(None) clears only the override, not the configured read policy"
     );
     assert!(
         !Command::new("/bin/kill")

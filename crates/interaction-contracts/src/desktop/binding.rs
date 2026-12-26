@@ -6,19 +6,43 @@ use sha2::{Digest, Sha256};
 
 use super::error::FailureCode;
 use super::ids::{AttemptId, BindingRef, ObjectRef, RequestId, SemanticTargetRef};
-use super::row::{RowSelectionObservation, RowSelector};
-use super::source::{
-    AxActionName, AxEnabledObservation, CompositionState, FocusContext, FocusRelation, LayerKind,
-    MenuAnchorContinuity, MenuContext, MenuOpenerAnchor, ObjectIdentityContinuity, Rect,
-    ScrollState, SourceBackgroundWindowContext, SourceWindowContext, StructureSnapshot,
-    TableViewport, TableViewportCell, TableViewportColumn, TableViewportRow, UiObject, UiValue,
-    WindowInfo, validate_menu_id,
+use super::modal::{
+    DeviceContextModalStage, DeviceContextModalV1, ModalBindingScope, MAX_MODAL_WITNESS_BYTES,
+    compile_modal_device_context, modal_control_semantic,
 };
-use super::task::RowTableScope;
+use super::modal_activation_binding::{
+    DeviceContextModalParentActivationV1, MAX_MODAL_PARENT_ACTIVATION_WITNESS_BYTES,
+    ModalParentActivationBindingEvidence, ModalParentActivationBindingScope,
+};
+use super::row::{RowSelectionObservation, RowSelector};
+use super::row_revisit::{
+    RowRevisitNavigationProof, RowRevisitPage, RowRevisitScope, RowRevisitSourceProjection,
+    RowRevisitTransition,
+};
+use super::source::{
+    AxActionName, AxEnabledObservation, CompositionState, FocusContext, FocusRelation,
+    KernelProcessIdentity, LayerKind, MenuAnchorContinuity, MenuContext, MenuDrawingWindow,
+    MenuOpenerAnchor, ObjectIdentityContinuity, Rect, ScrollState, SourceBackgroundWindowContext,
+    SourceWindowContext, StructureSnapshot, TableViewport, TableViewportCell, TableViewportColumn,
+    TableViewportRow, UiObject, UiValue, WindowInfo, fingerprint_matches_frame, validate_menu_id,
+};
+use super::task::{AllowedModalScope, ExpectedValue, RowTableScope, RowTargetSpec};
 
 pub const MAX_DEVICE_CONTEXT_ANCESTRY: usize = 32;
 pub const MAX_DEVICE_CONTEXT_SIBLINGS: usize = 256;
 pub const MAX_DEVICE_CONTEXT_WITNESS_BYTES: usize = 4096;
+/// A row-selection proof includes the complete bounded current viewport census.
+pub const MAX_ROW_SELECTION_WITNESS_BYTES: usize = 5 * 1024;
+/// The row-viewport route carries the entire current visible-row census. This
+/// larger, still-bounded limit is restricted to its dedicated wheel witness.
+pub const MAX_TABLE_VIEWPORT_SCROLL_WITNESS_BYTES: usize = 5 * 1024;
+/// The row-popup proof carries a complete local table census plus a small
+/// editor/menu projection, and has its own limit without widening generic witnesses.
+pub const MAX_ROW_POPUP_EDIT_WITNESS_BYTES: usize = 5 * 1024;
+/// LIST-01 carries only its fixed normal-window direct-child census. It keeps
+/// the existing generic witness limit; the ordinary 4096-byte ceiling is not
+/// widened for this route.
+pub const MAX_ROW_REVISIT_NAVIGATION_CHILDREN: usize = 64;
 pub const MAX_DEVICE_CONTEXT_AX_ACTIONS: usize = 64;
 
 fn canonical_background_ax_action_names(names: &[String]) -> Result<Vec<String>, String> {
@@ -73,6 +97,47 @@ pub enum BindingProofScope {
         visible_rows_complete: bool,
         columns_complete: bool,
     },
+    /// A local table census paired with one exact scroll-container binding.
+    /// This proof permits only the dedicated viewport-scroll route; it is
+    /// neither whole-tree input authority nor row-selection authority.
+    TableViewportScroll {
+        table_instance_ref: ObjectRef,
+        scroll_container_instance_ref: ObjectRef,
+        viewport_frame: Rect,
+        visible_rows_complete: bool,
+        columns_complete: bool,
+        target: RowTargetSpec,
+    },
+    /// A frozen LIST-04 row edit through one registered Status popup. This is
+    /// separate from generic menu selection and carries no live Source refs.
+    RowPopupEdit {
+        application: String,
+        profile_id: String,
+        target: RowTargetSpec,
+        value_column: String,
+        editor_semantic: SemanticTargetRef,
+        editor_label: String,
+        allowed_choices: Vec<String>,
+        desired_choice: String,
+        no_unrelated_rows: bool,
+        no_unrelated_controls: bool,
+    },
+    /// A fixed MODAL profile's immutable public sheet/control scope. The
+    /// current opener/menu stage is carried separately on `BindingProof`.
+    ModalV1 {
+        allowed_scope: AllowedModalScope,
+    },
+    /// The fixed inactive MODAL parent window, bound from a partial Source
+    /// projection solely for the WindowActivation transition.
+    ModalParentActivationV1 {
+        allowed_scope: AllowedModalScope,
+        parent_window_id: String,
+    },
+    /// A fixed LIST-01 page-navigation transition. This scope carries no row
+    /// identity from Source and is not a generic incomplete-snapshot binding.
+    RowRevisitNavigationV1 {
+        scope: RowRevisitNavigationBindingScope,
+    },
 }
 
 impl BindingProofScope {
@@ -102,8 +167,215 @@ impl BindingProofScope {
             Self::TableViewport { .. } => Err(
                 "table viewport scope requires distinct actual table/scroll refs, bounded geometry, and complete local rows and columns".into(),
             ),
+            Self::TableViewportScroll {
+                table_instance_ref,
+                scroll_container_instance_ref,
+                viewport_frame,
+                visible_rows_complete,
+                columns_complete,
+                target,
+            } if table_instance_ref != scroll_container_instance_ref
+                && viewport_frame.valid_bounded()
+                && *visible_rows_complete
+                && *columns_complete
+                && target.validate().is_ok() =>
+            {
+                Ok(())
+            }
+            Self::TableViewportScroll { .. } => Err(
+                "table viewport scroll scope requires a valid frozen row target, distinct actual table/scroll refs, bounded geometry, and complete local rows and columns".into(),
+            ),
+            Self::RowPopupEdit { .. } => validate_row_popup_edit_profile(self),
+            Self::ModalV1 { allowed_scope } => allowed_scope.validate(),
+            Self::ModalParentActivationV1 {
+                allowed_scope,
+                parent_window_id,
+            } => ModalParentActivationBindingScope {
+                allowed_scope: allowed_scope.clone(),
+                parent_window_id: parent_window_id.clone(),
+            }
+            .validate(),
+            Self::RowRevisitNavigationV1 { scope } => scope.validate(),
         }
     }
+}
+
+/// Immutable profile/row/transition authorization for one LIST-01 page-radio
+/// action. Attempt-specific Away completion stays in the Engine and Device
+/// authority ledgers; this scope never claims that the prior input completed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RowRevisitNavigationBindingScope {
+    #[schemars(length(min = 1, max = 64))]
+    pub profile_id: String,
+    pub target: RowTargetSpec,
+    pub transition: RowRevisitTransition,
+}
+
+impl RowRevisitNavigationBindingScope {
+    pub fn validate(&self) -> Result<(), String> {
+        let source_scope = match self.profile_id.as_str() {
+            "list01-saved-views-en-v1" => {
+                RowRevisitScope::list01_saved_views_en(self.target.clone())?
+            }
+            "list01-saved-views-zh-v1" => {
+                RowRevisitScope::list01_saved_views_zh(self.target.clone())?
+            }
+            _ => return Err("row revisit navigation profile is not registered".into()),
+        };
+        source_scope.validate()
+    }
+
+    /// Construct a static Device scope only from a same-read proof that was
+    /// already validated by `transition_for_current_page`.
+    pub fn from_navigation_proof(proof: &RowRevisitNavigationProof) -> Result<Self, String> {
+        let scope = Self {
+            profile_id: proof.profile_id.clone(),
+            target: proof.target.clone(),
+            transition: proof.transition,
+        };
+        scope.validate()?;
+        let source_scope = match scope.profile_id.as_str() {
+            "list01-saved-views-en-v1" => {
+                RowRevisitScope::list01_saved_views_en(scope.target.clone())?
+            }
+            "list01-saved-views-zh-v1" => {
+                RowRevisitScope::list01_saved_views_zh(scope.target.clone())?
+            }
+            _ => unreachable!("scope validation checked the registered profile"),
+        };
+        let (from, to, expected_target) = match scope.transition {
+            RowRevisitTransition::HomeToAway => (
+                RowRevisitPage::Home,
+                RowRevisitPage::Away,
+                &source_scope.revisit.away,
+            ),
+            RowRevisitTransition::AwayToHome => (
+                RowRevisitPage::Away,
+                RowRevisitPage::Home,
+                &source_scope.revisit.home,
+            ),
+        };
+        if proof.from_page != from
+            || proof.to_page != to
+            || proof.navigation_target != *expected_target
+            || !proof.navigation_frame.valid_bounded()
+            || proof.navigation_frame.width <= 0.0
+            || proof.navigation_frame.height <= 0.0
+        {
+            return Err("row revisit proof differs from its exact registered transition".into());
+        }
+        Ok(scope)
+    }
+
+    pub fn destination_semantic(&self) -> Result<&'static str, String> {
+        self.validate()?;
+        Ok(match (self.profile_id.as_str(), self.transition) {
+            ("list01-saved-views-en-v1", RowRevisitTransition::HomeToAway) => "page-overview",
+            ("list01-saved-views-en-v1", RowRevisitTransition::AwayToHome) => "page-settings",
+            ("list01-saved-views-zh-v1", RowRevisitTransition::HomeToAway) => {
+                "page-overview-zh"
+            }
+            ("list01-saved-views-zh-v1", RowRevisitTransition::AwayToHome) => {
+                "page-settings-zh"
+            }
+            _ => unreachable!("scope validation checked the registered profile"),
+        })
+    }
+}
+
+fn validate_row_popup_edit_profile(scope: &BindingProofScope) -> Result<(), String> {
+    let BindingProofScope::RowPopupEdit {
+        application,
+        profile_id,
+        target,
+        value_column,
+        editor_semantic,
+        editor_label,
+        allowed_choices,
+        desired_choice,
+        no_unrelated_rows,
+        no_unrelated_controls,
+    } = scope
+    else {
+        return Err("LIST-04 row popup edit scope is unsupported or incomplete".into());
+    };
+    if application.as_str() != "Interaction Fixture"
+        || !*no_unrelated_rows
+        || !*no_unrelated_controls
+        || target.validate().is_err()
+        || target.conditions.len() != 1
+        || target.table_scope.scroll_path.len() != 2
+    {
+        return Err("LIST-04 row popup edit scope is unsupported or incomplete".into());
+    }
+    let condition = &target.conditions[0];
+    let (list, headers, record_header, record_prefix, editor, desired, semantic, choices) =
+        match profile_id.as_str() {
+            "list04-record-status-en-v1" => (
+                "Records",
+                ["Record", "Status", "Updated"],
+                "Record",
+                "North team record ",
+                "Status",
+                "Reviewed",
+                "record-status-en",
+                ["Open", "Reviewed"],
+            ),
+            "list04-record-status-zh-v1" => (
+                "记录",
+                ["记录", "状态", "更新时间"],
+                "记录",
+                "北区团队记录 ",
+                "状态",
+                "已审核",
+                "record-status-zh",
+                ["未处理", "已审核"],
+            ),
+            _ => return Err("LIST-04 row popup profile id is not registered".into()),
+        };
+    let containers = &target.table_scope.scroll_path;
+    let ExpectedValue::Text { value: record } = &condition.value else {
+        return Err("LIST-04 row identity must be one exact public Record text".into());
+    };
+    let suffix = record.strip_prefix(record_prefix).unwrap_or("");
+    let expected_scroll_path = match profile_id.as_str() {
+        "list04-record-status-en-v1" => ["Preferences content", list],
+        "list04-record-status-zh-v1" => ["偏好设置内容", list],
+        _ => unreachable!("profile was matched above"),
+    };
+    if containers
+        .iter()
+        .any(|container| container.role.ax_role() != "AXScrollArea")
+        || containers
+            .iter()
+            .map(|container| container.label.as_str())
+            .ne(expected_scroll_path)
+        || target
+            .table_scope
+            .column_headers
+            .iter()
+            .map(String::as_str)
+            .ne(headers)
+        || condition.column_name != record_header
+        || !(matches!(suffix, "01" | "02" | "03" | "04" | "05"))
+        || value_column.as_str() != editor
+        || editor_semantic.as_str() != semantic
+        || editor_label.as_str() != editor
+        || allowed_choices
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+            != choices.as_slice()
+        || desired_choice.as_str() != desired
+        || !allowed_choices
+            .iter()
+            .any(|choice| choice == desired_choice)
+    {
+        return Err("LIST-04 row popup edit profile differs from its frozen locale or seed".into());
+    }
+    Ok(())
 }
 
 /// A value-only description for the Device to compare with its own live AX
@@ -160,6 +432,66 @@ pub enum DeviceContextWitness {
         target_ax_selected_settable: bool,
         hit_point: DeviceContextPoint,
     },
+    /// A value-only current table census which proves only that the frozen
+    /// target is not in this viewport and that the bound AXScrollArea is the
+    /// table's exact nearest scroll container. It has no selection or generic
+    /// input authority.
+    TableViewportScrollV1 {
+        app: Box<DeviceContextApp>,
+        window: Box<DeviceContextWindow>,
+        table: DeviceContextObject,
+        /// The exact active AXScrollArea that the scroll primitive targets.
+        target: Box<DeviceContextTarget>,
+        #[schemars(length(min = 1, max = 8))]
+        scroll_path: Vec<DeviceContextObject>,
+        viewport_frame: Rect,
+        table_scope: RowTableScope,
+        #[schemars(length(min = 1, max = 64))]
+        ordered_columns: Vec<DeviceContextTableColumn>,
+        #[schemars(length(min = 1, max = 32))]
+        selector_columns: Vec<DeviceContextRowSelectorColumn>,
+        #[schemars(length(min = 1, max = 256))]
+        visible_rows: Vec<DeviceContextVisibleRow>,
+    },
+    /// A complete local Record census plus the exact Status-cell popup. The
+    /// choice stage adds only the current menu/window facts; generic input
+    /// capability is intentionally not implied by this witness.
+    RowPopupEditV1 {
+        stage: Box<DeviceContextRowPopupStage>,
+        app: Box<DeviceContextApp>,
+        window: Box<DeviceContextWindow>,
+        table: DeviceContextObject,
+        #[schemars(length(min = 1, max = 8))]
+        scroll_path: Vec<DeviceContextObject>,
+        viewport_frame: Rect,
+        table_scope: RowTableScope,
+        #[schemars(length(min = 1, max = 64))]
+        ordered_columns: Vec<DeviceContextTableColumn>,
+        #[schemars(length(min = 1, max = 32))]
+        selector_columns: Vec<DeviceContextRowSelectorColumn>,
+        #[schemars(length(min = 1, max = 32))]
+        visible_rows: Vec<DeviceContextRowPopupRow>,
+        status_cell: DeviceContextRowPopupCell,
+        popup: Box<DeviceContextRowPopupControl>,
+    },
+    /// A bounded value-only census of every actual direct child of the fixed
+    /// LIST-01 AXWindow. This supports only one registered page-radio AXPress.
+    RowRevisitNavigationV1 {
+        transition: RowRevisitTransition,
+        app: Box<DeviceContextApp>,
+        window: Box<DeviceContextWindow>,
+        root: DeviceContextObject,
+        source: Box<SourceWindowContext>,
+        #[schemars(length(min = 2, max = 64))]
+        children: Vec<DeviceContextRowRevisitChild>,
+        #[schemars(range(max = 63))]
+        target_child_index: u8,
+    },
+    /// A scoped attached-sheet census and the single fixed modal control.
+    /// Generic whole-structure and generic menu capabilities remain closed.
+    ModalSheetV1 {
+        context: Box<DeviceContextModalV1>,
+    },
     /// A same-read, value-only normal-window root proof for one activation.
     /// It carries no Source object reference and proves no sibling closure,
     /// focused control, or general input authority.
@@ -168,6 +500,11 @@ pub enum DeviceContextWitness {
         window: Box<DeviceContextWindow>,
         root: DeviceContextObject,
         source: Box<SourceWindowContext>,
+    },
+    /// A minimal value-only inactive parent/sheet context. This is accepted
+    /// only by the dedicated MODAL parent WindowActivation proof.
+    ModalParentActivationV1 {
+        context: Box<DeviceContextModalParentActivationV1>,
     },
     /// A value-only background AX witness. Frames identify actual AX elements;
     /// this variant carries no global focus, hit point, or OS input authority.
@@ -287,6 +624,22 @@ impl DeviceContextFingerprint {
         self == &Self::from_instance(fingerprint)
     }
 
+    fn to_instance(&self) -> InstanceFingerprint {
+        InstanceFingerprint {
+            app: self.app.clone(),
+            app_pid: self.app_pid,
+            window_id: self.window_id.clone(),
+            ancestor_roles: self.ancestor_roles.clone(),
+            group: self.group.clone(),
+            role: self.role.clone(),
+            subrole: self.subrole.clone(),
+            label: self.label.clone(),
+            sibling_index: self.sibling_index,
+            frame: self.frame,
+            scroll_container: None,
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
         let bounded = |text: &str, limit: usize| {
             !text.is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
@@ -400,6 +753,85 @@ pub struct DeviceContextVisibleRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceContextRowPopupRow {
+    #[schemars(range(max = 4_294_967_295u32))]
+    pub ax_index: u32,
+    pub frame: Rect,
+    pub selected: bool,
+    #[schemars(length(min = 1, max = 32))]
+    pub selector_values: Vec<UiValue>,
+}
+
+/// One ordered actual direct child in a LIST-01 navigation witness. There are
+/// no AX object references in this value-only type. `enabled` and `selected`
+/// stay optional so unknown reads cannot be coerced into safe values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceContextRowRevisitChild {
+    pub object: DeviceContextObject,
+    pub secure: bool,
+    pub enabled: Option<bool>,
+    pub in_view: bool,
+    #[schemars(length(max = 256))]
+    pub group: Option<String>,
+    pub has_scroll: bool,
+    pub selected: Option<bool>,
+    pub press_action: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceContextRowPopupCell {
+    #[schemars(range(max = 4_294_967_295u32))]
+    pub row_ax_index: u32,
+    #[schemars(range(max = 63))]
+    pub column_ax_index: u8,
+    #[schemars(length(min = 1, max = 256))]
+    pub header: String,
+    pub frame: Rect,
+    pub value: UiValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceContextRowPopupControl {
+    pub fingerprint: DeviceContextFingerprint,
+    pub frame: Rect,
+    pub enabled: bool,
+    pub in_view: bool,
+    pub show_menu_action_available: bool,
+    #[schemars(length(min = 1, max = 256))]
+    pub nearest_scroll_container: String,
+    pub current_value: UiValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceContextRowPopupMenuItem {
+    pub fingerprint: DeviceContextFingerprint,
+    pub frame: Rect,
+    #[schemars(length(min = 1, max = 256))]
+    pub label: String,
+    pub direct_child: bool,
+    pub enabled: bool,
+    pub in_view: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeviceContextRowPopupStage {
+    Opener,
+    Choice {
+        menu_fingerprint: Box<DeviceContextFingerprint>,
+        menu_frame: Rect,
+        drawing_window: DeviceContextDrawingWindow,
+        #[schemars(length(min = 1, max = 16))]
+        items: Vec<DeviceContextRowPopupMenuItem>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DeviceContextMenuRelation {
     OpenerAnchor {
@@ -448,6 +880,17 @@ pub enum DeviceContextComposition {
     Unmarked,
 }
 
+struct BindingValidationContext<'a> {
+    scope: &'a BindingProofScope,
+    binding: &'a BindingRef,
+    fingerprint: &'a InstanceFingerprint,
+    display_frame: Rect,
+    menu_scope: Option<&'a MenuBindingScope>,
+    focus_scope: Option<&'a FocusedControlScope>,
+    row_popup_scope: Option<&'a RowPopupBindingScope>,
+    modal_scope: Option<&'a ModalBindingScope>,
+}
+
 impl DeviceContextWitness {
     pub fn supports_native_input(&self) -> bool {
         matches!(self, Self::WholeStructureV1 { .. })
@@ -478,12 +921,33 @@ impl DeviceContextWitness {
                     && focus.is_none()
             }
             Self::WindowRootV1 { .. } => self.validate().is_ok(),
+            Self::ModalParentActivationV1 { context } => {
+                context.validate_unbound().is_ok() && self.validate().is_ok()
+            }
             _ => false,
         }
     }
 
     pub fn supports_row_selection(&self) -> bool {
         matches!(self, Self::TableViewportV1 { .. }) && self.validate().is_ok()
+    }
+
+    /// Supports only the dedicated one-wheel row viewport search route. It is
+    /// deliberately not included in generic native input capability.
+    pub fn supports_row_viewport_scroll(&self) -> bool {
+        matches!(self, Self::TableViewportScrollV1 { .. }) && self.validate().is_ok()
+    }
+
+    /// Structural capability only. Exact authority additionally requires the
+    /// frozen modal scope and one dedicated stage on its BindingProof.
+    pub fn supports_modal(&self) -> bool {
+        matches!(self, Self::ModalSheetV1 { .. }) && self.validate().is_ok()
+    }
+
+    /// Structural capability for the dedicated fixed-profile LIST-01
+    /// navigation route. This is intentionally not generic native input.
+    pub fn supports_row_revisit_navigation(&self) -> bool {
+        matches!(self, Self::RowRevisitNavigationV1 { .. }) && self.validate().is_ok()
     }
 
     pub fn supports_background_ax_press(&self) -> bool {
@@ -514,6 +978,7 @@ impl DeviceContextWitness {
                     self,
                     Self::WholeStructureV1 { .. }
                         | Self::WindowRootV1 { .. }
+                        | Self::ModalParentActivationV1 { .. }
                         | Self::TableViewportV1 { .. }
                 ) && self.validate().is_ok()
             }
@@ -525,6 +990,7 @@ impl DeviceContextWitness {
                     self,
                     Self::WholeStructureV1 { .. }
                         | Self::WindowRootV1 { .. }
+                        | Self::ModalParentActivationV1 { .. }
                         | Self::TableViewportV1 { .. }
                 ) && self.validate().is_ok()
             }
@@ -532,14 +998,54 @@ impl DeviceContextWitness {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if matches!(self, Self::RowRevisitNavigationV1 { .. }) {
+            validate_row_revisit_navigation_witness(self)?;
+            let encoded = serde_json::to_vec(self)
+                .map_err(|_| "row revisit Device witness could not be canonicalized")?;
+            return if encoded.len() <= MAX_DEVICE_CONTEXT_WITNESS_BYTES {
+                Ok(())
+            } else {
+                Err("row revisit Device witness exceeds the 4096-byte bound".into())
+            };
+        }
         if matches!(self, Self::TableViewportV1 { .. }) {
             validate_table_viewport_witness(self)?;
             let encoded = serde_json::to_vec(self)
                 .map_err(|_| "Device context witness could not be canonicalized")?;
-            return if encoded.len() <= MAX_DEVICE_CONTEXT_WITNESS_BYTES {
+            return if encoded.len() <= MAX_ROW_SELECTION_WITNESS_BYTES {
                 Ok(())
             } else {
-                Err("Device context witness exceeds the 4096-byte bound".into())
+                Err("row selection witness exceeds the 5120-byte bound".into())
+            };
+        }
+        if matches!(self, Self::TableViewportScrollV1 { .. }) {
+            validate_table_viewport_scroll_witness(self)?;
+            let encoded = serde_json::to_vec(self)
+                .map_err(|_| "Device context witness could not be canonicalized")?;
+            return if encoded.len() <= MAX_TABLE_VIEWPORT_SCROLL_WITNESS_BYTES {
+                Ok(())
+            } else {
+                Err("row viewport scroll witness exceeds the 5120-byte bound".into())
+            };
+        }
+        if matches!(self, Self::RowPopupEditV1 { .. }) {
+            validate_row_popup_edit_witness(self)?;
+            let encoded = serde_json::to_vec(self)
+                .map_err(|_| "Device context witness could not be canonicalized")?;
+            return if encoded.len() <= MAX_ROW_POPUP_EDIT_WITNESS_BYTES {
+                Ok(())
+            } else {
+                Err("row popup edit witness exceeds the 5120-byte bound".into())
+            };
+        }
+        if let Self::ModalSheetV1 { context } = self {
+            context.validate_unbound()?;
+            let encoded = serde_json::to_vec(self)
+                .map_err(|_| "modal Device witness could not be canonicalized")?;
+            return if encoded.len() <= MAX_MODAL_WITNESS_BYTES {
+                Ok(())
+            } else {
+                Err("modal Device witness exceeds its 4096-byte bound".into())
             };
         }
         if matches!(self, Self::WindowRootV1 { .. }) {
@@ -550,6 +1056,16 @@ impl DeviceContextWitness {
                 Ok(())
             } else {
                 Err("Device context witness exceeds the 4096-byte bound".into())
+            };
+        }
+        if let Self::ModalParentActivationV1 { context } = self {
+            context.validate_unbound()?;
+            let encoded = serde_json::to_vec(self)
+                .map_err(|_| "modal parent activation witness could not be canonicalized")?;
+            return if encoded.len() <= MAX_MODAL_PARENT_ACTIVATION_WITNESS_BYTES {
+                Ok(())
+            } else {
+                Err("modal parent activation witness exceeds the 4096-byte bound".into())
             };
         }
         if matches!(self, Self::BackgroundAxV1 { .. }) {
@@ -737,12 +1253,18 @@ impl DeviceContextWitness {
 
     fn validate_binding(
         &self,
-        scope: &BindingProofScope,
-        fingerprint: &InstanceFingerprint,
-        display_frame: Rect,
-        menu_scope: Option<&MenuBindingScope>,
-        focus_scope: Option<&FocusedControlScope>,
+        context: BindingValidationContext<'_>,
     ) -> Result<(), String> {
+        let BindingValidationContext {
+            scope,
+            binding,
+            fingerprint,
+            display_frame,
+            menu_scope,
+            focus_scope,
+            row_popup_scope,
+            modal_scope,
+        } = context;
         self.validate()?;
         match (scope, self) {
             (
@@ -986,6 +1508,87 @@ impl DeviceContextWitness {
                 Ok(())
             }
             (
+                BindingProofScope::TableViewportScroll {
+                    table_instance_ref,
+                    scroll_container_instance_ref,
+                    viewport_frame,
+                    visible_rows_complete,
+                    columns_complete,
+                    target: row_target,
+                },
+                Self::TableViewportScrollV1 {
+                    app,
+                    window,
+                    table,
+                    target,
+                    scroll_path,
+                    viewport_frame: witness_viewport,
+                    table_scope,
+                    ordered_columns,
+                    selector_columns,
+                    ..
+                },
+            ) => {
+                let selectors_match_frozen_target = selector_columns.len()
+                    == row_target.conditions.len()
+                    && selector_columns.iter().zip(&row_target.conditions).all(
+                        |(selector, condition)| {
+                            selector.header == condition.column_name
+                                && selector.expected_value
+                                    == expected_row_ui_value(&condition.value)
+                                && ordered_columns.iter().any(|column| {
+                                    column.ax_index == selector.ax_index
+                                        && column.header == selector.header
+                                })
+                        },
+                    );
+                let witnessed_scroll_ancestors: Vec<_> = scroll_path
+                    .iter()
+                    .take(scroll_path.len().saturating_sub(1))
+                    .map(|node| node.role.as_str())
+                    .collect();
+                let source_scroll_ancestors: Vec<_> = fingerprint
+                    .ancestor_roles
+                    .iter()
+                    .filter(|role| role.as_str() == "AXScrollArea")
+                    .map(String::as_str)
+                    .collect();
+                if menu_scope.is_some()
+                    || focus_scope.is_some()
+                    || !*visible_rows_complete
+                    || !*columns_complete
+                    || table_instance_ref == scroll_container_instance_ref
+                    || witness_viewport != viewport_frame
+                    || table_scope != &row_target.table_scope
+                    || app.bundle_id != fingerprint.app
+                    || app.pid != fingerprint.app_pid
+                    || window.window_id != fingerprint.window_id
+                    || window.owner_bundle_id != fingerprint.app
+                    || !matches!(
+                        (window.kind, window.modal),
+                        (LayerKind::Window, false) | (LayerKind::Sheet, true)
+                    )
+                    || table.role != "AXTable"
+                    || target.object.role != "AXScrollArea"
+                    || target.object.subrole != fingerprint.subrole
+                    || target.object.label != fingerprint.label
+                    || target.group != fingerprint.group
+                    || target.object.frame != display_frame
+                    || round_frame(target.object.frame) != fingerprint.frame
+                    || target
+                        .scroll
+                        .as_ref()
+                        .is_none_or(|scroll| !scroll.valid() || scroll.vertical.is_none())
+                    || fingerprint.role != "AXScrollArea"
+                    || witnessed_scroll_ancestors != source_scroll_ancestors
+                    || scroll_path.last() != Some(&target.object)
+                    || !selectors_match_frozen_target
+                {
+                    return Err("table viewport scroll witness differs from its frozen target or exact container binding".into());
+                }
+                Ok(())
+            }
+            (
                 BindingProofScope::WindowRoot { .. },
                 Self::WindowRootV1 {
                     app,
@@ -1022,6 +1625,111 @@ impl DeviceContextWitness {
                     return Err(
                         "window-root witness differs from its exact root, scope or source context"
                             .into(),
+                    );
+                }
+                Ok(())
+            }
+            (
+                BindingProofScope::RowRevisitNavigationV1 { scope },
+                Self::RowRevisitNavigationV1 {
+                    transition,
+                    app,
+                    window,
+                    root,
+                    source,
+                    children,
+                    target_child_index,
+                },
+            ) => {
+                let target = children
+                    .get(usize::from(*target_child_index))
+                    .ok_or("row revisit destination index is outside its direct-child census")?;
+                let expected_label = match (scope.profile_id.as_str(), scope.transition) {
+                    ("list01-saved-views-en-v1", RowRevisitTransition::HomeToAway) => "Overview",
+                    ("list01-saved-views-en-v1", RowRevisitTransition::AwayToHome) => "Settings",
+                    ("list01-saved-views-zh-v1", RowRevisitTransition::HomeToAway) => "概览",
+                    ("list01-saved-views-zh-v1", RowRevisitTransition::AwayToHome) => "设置",
+                    _ => return Err("row revisit navigation scope is not registered".into()),
+                };
+                if *transition != scope.transition
+                    || menu_scope.is_some()
+                    || focus_scope.is_some()
+                    || row_popup_scope.is_some()
+                    || modal_scope.is_some()
+                    || binding.as_str() != scope.destination_semantic()?
+                    || app.bundle_id != fingerprint.app
+                    || app.pid != fingerprint.app_pid
+                    || window.window_id != fingerprint.window_id
+                    || window.owner_bundle_id != app.bundle_id
+                    || window.kind != LayerKind::Window
+                    || window.modal
+                    || root.role != "AXWindow"
+                    || root.subrole.as_deref() != Some("AXStandardWindow")
+                    || root.frame != window.frame
+                    || source.process.pid != app.pid
+                    || source.origin_window_id != window.window_id
+                    || source.origin_window_frame != window.frame
+                    || source.verified_source_sequence == 0
+                    || source.session_epoch == 0
+                    || fingerprint.role != "AXRadioButton"
+                    || fingerprint.label != normalize_label(expected_label)
+                    || fingerprint.group.is_some()
+                    || fingerprint.scroll_container.is_some()
+                    || fingerprint.ancestor_roles.as_slice() != ["AXWindow"]
+                    || fingerprint.sibling_index != u32::from(*target_child_index)
+                    || round_frame(display_frame) != fingerprint.frame
+                    || target.object.role != fingerprint.role
+                    || target.object.subrole != fingerprint.subrole
+                    || target.object.label != fingerprint.label
+                    || target.object.frame != display_frame
+                    || target.group.is_some()
+                    || target.has_scroll
+                    || target.secure
+                    || target.enabled != Some(true)
+                    || !target.in_view
+                    || target.selected != Some(false)
+                    || !target.press_action
+                {
+                    return Err(
+                        "LIST-01 binding differs from its exact current destination radio witness"
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+            (
+                BindingProofScope::ModalParentActivationV1 {
+                    allowed_scope,
+                    parent_window_id,
+                },
+                Self::ModalParentActivationV1 { context },
+            ) => {
+                let static_scope = ModalParentActivationBindingScope {
+                    allowed_scope: allowed_scope.clone(),
+                    parent_window_id: parent_window_id.clone(),
+                };
+                if menu_scope.is_some()
+                    || focus_scope.is_some()
+                    || row_popup_scope.is_some()
+                    || modal_scope.is_some()
+                    || context.validate(&static_scope).is_err()
+                    || context.app.bundle_id != fingerprint.app
+                    || context.app.pid != fingerprint.app_pid
+                    || context.parent.window_id != fingerprint.window_id
+                    || context.parent.frame != display_frame
+                    || context.parent.kind != LayerKind::Window
+                    || context.parent.modal
+                    || fingerprint.role != "AXWindow"
+                    || fingerprint.subrole.as_deref() != Some("AXStandardWindow")
+                    || !fingerprint.ancestor_roles.is_empty()
+                    || fingerprint.group.is_some()
+                    || !fingerprint.label.is_empty()
+                    || fingerprint.scroll_container.is_some()
+                    || fingerprint.sibling_index != 0
+                    || round_frame(display_frame) != fingerprint.frame
+                {
+                    return Err(
+                        "MODAL parent activation witness differs from its exact structural parent, scope or proof target".into(),
                     );
                 }
                 Ok(())
@@ -1079,6 +1787,26 @@ impl DeviceContextWitness {
                 }
                 Ok(())
             }
+            (
+                BindingProofScope::ModalV1 { allowed_scope },
+                Self::ModalSheetV1 { context },
+            ) => {
+                let dynamic = modal_scope.ok_or("MODAL witness requires its dedicated stage scope")?;
+                if menu_scope.is_some() || focus_scope.is_some() || row_popup_scope.is_some() {
+                    return Err("MODAL witness cannot be combined with generic menu, focus or row scopes".into());
+                }
+                if context.binding_target_matches(
+                    allowed_scope,
+                    dynamic,
+                    binding,
+                    fingerprint,
+                    display_frame,
+                )? {
+                    Ok(())
+                } else {
+                    Err("MODAL witness does not match its exact binding target".into())
+                }
+            }
             // The Source closure can be globally complete while an actual
             // local table viewport still has no Native comparator.
             (BindingProofScope::WholeStructure, Self::Unsupported { .. }) => Ok(()),
@@ -1088,6 +1816,156 @@ impl DeviceContextWitness {
             (BindingProofScope::WholeStructure, Self::TableViewportV1 { .. }) => {
                 Err("a local table row witness cannot be promoted to whole-structure input".into())
             }
+            (BindingProofScope::TableViewportScroll { .. }, _) => Err(
+                "table viewport scroll scope requires its dedicated TableViewportScrollV1 witness"
+                    .into(),
+            ),
+            (
+                BindingProofScope::RowPopupEdit {
+                    application,
+                    profile_id,
+                    target,
+                    value_column,
+                    editor_semantic,
+                    editor_label,
+                    allowed_choices,
+                    desired_choice,
+                    ..
+                },
+                Self::RowPopupEditV1 {
+                    stage,
+                    app,
+                    window,
+                    table_scope,
+                    ordered_columns,
+                    selector_columns,
+                    visible_rows,
+                    status_cell,
+                    popup,
+                    ..
+                },
+            ) => {
+                let dynamic = row_popup_scope
+                    .ok_or("LIST-04 witness requires a dedicated opener or choice scope")?;
+                dynamic.validate()?;
+                if menu_scope.is_some()
+                    || focus_scope.is_some()
+                    || application != "Interaction Fixture"
+                    || !matches!(
+                        profile_id.as_str(),
+                        "list04-record-status-en-v1" | "list04-record-status-zh-v1"
+                    )
+                    || binding.as_str() != editor_semantic.as_str()
+                    || table_scope != &target.table_scope
+                    || !selector_conditions_match(&target.conditions, selector_columns)
+                    || selector_columns.len() != target.conditions.len()
+                    || ordered_columns.len() != target.table_scope.column_headers.len()
+                    || !ordered_columns_match_scope(ordered_columns, &target.table_scope)
+                    || visible_rows.is_empty()
+                    || status_cell.header != *value_column
+                    || popup.fingerprint.label != normalize_label(editor_label)
+                    || popup.nearest_scroll_container
+                        != normalize_label(&target.table_scope.scroll_path[0].label)
+                    || popup.current_value != status_cell.value
+                    || !allowed_choices
+                        .iter()
+                        .any(|choice| status_cell.value == UiValue::Text(choice.clone()))
+                    || status_cell.value == UiValue::Text(desired_choice.clone())
+                    || app.bundle_id != "com.lingxi.computer-user.mvp-fixture"
+                    || window.owner_bundle_id != app.bundle_id
+                    || app.pid == 0
+                    || app.pid > i32::MAX as u32
+                {
+                    return Err(
+                        "LIST-04 witness differs from its exact frozen row-edit profile".into(),
+                    );
+                }
+                match (dynamic, stage.as_ref()) {
+                    (
+                        RowPopupBindingScope::Opener { anchor, .. },
+                        DeviceContextRowPopupStage::Opener,
+                    ) => {
+                        if !popup_fingerprint_matches(
+                            &anchor.popup_fingerprint,
+                            &popup.fingerprint,
+                            &popup.nearest_scroll_container,
+                        ) || anchor.popup_frame != popup.frame
+                            || anchor.popup_fingerprint.app != app.bundle_id
+                            || anchor.popup_fingerprint.app_pid != app.pid
+                            || anchor.popup_fingerprint.window_id != window.window_id
+                            || fingerprint != &anchor.popup_fingerprint
+                            || display_frame != popup.frame
+                        {
+                            return Err(
+                                "LIST-04 opener proof differs from its exact anchored popup".into(),
+                            );
+                        }
+                    }
+                    (
+                        RowPopupBindingScope::Item { context, .. },
+                        DeviceContextRowPopupStage::Choice {
+                            menu_fingerprint,
+                            menu_frame,
+                            drawing_window,
+                            items,
+                        },
+                    ) => {
+                        let menu_matches = context.menu_fingerprint
+                            == menu_fingerprint.to_instance()
+                            && context.menu_frame == *menu_frame
+                            && context.drawing_window.window_id == drawing_window.window_id
+                            && context.drawing_window.owner_pid == drawing_window.owner_pid
+                            && context.drawing_window.layer == drawing_window.layer
+                            && context.drawing_window.frame == drawing_window.frame;
+                        if !menu_matches
+                            || !popup_fingerprint_matches(
+                                &context.opener.popup_fingerprint,
+                                &popup.fingerprint,
+                                &popup.nearest_scroll_container,
+                            )
+                            || context.opener.popup_frame != popup.frame
+                            || !row_popup_choice_items_match(
+                                items,
+                                allowed_choices,
+                                desired_choice,
+                                fingerprint,
+                                display_frame,
+                            )
+                        {
+                            return Err("LIST-04 choice proof differs from the exact opener, menu, or finite choices".into());
+                        }
+                    }
+                    _ => {
+                        return Err("LIST-04 dynamic scope does not match its witness stage".into());
+                    }
+                }
+                Ok(())
+            }
+            (BindingProofScope::RowPopupEdit { .. }, _) => Err(
+                "LIST-04 row popup scope requires its dedicated same-read row editor witness"
+                    .into(),
+            ),
+            (_, Self::RowPopupEditV1 { .. }) => {
+                Err("a RowPopupEditV1 witness is restricted to its dedicated LIST-04 scope".into())
+            }
+            (BindingProofScope::ModalV1 { .. }, _) => Err(
+                "MODAL binding scope requires its dedicated same-read modal sheet witness".into(),
+            ),
+            (_, Self::ModalSheetV1 { .. }) => Err(
+                "a ModalSheetV1 witness is restricted to its dedicated MODAL scope".into(),
+            ),
+            (BindingProofScope::ModalParentActivationV1 { .. }, _) => Err(
+                "MODAL parent activation scope requires its dedicated value-only parent witness"
+                    .into(),
+            ),
+            (_, Self::ModalParentActivationV1 { .. }) => Err(
+                "a ModalParentActivationV1 witness is restricted to its dedicated MODAL activation scope"
+                    .into(),
+            ),
+            (_, Self::TableViewportScrollV1 { .. }) => Err(
+                "a TableViewportScrollV1 witness is restricted to its dedicated scroll scope"
+                    .into(),
+            ),
             (BindingProofScope::WindowRoot { .. }, _) => {
                 Err("window-root binding scope requires its dedicated WindowRootV1 witness".into())
             }
@@ -1100,8 +1978,136 @@ impl DeviceContextWitness {
             (_, Self::BackgroundAxV1 { .. }) => {
                 Err("a BackgroundAxV1 witness is restricted to the background AX scope".into())
             }
+            (BindingProofScope::RowRevisitNavigationV1 { .. }, _) => Err(
+                "LIST-01 navigation scope requires its dedicated same-read direct-child witness"
+                    .into(),
+            ),
+            (_, Self::RowRevisitNavigationV1 { .. }) => Err(
+                "a RowRevisitNavigationV1 witness is restricted to its fixed LIST-01 transition"
+                    .into(),
+            ),
         }
     }
+}
+
+fn validate_row_revisit_navigation_witness(witness: &DeviceContextWitness) -> Result<(), String> {
+    let DeviceContextWitness::RowRevisitNavigationV1 {
+        transition,
+        app,
+        window,
+        root,
+        source,
+        children,
+        target_child_index,
+    } = witness
+    else {
+        return Err("LIST-01 validation requires a RowRevisitNavigationV1 witness".into());
+    };
+    source.validate()?;
+    let bounded = |text: &str, max: usize| {
+        text.len() <= max && !text.chars().any(char::is_control)
+    };
+    if app.bundle_id != "com.lingxi.computer-user.mvp-fixture"
+        || app.pid == 0
+        || app.pid > i32::MAX as u32
+        || window.window_id.trim().is_empty()
+        || window.window_id.len() > 256
+        || window.window_id.chars().any(char::is_control)
+        || window.owner_bundle_id != app.bundle_id
+        || window.kind != LayerKind::Window
+        || window.modal
+        || !window.frame.valid_bounded()
+        || root.role != "AXWindow"
+        || root.subrole.as_deref() != Some("AXStandardWindow")
+        || root.frame != window.frame
+        || !bounded(&root.label, 256)
+        || source.process.pid != app.pid
+        || source.origin_window_id != window.window_id
+        || source.origin_window_frame != window.frame
+        || source.session_epoch == 0
+        || source.verified_source_sequence == 0
+        || source.verified_observed_ms == 0
+        || source.verified_observed_ms > 9_007_199_254_740_991
+        || children.len() < 2
+        || children.len() > MAX_ROW_REVISIT_NAVIGATION_CHILDREN
+        || usize::from(*target_child_index) >= children.len()
+    {
+        return Err("LIST-01 navigation witness has invalid fixed window or bounded census facts".into());
+    }
+    validate_device_context_object(root)?;
+    let mut radio_children = Vec::new();
+    for (index, child) in children.iter().enumerate() {
+        validate_device_context_object(&child.object)?;
+        if !bounded(&child.object.label, 256)
+            || !window.frame.contains_rect(&child.object.frame)
+            || child.secure
+            || child.group.as_ref().is_some_and(|group| {
+                group.len() > 256
+                    || group.chars().any(char::is_control)
+                    || *group != normalize_label(group)
+            })
+        {
+            return Err("LIST-01 direct-child witness is secure, out of bounds or malformed".into());
+        }
+        if child.object.role == "AXRadioButton" {
+            radio_children.push((index, child));
+            if child.enabled != Some(true)
+                || !child.in_view
+                || child.group.is_some()
+                || child.has_scroll
+                || child.selected.is_none()
+                || !child.press_action
+            {
+                return Err("LIST-01 page radio has unknown or ineligible current facts".into());
+            }
+        }
+    }
+    if radio_children.len() != 2 {
+        return Err("LIST-01 direct-child census must contain exactly two radio controls".into());
+    }
+    let (home_label, away_label) = ("Settings", "Overview");
+    let en_home = radio_children
+        .iter()
+        .filter(|(_, child)| child.object.label == normalize_label(home_label))
+        .collect::<Vec<_>>();
+    let en_away = radio_children
+        .iter()
+        .filter(|(_, child)| child.object.label == normalize_label(away_label))
+        .collect::<Vec<_>>();
+    let (home_label, away_label) = if en_home.len() == 1 && en_away.len() == 1 {
+        (home_label, away_label)
+    } else {
+        ("设置", "概览")
+    };
+    let home = radio_children
+        .iter()
+        .filter(|(_, child)| child.object.label == normalize_label(home_label))
+        .collect::<Vec<_>>();
+    let away = radio_children
+        .iter()
+        .filter(|(_, child)| child.object.label == normalize_label(away_label))
+        .collect::<Vec<_>>();
+    if home.len() != 1 || away.len() != 1 {
+        return Err("LIST-01 direct-child census lacks its exact bilingual page pair".into());
+    }
+    let expected_target = if matches!(transition, RowRevisitTransition::HomeToAway) {
+        away[0]
+    } else {
+        home[0]
+    };
+    let source_selected = if matches!(transition, RowRevisitTransition::HomeToAway) {
+        home[0].1.selected
+    } else {
+        away[0].1.selected
+    };
+    let destination_selected = expected_target.1.selected;
+    if expected_target.0 != usize::from(*target_child_index)
+        || source_selected != Some(true)
+        || destination_selected != Some(false)
+    {
+        return Err("LIST-01 transition witness does not identify exactly one selected page and destination".into());
+    }
+    Ok(())
 }
 
 fn validate_window_root_witness(witness: &DeviceContextWitness) -> Result<(), String> {
@@ -1320,7 +2326,6 @@ fn validate_table_viewport_witness(witness: &DeviceContextWitness) -> Result<(),
         || table.label.len() > 512
         || table.label.chars().any(char::is_control)
         || !table.frame.valid_bounded()
-        || !window.frame.contains_rect(&table.frame)
         || !table.frame.intersects(&viewport_frame)
         || scroll_path.is_empty()
         || scroll_path.len() > 8
@@ -1436,6 +2441,478 @@ fn validate_table_viewport_witness(witness: &DeviceContextWitness) -> Result<(),
         return Err("row witness selector must uniquely identify an unselected, settable target row and bound point".into());
     }
 
+    Ok(())
+}
+
+fn expected_row_ui_value(value: &ExpectedValue) -> UiValue {
+    match value {
+        ExpectedValue::Bool { value } => UiValue::Bool(*value),
+        ExpectedValue::Text { value } => UiValue::Text(value.clone()),
+        ExpectedValue::Number { value } => UiValue::Number(*value as f64),
+    }
+}
+
+fn selector_conditions_match(
+    conditions: &[super::task::RowColumnConditionSpec],
+    selectors: &[DeviceContextRowSelectorColumn],
+) -> bool {
+    conditions.len() == selectors.len()
+        && conditions.iter().all(|condition| {
+            selectors.iter().any(|selector| {
+                selector.header == condition.column_name
+                    && selector.expected_value == expected_row_ui_value(&condition.value)
+            })
+        })
+}
+
+fn ordered_columns_match_scope(
+    columns: &[DeviceContextTableColumn],
+    scope: &RowTableScope,
+) -> bool {
+    columns.len() == scope.column_headers.len()
+        && columns.iter().all(|column| {
+            scope
+                .column_headers
+                .iter()
+                .any(|header| header == &column.header)
+        })
+}
+
+fn popup_fingerprint_matches(
+    expected: &InstanceFingerprint,
+    observed: &DeviceContextFingerprint,
+    nearest_scroll_container: &str,
+) -> bool {
+    observed.matches_instance(expected)
+        && expected.scroll_container.as_deref() == Some(nearest_scroll_container)
+        && observed.role == "AXPopUpButton"
+}
+
+fn row_popup_choice_items_match(
+    items: &[DeviceContextRowPopupMenuItem],
+    allowed_choices: &[String],
+    desired_choice: &str,
+    target_fingerprint: &InstanceFingerprint,
+    target_frame: Rect,
+) -> bool {
+    if items.len() != allowed_choices.len() {
+        return false;
+    }
+    let mut labels = std::collections::BTreeSet::new();
+    items.iter().all(|item| {
+        allowed_choices.iter().any(|choice| choice == &item.label)
+            && labels.insert(item.label.as_str())
+            && item.direct_child
+            && item.enabled
+            && item.in_view
+    }) && items
+        .iter()
+        .filter(|item| item.label == desired_choice)
+        .collect::<Vec<_>>()
+        .as_slice()
+        .first()
+        .is_some_and(|item| {
+            item.fingerprint.matches_instance(target_fingerprint) && item.frame == target_frame
+        })
+}
+
+fn validate_table_viewport_scroll_witness(witness: &DeviceContextWitness) -> Result<(), String> {
+    let DeviceContextWitness::TableViewportScrollV1 {
+        app,
+        window,
+        table,
+        target,
+        scroll_path,
+        viewport_frame,
+        table_scope,
+        ordered_columns,
+        selector_columns,
+        visible_rows,
+    } = witness
+    else {
+        return Err("row viewport scrolling requires a TableViewportScrollV1 witness".into());
+    };
+
+    table_scope.validate()?;
+    if app.bundle_id.trim().is_empty()
+        || app.bundle_id.len() > 256
+        || app.bundle_id.chars().any(char::is_control)
+        || app.pid == 0
+        || app.pid > i32::MAX as u32
+        || window.window_id.trim().is_empty()
+        || window.window_id.len() > 256
+        || window.window_id.chars().any(char::is_control)
+        || window.owner_bundle_id != app.bundle_id
+        || window.title.as_ref().is_some_and(|title| {
+            title.len() > 512
+                || title.chars().any(char::is_control)
+                || *title != normalize_label(title)
+        })
+        || !window.frame.valid_bounded()
+        || !matches!(
+            (window.kind, window.modal),
+            (LayerKind::Window, false) | (LayerKind::Sheet, true)
+        )
+        || !viewport_frame.valid_bounded()
+        || !window.frame.contains_rect(viewport_frame)
+        || table.role != "AXTable"
+        || !table.frame.valid_bounded()
+        // AXTable may report the full virtualized content extent, including
+        // rows outside the active window. The wheel is still bound to the
+        // exact visible viewport, and visible row frames must remain inside
+        // the table below.
+        || !table.frame.intersects(viewport_frame)
+        || target.object.role != "AXScrollArea"
+        || !target.object.frame.valid_bounded()
+        || !window.frame.contains_rect(&target.object.frame)
+        || !target.object.frame.contains_rect(viewport_frame)
+        || target
+            .scroll
+            .as_ref()
+            .is_none_or(|scroll| !scroll.valid() || scroll.vertical.is_none())
+        || target.group.as_ref().is_some_and(|group| {
+            group.len() > 512
+                || group.chars().any(char::is_control)
+                || *group != normalize_label(group)
+        })
+        || scroll_path.is_empty()
+        || scroll_path.len() > 8
+        || scroll_path.last() != Some(&target.object)
+    {
+        return Err("row viewport scroll witness has invalid application, window, table, or scroll-container facts".into());
+    }
+
+    validate_device_context_row_object(table, false)?;
+    validate_device_context_object(&target.object)?;
+    for (index, scroll) in scroll_path.iter().enumerate() {
+        if scroll.role != "AXScrollArea"
+            || !scroll.frame.valid_bounded()
+            || !window.frame.contains_rect(&scroll.frame)
+            || !scroll.frame.contains_rect(viewport_frame)
+            || (index > 0 && !scroll_path[index - 1].frame.contains_rect(&scroll.frame))
+        {
+            return Err(
+                "row viewport scroll path must contain the actual ordered AXScrollAreas".into(),
+            );
+        }
+        validate_device_context_row_object(scroll, true)?;
+    }
+
+    if ordered_columns.is_empty() || ordered_columns.len() > 64 {
+        return Err("row viewport scroll witness requires 1 to 64 actual ordered AXColumns".into());
+    }
+    let mut column_indices = std::collections::BTreeSet::new();
+    let mut exact_headers = std::collections::BTreeSet::new();
+    let mut normalized_headers = std::collections::BTreeSet::new();
+    let mut previous_column_index = None;
+    for column in ordered_columns {
+        validate_row_context_text("table header", &column.header, 256)?;
+        if column.ax_index > 63
+            || previous_column_index.is_some_and(|previous| previous >= column.ax_index)
+            || !column_indices.insert(column.ax_index)
+            || !exact_headers.insert(column.header.clone())
+            || !normalized_headers.insert(row_header_key(&column.header))
+            || !column.frame.valid_bounded()
+            || !table.frame.intersects(&column.frame)
+        {
+            return Err(
+                "row viewport scroll witness has an unordered, duplicate, or invalid AXColumn"
+                    .into(),
+            );
+        }
+        previous_column_index = Some(column.ax_index);
+    }
+    let requested_headers: std::collections::BTreeSet<_> =
+        table_scope.column_headers.iter().cloned().collect();
+    if exact_headers != requested_headers {
+        return Err(
+            "row viewport scroll columns do not exactly cover the frozen header set".into(),
+        );
+    }
+
+    if selector_columns.is_empty() || selector_columns.len() > 32 {
+        return Err("row viewport scroll witness requires 1 to 32 selector columns".into());
+    }
+    let mut selector_indices = std::collections::BTreeSet::new();
+    let mut selector_headers = std::collections::BTreeSet::new();
+    for selector in selector_columns {
+        validate_row_context_text("selector column header", &selector.header, 256)?;
+        if selector.ax_index > 63
+            || !selector_indices.insert(selector.ax_index)
+            || !selector_headers.insert(row_header_key(&selector.header))
+            || !ordered_columns.iter().any(|column| {
+                column.ax_index == selector.ax_index && column.header == selector.header
+            })
+        {
+            return Err(
+                "row viewport scroll selector does not identify an exact unique AXColumn".into(),
+            );
+        }
+        validate_row_context_value(&selector.expected_value)?;
+    }
+
+    if visible_rows.is_empty() || visible_rows.len() > 256 {
+        return Err("row viewport scroll witness requires 1 to 256 actual visible AXRows".into());
+    }
+    let mut row_indices = std::collections::BTreeSet::new();
+    let mut previous_row_index = None;
+    let mut matching_rows = 0usize;
+    for row in visible_rows {
+        if !row_indices.insert(row.ax_index)
+            || previous_row_index.is_some_and(|previous| previous >= row.ax_index)
+            || !row.frame.valid_bounded()
+            || !table.frame.contains_rect(&row.frame)
+            || !viewport_frame.intersects(&row.frame)
+            || row.selector_values.len() != selector_columns.len()
+        {
+            return Err("row viewport scroll witness has an unordered, duplicate, or incomplete visible AXRow".into());
+        }
+        previous_row_index = Some(row.ax_index);
+        let mut matches_selector = true;
+        for (value, selector) in row.selector_values.iter().zip(selector_columns) {
+            validate_row_context_value(value)?;
+            matches_selector &= value == &selector.expected_value;
+        }
+        if matches_selector {
+            matching_rows += 1;
+        }
+    }
+    if matching_rows != 0 {
+        return Err(
+            "row viewport scroll cannot be authorized while the frozen target is visible".into(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_row_popup_edit_witness(witness: &DeviceContextWitness) -> Result<(), String> {
+    let DeviceContextWitness::RowPopupEditV1 {
+        stage,
+        app,
+        window,
+        table,
+        scroll_path,
+        viewport_frame,
+        table_scope,
+        ordered_columns,
+        selector_columns,
+        visible_rows,
+        status_cell,
+        popup,
+    } = witness
+    else {
+        return Err("LIST-04 validation requires a RowPopupEditV1 witness".into());
+    };
+    table_scope.validate()?;
+    if app.bundle_id != "com.lingxi.computer-user.mvp-fixture"
+        || app.pid == 0
+        || app.pid > i32::MAX as u32
+        || window.window_id.trim().is_empty()
+        || window.window_id.len() > 256
+        || window.window_id.chars().any(char::is_control)
+        || window.owner_bundle_id != app.bundle_id
+        || window.kind != LayerKind::Window
+        || window.modal
+        || !window.frame.valid_bounded()
+        || !viewport_frame.valid_bounded()
+        || !window.frame.contains_rect(viewport_frame)
+        || table.role != "AXTable"
+        || !table.frame.valid_bounded()
+        || !table.frame.intersects(viewport_frame)
+        || scroll_path.len() != 2
+        || ordered_columns.len() != 3
+        || selector_columns.len() != 1
+        || visible_rows.is_empty()
+        || visible_rows.len() > 32
+    {
+        return Err(
+            "LIST-04 row popup witness has invalid app, window, table or bounded census".into(),
+        );
+    }
+    validate_device_context_row_object(table, false)?;
+    for (index, (scroll, scope)) in scroll_path.iter().zip(&table_scope.scroll_path).enumerate() {
+        validate_device_context_row_object(scroll, true)?;
+        if scroll.role != "AXScrollArea"
+            || scroll.label != normalize_label(&scope.label)
+            || !window.frame.contains_rect(&scroll.frame)
+            || (index > 0 && !scroll_path[index - 1].frame.contains_rect(&scroll.frame))
+        {
+            return Err(
+                "LIST-04 row popup witness scroll path differs from its exact frozen table scope"
+                    .into(),
+            );
+        }
+    }
+    if scroll_path[0].label != normalize_label(&table_scope.scroll_path[0].label)
+        || scroll_path[1].label != normalize_label(&table_scope.scroll_path[1].label)
+        || !scroll_path[1].frame.contains_rect(viewport_frame)
+    {
+        return Err("LIST-04 table viewport is outside its actual scoped scroll path".into());
+    }
+
+    let mut column_indices = std::collections::BTreeSet::new();
+    let mut column_headers = std::collections::BTreeSet::new();
+    for column in ordered_columns {
+        validate_row_context_text("LIST-04 table header", &column.header, 256)?;
+        if column.ax_index > 63
+            || !column_indices.insert(column.ax_index)
+            || !column_headers.insert(row_header_key(&column.header))
+            || !table.frame.intersects(&column.frame)
+        {
+            return Err("LIST-04 has invalid or duplicate actual table columns".into());
+        }
+    }
+    let expected_headers: std::collections::BTreeSet<_> = table_scope
+        .column_headers
+        .iter()
+        .map(|header| row_header_key(header))
+        .collect();
+    if column_headers != expected_headers {
+        return Err("LIST-04 ordered columns differ from the frozen header set".into());
+    }
+    let selector = &selector_columns[0];
+    validate_row_context_text("LIST-04 selector header", &selector.header, 256)?;
+    validate_row_context_value(&selector.expected_value)?;
+    if selector.header != table_scope.column_headers[0]
+        || !matches!(selector.expected_value, UiValue::Text(_))
+        || !ordered_columns
+            .iter()
+            .any(|column| column.ax_index == selector.ax_index && column.header == selector.header)
+    {
+        return Err("LIST-04 selector must be the exact frozen Record text column".into());
+    }
+    let mut row_indices = std::collections::BTreeSet::new();
+    let mut matching_rows = Vec::new();
+    let mut selected_rows = Vec::new();
+    let mut previous_row_index = None;
+    for row in visible_rows {
+        if !row_indices.insert(row.ax_index)
+            || previous_row_index.is_some_and(|previous| previous >= row.ax_index)
+            || !row.frame.valid_bounded()
+            || !table.frame.contains_rect(&row.frame)
+            || !viewport_frame.intersects(&row.frame)
+            || row.selector_values.len() != 1
+        {
+            return Err("LIST-04 row census is unordered, duplicate or incomplete".into());
+        }
+        previous_row_index = Some(row.ax_index);
+        validate_row_context_value(&row.selector_values[0])?;
+        if row.selector_values[0] == selector.expected_value {
+            matching_rows.push(row);
+        }
+        if row.selected {
+            selected_rows.push(row.ax_index);
+        }
+    }
+    if matching_rows.len() != 1
+        || selected_rows.as_slice() != [matching_rows[0].ax_index]
+        || status_cell.row_ax_index != matching_rows[0].ax_index
+    {
+        return Err("LIST-04 requires one uniquely identified selected Record row".into());
+    }
+    validate_row_context_text("LIST-04 status cell header", &status_cell.header, 256)?;
+    validate_row_context_value(&status_cell.value)?;
+    let status_column = ordered_columns
+        .iter()
+        .find(|column| column.header == table_scope.column_headers[1])
+        .ok_or("LIST-04 Status column is absent from the complete actual header set")?;
+    let cell_value = match &status_cell.value {
+        UiValue::Text(value) => value,
+        _ => return Err("LIST-04 Status cell must be an exact text value".into()),
+    };
+    if status_cell.header != table_scope.column_headers[1]
+        || status_cell.column_ax_index != status_column.ax_index
+        || !matching_rows[0].frame.contains_rect(&status_cell.frame)
+        || !table.frame.contains_rect(&status_cell.frame)
+        || !status_column.frame.intersects(&status_cell.frame)
+        || popup.current_value != status_cell.value
+        || !matches!(
+            cell_value.as_str(),
+            "Open" | "Reviewed" | "未处理" | "已审核"
+        )
+    {
+        return Err(
+            "LIST-04 selected Status cell and popup value differ or are outside the finite profile"
+                .into(),
+        );
+    }
+    popup.fingerprint.validate()?;
+    let expected_popup_label = normalize_label(&table_scope.column_headers[1]);
+    let expected_outer = normalize_label(&table_scope.scroll_path[0].label);
+    if !popup.enabled
+        || !popup.in_view
+        || !popup.show_menu_action_available
+        || popup.nearest_scroll_container != expected_outer
+        || popup.fingerprint.role != "AXPopUpButton"
+        || popup.fingerprint.label != expected_popup_label
+        || popup.fingerprint.app != app.bundle_id
+        || popup.fingerprint.app_pid != app.pid
+        || popup.fingerprint.window_id != window.window_id
+        || round_frame(popup.frame) != popup.fingerprint.frame
+        || !popup.frame.valid_bounded()
+        || !window.frame.contains_rect(&popup.frame)
+        || !scroll_path[0].frame.contains_rect(&popup.frame)
+    {
+        return Err(
+            "LIST-04 Status popup is not the enabled visible editor in its exact outer scope"
+                .into(),
+        );
+    }
+
+    if let DeviceContextRowPopupStage::Choice {
+        menu_fingerprint,
+        menu_frame,
+        drawing_window,
+        items,
+    } = stage.as_ref()
+    {
+        menu_fingerprint.validate()?;
+        let mut expected_menu_ancestors = popup.fingerprint.ancestor_roles.clone();
+        expected_menu_ancestors.push("AXPopUpButton".into());
+        if menu_fingerprint.app != app.bundle_id
+            || menu_fingerprint.app_pid != app.pid
+            || menu_fingerprint.window_id != window.window_id
+            || menu_fingerprint.role != "AXMenu"
+            || menu_fingerprint.ancestor_roles != expected_menu_ancestors
+            || !fingerprint_matches_frame(&menu_fingerprint.to_instance(), *menu_frame)
+            || !window.frame.contains_rect(menu_frame)
+            || drawing_window.window_id == 0
+            || drawing_window.owner_pid != app.pid
+            || drawing_window.layer != 101
+            || drawing_window.frame != *menu_frame
+            || items.is_empty()
+            || items.len() > 16
+        {
+            return Err(
+                "LIST-04 choice menu does not match the anchored popup and drawing window".into(),
+            );
+        }
+        let expected_item_ancestors = {
+            let mut roles = menu_fingerprint.ancestor_roles.clone();
+            roles.push("AXMenu".into());
+            roles
+        };
+        let mut labels = std::collections::BTreeSet::new();
+        for item in items {
+            item.fingerprint.validate()?;
+            validate_row_context_text("LIST-04 menu choice label", &item.label, 256)?;
+            if !item.direct_child
+                || !item.enabled
+                || !item.in_view
+                || !labels.insert(item.label.as_str())
+                || item.fingerprint.app != app.bundle_id
+                || item.fingerprint.app_pid != app.pid
+                || item.fingerprint.window_id != window.window_id
+                || item.fingerprint.role != "AXMenuItem"
+                || item.fingerprint.ancestor_roles != expected_item_ancestors
+                || item.fingerprint.label != normalize_label(&item.label)
+                || !fingerprint_matches_frame(&item.fingerprint.to_instance(), item.frame)
+                || !menu_frame.contains_rect(&item.frame)
+            {
+                return Err("LIST-04 choice menu contains an invalid or non-direct item".into());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1616,6 +3093,181 @@ fn round_frame(frame: Rect) -> [i64; 4] {
 pub struct BindingDerivationEvidence {
     pub continuity: BindingContinuityProof,
     pub device_context: DeviceContextWitness,
+}
+
+/// Dedicated current-read proof result for one LIST-04 popup/menu stage. The
+/// `instance` is read-scoped and must not be retained across later Source reads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RowPopupEditBindingEvidence {
+    pub instance: ObjectRef,
+    pub fingerprint: InstanceFingerprint,
+    pub display_frame: Rect,
+    pub continuity: BindingContinuityProof,
+    pub device_context: DeviceContextWitness,
+}
+
+/// Dedicated same-read evidence for one fixed MODAL button or category stage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModalBindingEvidence {
+    pub instance: ObjectRef,
+    pub fingerprint: InstanceFingerprint,
+    pub display_frame: Rect,
+    pub continuity: BindingContinuityProof,
+    pub device_context: DeviceContextWitness,
+    pub modal_scope: ModalBindingScope,
+}
+
+/// Same-read proof material for one dedicated LIST-01 page transition.
+/// `to_binding_proof` preserves the partial Source closure as its own static
+/// purpose-bound scope; it never constructs a generic whole-structure binding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RowRevisitNavigationBindingEvidence {
+    pub binding: BindingRef,
+    pub instance: ObjectRef,
+    pub snapshot_id: RequestId,
+    pub fingerprint: InstanceFingerprint,
+    pub display_frame: Rect,
+    pub continuity: BindingContinuityProof,
+    pub device_context: DeviceContextWitness,
+}
+
+impl RowRevisitNavigationBindingEvidence {
+    /// Convert evidence into a validated, stage-specific proof for the one
+    /// caller-supplied attempt. Attempt receipt history remains outside this
+    /// immutable same-read proof.
+    pub fn to_binding_proof(
+        &self,
+        environment_revision: u64,
+        layer_revision: u64,
+    ) -> Result<BindingProof, String> {
+        let proof = BindingProof {
+            binding: self.binding.clone(),
+            instance: self.instance.clone(),
+            snapshot_id: self.snapshot_id.clone(),
+            environment_revision,
+            layer_revision,
+            fingerprint: self.fingerprint.clone(),
+            display_frame: self.display_frame,
+            continuity: self.continuity.clone(),
+            device_context: self.device_context.clone(),
+            menu_scope: None,
+            focus_scope: None,
+            row_popup_scope: None,
+            modal_scope: None,
+        };
+        proof.validate()?;
+        Ok(proof)
+    }
+}
+
+#[derive(Serialize)]
+struct RowViewportScrollBindingClosure<'a> {
+    version: u8,
+    source_instance: &'a ObjectRef,
+    snapshot_id: &'a RequestId,
+    source_sequence: u64,
+    continuity_kind: ObjectIdentityContinuity,
+    scope: &'a BindingProofScope,
+    fingerprint: &'a InstanceFingerprint,
+    display_frame: Rect,
+    device_context: &'a DeviceContextWitness,
+}
+
+fn row_viewport_scroll_context_digest(
+    closure: RowViewportScrollBindingClosure<'_>,
+) -> Result<String, String> {
+    let canonical = serde_json::to_vec(&closure)
+        .map_err(|_| "row viewport scroll binding context could not be canonicalized")?;
+    let digest = Sha256::digest(canonical);
+    let mut context_digest = String::from("bc1:");
+    for byte in digest {
+        context_digest.push_str(&format!("{byte:02x}"));
+    }
+    Ok(context_digest)
+}
+
+#[derive(Serialize)]
+struct RowPopupEditBindingClosure<'a> {
+    version: u8,
+    source_instance: &'a ObjectRef,
+    snapshot_id: &'a RequestId,
+    source_sequence: u64,
+    continuity_kind: ObjectIdentityContinuity,
+    static_scope: &'a BindingProofScope,
+    dynamic_scope: &'a RowPopupBindingScope,
+    binding: &'a BindingRef,
+    fingerprint: &'a InstanceFingerprint,
+    display_frame: Rect,
+    device_context: &'a DeviceContextWitness,
+}
+
+fn row_popup_edit_context_digest(
+    closure: RowPopupEditBindingClosure<'_>,
+) -> Result<String, String> {
+    let canonical = serde_json::to_vec(&closure)
+        .map_err(|_| "row popup edit binding context could not be canonicalized")?;
+    let digest = Sha256::digest(canonical);
+    let mut context_digest = String::from("bc1:");
+    for byte in digest {
+        context_digest.push_str(&format!("{byte:02x}"));
+    }
+    Ok(context_digest)
+}
+
+#[derive(Serialize)]
+struct RowRevisitNavigationBindingClosure<'a> {
+    version: u8,
+    source_instance: &'a ObjectRef,
+    snapshot_id: &'a RequestId,
+    source_sequence: u64,
+    continuity_kind: ObjectIdentityContinuity,
+    static_scope: &'a BindingProofScope,
+    binding: &'a BindingRef,
+    fingerprint: &'a InstanceFingerprint,
+    display_frame: Rect,
+    device_context: &'a DeviceContextWitness,
+}
+
+fn row_revisit_navigation_context_digest(
+    closure: RowRevisitNavigationBindingClosure<'_>,
+) -> Result<String, String> {
+    let canonical = serde_json::to_vec(&closure)
+        .map_err(|_| "LIST-01 binding context could not be canonicalized")?;
+    let digest = Sha256::digest(canonical);
+    let mut context_digest = String::from("bc1:");
+    for byte in digest {
+        context_digest.push_str(&format!("{byte:02x}"));
+    }
+    Ok(context_digest)
+}
+
+#[derive(Serialize)]
+struct ModalBindingClosure<'a> {
+    version: u8,
+    source_instance: &'a ObjectRef,
+    snapshot_id: &'a RequestId,
+    source_sequence: u64,
+    continuity_kind: ObjectIdentityContinuity,
+    static_scope: &'a BindingProofScope,
+    dynamic_scope: &'a ModalBindingScope,
+    binding: &'a BindingRef,
+    fingerprint: &'a InstanceFingerprint,
+    display_frame: Rect,
+    device_context: &'a DeviceContextWitness,
+}
+
+fn modal_context_digest(closure: ModalBindingClosure<'_>) -> Result<String, String> {
+    let canonical = serde_json::to_vec(&closure)
+        .map_err(|_| "modal binding context could not be canonicalized")?;
+    let digest = Sha256::digest(canonical);
+    let mut context_digest = String::from("bc1:");
+    for byte in digest {
+        context_digest.push_str(&format!("{byte:02x}"));
+    }
+    Ok(context_digest)
 }
 
 #[derive(Serialize)]
@@ -1943,6 +3595,315 @@ pub struct MenuOpeningRef {
     pub attempt_deadline_ms: u64,
 }
 
+/// Source-retained identity for one in-row popup opening. It deliberately
+/// contains no table, row, cell, popup or menu ObjectRefs or AX identifiers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RowPopupAnchor {
+    pub anchor_id: String,
+    pub source_session_id: String,
+    pub anchor_revision: u64,
+    pub process: KernelProcessIdentity,
+    pub origin_window_id: String,
+    pub origin_window_frame: Rect,
+    pub popup_fingerprint: InstanceFingerprint,
+    pub popup_frame: Rect,
+    pub verified_source_sequence: u64,
+    pub verified_observed_ms: u64,
+    pub continuity: MenuAnchorContinuity,
+}
+
+impl RowPopupAnchor {
+    pub fn validate(&self) -> Result<(), String> {
+        let bounded = |value: &str, limit: usize| {
+            !value.trim().is_empty() && value.len() <= limit && !value.chars().any(char::is_control)
+        };
+        self.process.validate()?;
+        self.popup_fingerprint.validate()?;
+        if !bounded(&self.anchor_id, 256)
+            || !bounded(&self.source_session_id, 256)
+            || !bounded(&self.origin_window_id, 256)
+            || self.anchor_revision == 0
+            || self.verified_source_sequence == 0
+            || self.continuity != MenuAnchorContinuity::ObservedLifetime
+            || self.process.pid != self.popup_fingerprint.app_pid
+            || self.origin_window_id != self.popup_fingerprint.window_id
+            || self.popup_fingerprint.role != "AXPopUpButton"
+            || self
+                .popup_fingerprint
+                .ancestor_roles
+                .first()
+                .map(String::as_str)
+                != Some("AXWindow")
+            || self
+                .popup_fingerprint
+                .ancestor_roles
+                .iter()
+                .filter(|role| role.as_str() == "AXScrollArea")
+                .count()
+                != 1
+            || self.popup_fingerprint.ancestor_roles.iter().any(|role| {
+                matches!(
+                    role.as_str(),
+                    "AXMenu" | "AXMenuItem" | "AXMenuBar" | "AXSheet" | "AXDialog"
+                )
+            })
+            || !matches!(
+                (
+                    self.popup_fingerprint.label.as_str(),
+                    self.popup_fingerprint.scroll_container.as_deref()
+                ),
+                ("status", Some("preferences content")) | ("状态", Some("偏好设置内容"))
+            )
+            || !self.origin_window_frame.valid_bounded()
+            || !self.popup_frame.valid_bounded()
+            || !self.origin_window_frame.contains_rect(&self.popup_frame)
+            || !fingerprint_matches_frame(&self.popup_fingerprint, self.popup_frame)
+        {
+            return Err("invalid or unbounded row popup opener anchor".into());
+        }
+        Ok(())
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.anchor_id == other.anchor_id
+            && self.source_session_id == other.source_session_id
+            && self.anchor_revision == other.anchor_revision
+            && self.process == other.process
+            && self.origin_window_id == other.origin_window_id
+            && self.origin_window_frame == other.origin_window_frame
+            && self.popup_fingerprint == other.popup_fingerprint
+            && self.popup_frame == other.popup_frame
+            && self.continuity == other.continuity
+    }
+}
+
+/// Optional current-read companion to the one exact table census. It carries
+/// only opaque public popup/menu identity and never Source object references.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RowPopupSourceProjection {
+    pub profile_id: String,
+    pub anchor: Option<RowPopupAnchor>,
+    pub menu_context: Option<RowPopupMenuContext>,
+}
+
+impl RowPopupSourceProjection {
+    pub fn validate_for_scope(
+        &self,
+        scope: &RowTableScope,
+        process_id: u32,
+        window_id: &str,
+        source_sequence: u64,
+        observed_ms: u64,
+    ) -> Result<(), String> {
+        let (profile_id, expected_scroll_path, expected_headers, label) =
+            match self.profile_id.as_str() {
+                "list04-record-status-en-v1" => (
+                    "list04-record-status-en-v1",
+                    ["Preferences content", "Records"],
+                    ["Record", "Status", "Updated"],
+                    "Status",
+                ),
+                "list04-record-status-zh-v1" => (
+                    "list04-record-status-zh-v1",
+                    ["偏好设置内容", "记录"],
+                    ["记录", "状态", "更新时间"],
+                    "状态",
+                ),
+                _ => return Err("row popup source profile is not registered".into()),
+            };
+        if scope.scroll_path.len() != expected_scroll_path.len()
+            || scope
+                .scroll_path
+                .iter()
+                .map(|part| part.label.as_str())
+                .ne(expected_scroll_path)
+            || scope
+                .scroll_path
+                .iter()
+                .any(|part| part.role.ax_role() != "AXScrollArea")
+            || scope
+                .column_headers
+                .iter()
+                .map(String::as_str)
+                .ne(expected_headers)
+            || process_id == 0
+            || process_id > i32::MAX as u32
+            || window_id.trim().is_empty()
+            || window_id.len() > 256
+            || window_id.chars().any(char::is_control)
+        {
+            return Err("row popup projection differs from its exact frozen table scope".into());
+        }
+        if self.anchor.is_some() == self.menu_context.is_some() {
+            return Err("row popup projection must contain exactly one stage".into());
+        }
+        if let Some(anchor) = &self.anchor {
+            anchor.validate()?;
+            if anchor.process.pid != process_id
+                || anchor.origin_window_id != window_id
+                || anchor.verified_source_sequence != source_sequence
+                || anchor.verified_observed_ms != observed_ms
+                || anchor.popup_fingerprint.label != normalize_label(label)
+            {
+                return Err(
+                    "row popup opener projection is not from this exact Source read".into(),
+                );
+            }
+        }
+        if let Some(context) = &self.menu_context {
+            context.validate()?;
+            if context.opener.process.pid != process_id
+                || context.opener.origin_window_id != window_id
+                || context.opener.verified_source_sequence >= source_sequence
+                || context.opener.verified_observed_ms >= observed_ms
+                || context.opener.popup_fingerprint.label != normalize_label(label)
+            {
+                return Err(
+                    "row popup menu projection is not newer than its opener in this process/window"
+                        .into(),
+                );
+            }
+        }
+        let _ = profile_id;
+        Ok(())
+    }
+}
+
+/// One currently open menu tied to the same private Source-retained popup
+/// anchor, with only public value-level menu/window facts on the wire.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RowPopupMenuContext {
+    pub context_id: String,
+    pub source_session_id: String,
+    pub opener: RowPopupAnchor,
+    pub menu_fingerprint: InstanceFingerprint,
+    pub menu_frame: Rect,
+    pub drawing_window: MenuDrawingWindow,
+}
+
+impl RowPopupMenuContext {
+    pub fn validate(&self) -> Result<(), String> {
+        self.opener.validate()?;
+        self.menu_fingerprint.validate()?;
+        self.drawing_window.validate()?;
+        let mut menu_ancestors = self.opener.popup_fingerprint.ancestor_roles.clone();
+        menu_ancestors.push("AXPopUpButton".into());
+        if self.context_id.trim().is_empty()
+            || self.context_id.len() > 256
+            || self.context_id.chars().any(char::is_control)
+            || self.source_session_id != self.opener.source_session_id
+            || self.menu_fingerprint.app != self.opener.popup_fingerprint.app
+            || self.menu_fingerprint.app_pid != self.opener.popup_fingerprint.app_pid
+            || self.menu_fingerprint.window_id != self.opener.origin_window_id
+            || self.menu_fingerprint.role != "AXMenu"
+            || self.menu_fingerprint.ancestor_roles != menu_ancestors
+            || self.menu_fingerprint.scroll_container.is_some()
+            || !fingerprint_matches_frame(&self.menu_fingerprint, self.menu_frame)
+            || self.drawing_window.owner_pid != self.opener.process.pid
+            || self.drawing_window.frame != self.menu_frame
+        {
+            return Err(
+                "row popup menu context does not match its exact opener and drawing window".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.context_id == other.context_id
+            && self.source_session_id == other.source_session_id
+            && self.opener.same_identity(&other.opener)
+            && self.menu_fingerprint == other.menu_fingerprint
+            && self.menu_frame == other.menu_frame
+            && self.drawing_window == other.drawing_window
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RowPopupBindingScope {
+    Opener {
+        anchor: Box<RowPopupAnchor>,
+        attempt_deadline_ms: u64,
+    },
+    Item {
+        context: Box<RowPopupMenuContext>,
+        opened_by: MenuOpeningRef,
+    },
+}
+
+impl RowPopupBindingScope {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Opener {
+                anchor,
+                attempt_deadline_ms,
+            } => {
+                anchor.validate()?;
+                if *attempt_deadline_ms <= anchor.verified_observed_ms {
+                    return Err("row popup opener deadline must follow its Source read".into());
+                }
+            }
+            Self::Item { context, opened_by } => {
+                context.validate()?;
+                opened_by.validate()?;
+                if opened_by.attempt_deadline_ms <= context.opener.verified_observed_ms {
+                    return Err(
+                        "row popup item deadline must follow its opening Source read".into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Opener {
+                    anchor: a,
+                    attempt_deadline_ms: a_deadline,
+                },
+                Self::Opener {
+                    anchor: b,
+                    attempt_deadline_ms: b_deadline,
+                },
+            ) => a.same_identity(b) && a_deadline == b_deadline,
+            (
+                Self::Item {
+                    context: a,
+                    opened_by: a_opened,
+                },
+                Self::Item {
+                    context: b,
+                    opened_by: b_opened,
+                },
+            ) => a.same_identity(b) && a_opened == b_opened,
+            _ => false,
+        }
+    }
+
+    pub fn source_anchor(&self) -> &RowPopupAnchor {
+        match self {
+            Self::Opener { anchor, .. } => anchor,
+            Self::Item { context, .. } => &context.opener,
+        }
+    }
+
+    pub fn attempt_deadline_ms(&self) -> u64 {
+        match self {
+            Self::Opener {
+                attempt_deadline_ms,
+                ..
+            } => *attempt_deadline_ms,
+            Self::Item { opened_by, .. } => opened_by.attempt_deadline_ms,
+        }
+    }
+}
+
 impl MenuOpeningRef {
     pub fn validate(&self) -> Result<(), String> {
         validate_menu_id("menu opening intent id", &self.intent_id)?;
@@ -2033,6 +3994,10 @@ pub struct BindingProof {
     pub device_context: DeviceContextWitness,
     pub menu_scope: Option<MenuBindingScope>,
     pub focus_scope: Option<FocusedControlScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_popup_scope: Option<RowPopupBindingScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal_scope: Option<ModalBindingScope>,
 }
 
 impl BindingProof {
@@ -2040,9 +4005,9 @@ impl BindingProof {
         self.device_context.supports_native_input()
     }
 
-    /// Window activation accepts the existing complete-tree witness or the
-    /// dedicated frozen-scope normal-window root witness. Neither grants the
-    /// general native-input capability.
+    /// Window activation accepts a complete-tree root, the dedicated partial
+    /// WindowRoot proof, or the frozen MODAL parent activation proof. None
+    /// grants general native-input capability.
     pub fn supports_window_activation(&self) -> bool {
         let root_fingerprint = self.fingerprint.role == "AXWindow"
             && self.fingerprint.subrole.as_deref() == Some("AXStandardWindow")
@@ -2050,22 +4015,328 @@ impl BindingProof {
             && self.fingerprint.group.is_none()
             && self.fingerprint.scroll_container.is_none()
             && self.fingerprint.sibling_index == 0;
-        let paired = matches!(
-            (&self.continuity.scope, &self.device_context),
+        let paired = match (&self.continuity.scope, &self.device_context) {
             (
                 BindingProofScope::WholeStructure,
-                DeviceContextWitness::WholeStructureV1 { .. }
-            ) | (
-                BindingProofScope::WindowRoot { .. },
-                DeviceContextWitness::WindowRootV1 { .. }
+                DeviceContextWitness::WholeStructureV1 { .. },
             )
-        );
+            | (
+                BindingProofScope::WindowRoot { .. },
+                DeviceContextWitness::WindowRootV1 { .. },
+            ) => true,
+            (
+                BindingProofScope::ModalParentActivationV1 {
+                    allowed_scope,
+                    parent_window_id,
+                },
+                DeviceContextWitness::ModalParentActivationV1 { context },
+            ) => context
+                .validate(&ModalParentActivationBindingScope {
+                    allowed_scope: allowed_scope.clone(),
+                    parent_window_id: parent_window_id.clone(),
+                })
+                .is_ok(),
+            _ => false,
+        };
         paired
             && self.device_context.supports_window_activation()
             && root_fingerprint
             && self.menu_scope.is_none()
             && self.focus_scope.is_none()
             && self.validate().is_ok()
+    }
+
+    pub fn supports_row_popup_edit_open(&self) -> bool {
+        matches!(
+            (&self.continuity.scope, &self.row_popup_scope),
+            (
+                BindingProofScope::RowPopupEdit { .. },
+                Some(RowPopupBindingScope::Opener { .. })
+            )
+        ) && matches!(
+            &self.device_context,
+            DeviceContextWitness::RowPopupEditV1 { stage, .. }
+                if matches!(stage.as_ref(), DeviceContextRowPopupStage::Opener)
+        ) && self.menu_scope.is_none()
+            && self.focus_scope.is_none()
+            && self.validate().is_ok()
+    }
+
+    pub fn supports_row_popup_edit_choice(&self) -> bool {
+        matches!(
+            (&self.continuity.scope, &self.row_popup_scope),
+            (
+                BindingProofScope::RowPopupEdit { .. },
+                Some(RowPopupBindingScope::Item { .. })
+            )
+        ) && matches!(
+            &self.device_context,
+            DeviceContextWitness::RowPopupEditV1 { stage, .. }
+                if matches!(stage.as_ref(), DeviceContextRowPopupStage::Choice { .. })
+        ) && self.menu_scope.is_none()
+            && self.focus_scope.is_none()
+            && self.validate().is_ok()
+    }
+
+    pub fn supports_modal_button(&self) -> bool {
+        matches!(
+            (&self.continuity.scope, &self.modal_scope),
+            (
+                BindingProofScope::ModalV1 {
+                    allowed_scope: AllowedModalScope::DismissNotice { .. }
+                        | AllowedModalScope::KeepPreferences { .. }
+                },
+                Some(ModalBindingScope::Button)
+            )
+        ) && matches!(
+            &self.device_context,
+            DeviceContextWitness::ModalSheetV1 { context }
+                if matches!(&context.stage, DeviceContextModalStage::Button { .. })
+        ) && self.protected_scopes_clear_except_modal()
+            && self.validate().is_ok()
+    }
+
+    pub fn supports_modal_category_open(&self) -> bool {
+        matches!(
+            (&self.continuity.scope, &self.modal_scope),
+            (
+                BindingProofScope::ModalV1 {
+                    allowed_scope: AllowedModalScope::SetReminderCategory { .. }
+                },
+                Some(ModalBindingScope::CategoryOpener { .. })
+            )
+        ) && matches!(
+            &self.device_context,
+            DeviceContextWitness::ModalSheetV1 { context }
+                if matches!(&context.stage, DeviceContextModalStage::CategoryOpener { .. })
+        ) && self.protected_scopes_clear_except_modal()
+            && self.validate().is_ok()
+    }
+
+    pub fn supports_modal_category_choice(&self) -> bool {
+        matches!(
+            (&self.continuity.scope, &self.modal_scope),
+            (
+                BindingProofScope::ModalV1 {
+                    allowed_scope: AllowedModalScope::SetReminderCategory { .. }
+                },
+                Some(ModalBindingScope::CategoryChoice { .. })
+            )
+        ) && matches!(
+            &self.device_context,
+            DeviceContextWitness::ModalSheetV1 { context }
+                if matches!(&context.stage, DeviceContextModalStage::CategoryChoice { .. })
+        ) && self.protected_scopes_clear_except_modal()
+            && self.validate().is_ok()
+    }
+
+    fn protected_scopes_clear_except_modal(&self) -> bool {
+        self.menu_scope.is_none() && self.focus_scope.is_none() && self.row_popup_scope.is_none()
+    }
+
+    pub fn modal_target_semantic(&self) -> Option<&'static str> {
+        let BindingProofScope::ModalV1 { allowed_scope } = &self.continuity.scope else {
+            return None;
+        };
+        self.modal_scope
+            .as_ref()
+            .and_then(|_| super::modal::modal_control_semantic(allowed_scope).ok())
+    }
+
+    pub fn modal_button_point(&self) -> Option<(f64, f64)> {
+        self.supports_modal_button()
+            .then(|| self.display_frame.center())
+    }
+
+    pub fn modal_category_open_point(&self) -> Option<(f64, f64)> {
+        self.supports_modal_category_open()
+            .then(|| self.display_frame.center())
+    }
+
+    pub fn modal_category_choice_point(&self) -> Option<(f64, f64)> {
+        if !self.supports_modal_category_choice() {
+            return None;
+        }
+        let BindingProofScope::ModalV1 { allowed_scope } = &self.continuity.scope else {
+            return None;
+        };
+        let AllowedModalScope::SetReminderCategory { desired, .. } = allowed_scope else {
+            return None;
+        };
+        let DeviceContextWitness::ModalSheetV1 { context } = &self.device_context else {
+            return None;
+        };
+        let super::modal::DeviceContextModalStage::CategoryChoice { items, .. } = &context.stage
+        else {
+            return None;
+        };
+        let desired = normalize_label(desired);
+        items
+            .iter()
+            .find(|item| item.label == desired && item.enabled && item.in_view)
+            .map(|item| item.frame.center())
+    }
+
+    pub fn row_popup_edit_target_semantic(&self) -> Option<&str> {
+        let BindingProofScope::RowPopupEdit {
+            editor_semantic, ..
+        } = &self.continuity.scope
+        else {
+            return None;
+        };
+        (self.row_popup_scope.is_some()
+            && matches!(
+                self.device_context,
+                DeviceContextWitness::RowPopupEditV1 { .. }
+            ))
+        .then_some(editor_semantic.as_str())
+    }
+
+    pub fn row_popup_edit_open_point(&self) -> Option<(f64, f64)> {
+        self.supports_row_popup_edit_open()
+            .then(|| match &self.device_context {
+                DeviceContextWitness::RowPopupEditV1 { popup, .. } => popup.frame.center(),
+                _ => unreachable!("supports_row_popup_edit_open checked the witness variant"),
+            })
+    }
+
+    pub fn row_popup_edit_choice_point(&self) -> Option<(f64, f64)> {
+        if !self.supports_row_popup_edit_choice() {
+            return None;
+        }
+        let BindingProofScope::RowPopupEdit { desired_choice, .. } = &self.continuity.scope else {
+            return None;
+        };
+        let DeviceContextWitness::RowPopupEditV1 { stage, .. } = &self.device_context
+        else {
+            return None;
+        };
+        let DeviceContextRowPopupStage::Choice { items, .. } = stage.as_ref() else {
+            return None;
+        };
+        items
+            .iter()
+            .find(|item| item.label == *desired_choice)
+            .map(|item| item.frame.center())
+    }
+
+    /// The exact fixed-profile LIST-01 page-radio proof. This does not grant
+    /// generic native input; it is consumed only by the dedicated navigation
+    /// purpose and its one AXPress intent.
+    pub fn supports_row_revisit_navigation(&self) -> bool {
+        matches!(
+            (&self.continuity.scope, &self.device_context),
+            (
+                BindingProofScope::RowRevisitNavigationV1 { .. },
+                DeviceContextWitness::RowRevisitNavigationV1 { .. }
+            )
+        ) && self.menu_scope.is_none()
+            && self.focus_scope.is_none()
+            && self.row_popup_scope.is_none()
+            && self.modal_scope.is_none()
+            && self.device_context.supports_row_revisit_navigation()
+            && self.validate().is_ok()
+    }
+
+    /// The current direct-child center selected by the frozen LIST-01
+    /// transition. Device re-reads and verifies this value before AXPress.
+    pub fn row_revisit_navigation_point(&self) -> Option<(f64, f64)> {
+        if !self.supports_row_revisit_navigation() {
+            return None;
+        }
+        let DeviceContextWitness::RowRevisitNavigationV1 {
+            children,
+            target_child_index,
+            ..
+        } = &self.device_context
+        else {
+            return None;
+        };
+        children
+            .get(usize::from(*target_child_index))
+            .map(|child| child.object.frame.center())
+    }
+
+    /// The fixed destination semantic for the frozen page transition.
+    pub fn row_revisit_navigation_target_semantic(&self) -> Option<&'static str> {
+        if !self.supports_row_revisit_navigation() {
+            return None;
+        }
+        let BindingProofScope::RowRevisitNavigationV1 { scope } = &self.continuity.scope else {
+            return None;
+        };
+        scope.destination_semantic().ok()
+    }
+
+    /// The exact Source scope and dedicated value-only witness required for
+    /// one local viewport scroll. This does not imply generic input support.
+    pub fn supports_row_viewport_scroll(&self) -> bool {
+        matches!(
+            (&self.continuity.scope, &self.device_context),
+            (
+                BindingProofScope::TableViewportScroll { .. },
+                DeviceContextWitness::TableViewportScrollV1 { .. }
+            )
+        ) && self.menu_scope.is_none()
+            && self.focus_scope.is_none()
+            && self.device_context.supports_row_viewport_scroll()
+            && self.validate().is_ok()
+    }
+
+    /// A bounded wheel proposal at the exact current table viewport center.
+    pub fn row_viewport_scroll_point(&self) -> Option<(f64, f64)> {
+        self.supports_row_viewport_scroll()
+            .then(|| match &self.device_context {
+                DeviceContextWitness::TableViewportScrollV1 { viewport_frame, .. } => {
+                    viewport_frame.center()
+                }
+                _ => unreachable!("supports_row_viewport_scroll checked the witness variant"),
+            })
+    }
+
+    /// The only pointer-position input permitted before a LIST-03 wheel: the
+    /// exact rounded center of the currently witnessed table viewport.
+    pub fn row_viewport_scroll_prepare_point(&self) -> Option<(i32, i32)> {
+        self.row_viewport_scroll_point()
+            .map(|(x, y)| (x.round() as i32, y.round() as i32))
+    }
+
+    /// The closed LIST-03 scroll semantic derived from its frozen public table
+    /// scope. The Source binding id remains read-scoped; the action target is
+    /// the Host-registered scroll-container semantic.
+    pub fn row_viewport_scroll_target_semantic(&self) -> Option<&'static str> {
+        if !self.supports_row_viewport_scroll() {
+            return None;
+        }
+        let BindingProofScope::TableViewportScroll { target, .. } = &self.continuity.scope else {
+            return None;
+        };
+        let [parent, archive] = target.table_scope.scroll_path.as_slice() else {
+            return None;
+        };
+        match (parent.label.as_str(), archive.label.as_str()) {
+            ("Preferences content", "Archive")
+                if parent.role.ax_role() == "AXScrollArea"
+                    && archive.role.ax_role() == "AXScrollArea"
+                    && target.table_scope.column_headers.len() == 1
+                    && target.table_scope.column_headers[0] == "Archive item"
+                    && target.conditions.len() == 1
+                    && target.conditions[0].column_name == "Archive item" =>
+            {
+                Some("scroll-archive")
+            }
+            ("偏好设置内容", "归档")
+                if parent.role.ax_role() == "AXScrollArea"
+                    && archive.role.ax_role() == "AXScrollArea"
+                    && target.table_scope.column_headers.len() == 1
+                    && target.table_scope.column_headers[0] == "归档项目"
+                    && target.conditions.len() == 1
+                    && target.conditions[0].column_name == "归档项目" =>
+            {
+                Some("scroll-archive-zh")
+            }
+            _ => None,
+        }
     }
 
     pub fn supports_background_ax_press(&self) -> bool {
@@ -2121,16 +4392,51 @@ impl BindingProof {
     pub fn validate(&self) -> Result<(), String> {
         self.fingerprint.validate()?;
         self.continuity.validate()?;
-        if self.menu_scope.is_some() && self.focus_scope.is_some() {
-            return Err("menu and focused-control scopes are mutually exclusive".into());
+        if let BindingProofScope::TableViewportScroll {
+            scroll_container_instance_ref,
+            ..
+        } = &self.continuity.scope
+            && self.instance != *scroll_container_instance_ref
+        {
+            return Err(
+                "row viewport scroll binding instance differs from its exact Source container ref"
+                    .into(),
+            );
         }
-        self.device_context.validate_binding(
+        let protected_scopes = self.menu_scope.is_some() as usize
+            + self.focus_scope.is_some() as usize
+            + self.row_popup_scope.is_some() as usize
+            + self.modal_scope.is_some() as usize;
+        if protected_scopes > 1 {
+            return Err(
+                "menu, focused-control, row-popup and modal scopes are mutually exclusive".into(),
+            );
+        }
+        if matches!(
             &self.continuity.scope,
-            &self.fingerprint,
-            self.display_frame,
-            self.menu_scope.as_ref(),
-            self.focus_scope.as_ref(),
-        )?;
+            BindingProofScope::RowPopupEdit { .. }
+        ) != self.row_popup_scope.is_some()
+        {
+            return Err(
+                "LIST-04 static scope requires exactly one dedicated row-popup stage".into(),
+            );
+        }
+        if matches!(&self.continuity.scope, BindingProofScope::ModalV1 { .. })
+            != self.modal_scope.is_some()
+        {
+            return Err("MODAL static scope requires exactly one dedicated modal stage".into());
+        }
+        self.device_context
+            .validate_binding(BindingValidationContext {
+                scope: &self.continuity.scope,
+                binding: &self.binding,
+                fingerprint: &self.fingerprint,
+                display_frame: self.display_frame,
+                menu_scope: self.menu_scope.as_ref(),
+                focus_scope: self.focus_scope.as_ref(),
+                row_popup_scope: self.row_popup_scope.as_ref(),
+                modal_scope: self.modal_scope.as_ref(),
+            })?;
         if let DeviceContextWitness::WindowRootV1 { source, .. } = &self.device_context {
             if self.continuity.source_sequence != source.verified_source_sequence {
                 return Err(
@@ -2147,6 +4453,60 @@ impl BindingProof {
             )?;
             if self.continuity.context_digest != expected {
                 return Err("window-root continuity hash differs from its scope or witness".into());
+            }
+        }
+        if let (
+            BindingProofScope::ModalParentActivationV1 {
+                allowed_scope,
+                parent_window_id,
+            },
+            DeviceContextWitness::ModalParentActivationV1 { context },
+        ) = (&self.continuity.scope, &self.device_context)
+        {
+            let evidence = ModalParentActivationBindingEvidence {
+                binding: BindingRef::new("native-window")
+                    .expect("the fixed MODAL activation semantic is a valid binding id"),
+                instance: self.instance.clone(),
+                fingerprint: self.fingerprint.clone(),
+                display_frame: self.display_frame,
+                snapshot_id: self.snapshot_id.clone(),
+                source_sequence: self.continuity.source_sequence,
+                identity_continuity: self.continuity.kind,
+                scope: ModalParentActivationBindingScope {
+                    allowed_scope: allowed_scope.clone(),
+                    parent_window_id: parent_window_id.clone(),
+                },
+                device_context: (**context).clone(),
+                context_digest: self.continuity.context_digest.clone(),
+            };
+            evidence.validate()?;
+        }
+        if let (
+            BindingProofScope::RowRevisitNavigationV1 { .. },
+            DeviceContextWitness::RowRevisitNavigationV1 { source, .. },
+        ) = (&self.continuity.scope, &self.device_context)
+        {
+            if self.continuity.source_sequence != source.verified_source_sequence {
+                return Err(
+                    "LIST-01 Source sequence differs from its current-window provenance".into(),
+                );
+            }
+            let expected = row_revisit_navigation_context_digest(RowRevisitNavigationBindingClosure {
+                version: 1,
+                source_instance: &self.instance,
+                snapshot_id: &self.snapshot_id,
+                source_sequence: self.continuity.source_sequence,
+                continuity_kind: self.continuity.kind,
+                static_scope: &self.continuity.scope,
+                binding: &self.binding,
+                fingerprint: &self.fingerprint,
+                display_frame: self.display_frame,
+                device_context: &self.device_context,
+            })?;
+            if self.continuity.context_digest != expected {
+                return Err(
+                    "LIST-01 continuity digest differs from its exact scope or witness".into(),
+                );
             }
         }
         if let DeviceContextWitness::BackgroundAxV1 { source, .. } = &self.device_context {
@@ -2166,6 +4526,121 @@ impl BindingProof {
             if self.continuity.context_digest != expected {
                 return Err(
                     "background AX continuity hash differs from its scope or witness".into(),
+                );
+            }
+        }
+        if matches!(
+            &self.continuity.scope,
+            BindingProofScope::TableViewportScroll { .. }
+        ) {
+            if self.continuity.source_sequence == 0 {
+                return Err(
+                    "row viewport scroll proof requires a positive exact source sequence".into(),
+                );
+            }
+            let expected = row_viewport_scroll_context_digest(RowViewportScrollBindingClosure {
+                version: 1,
+                source_instance: &self.instance,
+                snapshot_id: &self.snapshot_id,
+                source_sequence: self.continuity.source_sequence,
+                continuity_kind: self.continuity.kind,
+                scope: &self.continuity.scope,
+                fingerprint: &self.fingerprint,
+                display_frame: self.display_frame,
+                device_context: &self.device_context,
+            })?;
+            if self.continuity.context_digest != expected {
+                return Err(
+                    "row viewport scroll continuity hash differs from its exact scope or witness"
+                        .into(),
+                );
+            }
+        }
+        if let BindingProofScope::RowPopupEdit {
+            editor_semantic, ..
+        } = &self.continuity.scope
+        {
+            let dynamic = self
+                .row_popup_scope
+                .as_ref()
+                .ok_or("LIST-04 proof requires its exact opener or choice scope")?;
+            dynamic.validate()?;
+            if self.binding.as_str() != editor_semantic.as_str()
+                || self.continuity.source_sequence == 0
+                || match dynamic {
+                    RowPopupBindingScope::Opener { anchor, .. } => {
+                        self.continuity.source_sequence != anchor.verified_source_sequence
+                    }
+                    RowPopupBindingScope::Item { context, .. } => {
+                        self.continuity.source_sequence <= context.opener.verified_source_sequence
+                    }
+                }
+            {
+                return Err(
+                    "LIST-04 proof binding or Source sequence differs from its anchored stage"
+                        .into(),
+                );
+            }
+            let expected = row_popup_edit_context_digest(RowPopupEditBindingClosure {
+                version: 1,
+                source_instance: &self.instance,
+                snapshot_id: &self.snapshot_id,
+                source_sequence: self.continuity.source_sequence,
+                continuity_kind: self.continuity.kind,
+                static_scope: &self.continuity.scope,
+                dynamic_scope: dynamic,
+                binding: &self.binding,
+                fingerprint: &self.fingerprint,
+                display_frame: self.display_frame,
+                device_context: &self.device_context,
+            })?;
+            if self.continuity.context_digest != expected {
+                return Err(
+                    "LIST-04 continuity digest differs from its exact scope, stage or witness"
+                        .into(),
+                );
+            }
+        }
+        if let BindingProofScope::ModalV1 { allowed_scope } = &self.continuity.scope {
+            let dynamic = self
+                .modal_scope
+                .as_ref()
+                .ok_or("MODAL proof requires its exact button, opener or choice stage")?;
+            dynamic.validate()?;
+            let DeviceContextWitness::ModalSheetV1 { context } = &self.device_context else {
+                return Err("MODAL proof requires its dedicated ModalSheetV1 witness".into());
+            };
+            let semantic = super::modal::modal_control_semantic(allowed_scope)?;
+            if self.binding.as_str() != semantic
+                || self.continuity.source_sequence != context.verified_source_sequence
+                || self.continuity.source_sequence == 0
+                || !context.binding_target_matches(
+                    allowed_scope,
+                    dynamic,
+                    &self.binding,
+                    &self.fingerprint,
+                    self.display_frame,
+                )?
+            {
+                return Err("MODAL proof binding or Source sequence differs from its exact stage".into());
+            }
+            let expected = modal_context_digest(ModalBindingClosure {
+                version: 1,
+                source_instance: &self.instance,
+                snapshot_id: &self.snapshot_id,
+                source_sequence: self.continuity.source_sequence,
+                continuity_kind: self.continuity.kind,
+                static_scope: &self.continuity.scope,
+                dynamic_scope: dynamic,
+                binding: &self.binding,
+                fingerprint: &self.fingerprint,
+                display_frame: self.display_frame,
+                device_context: &self.device_context,
+            })?;
+            if self.continuity.context_digest != expected {
+                return Err(
+                    "MODAL continuity digest differs from its exact scope, stage or witness"
+                        .into(),
                 );
             }
         }
@@ -2228,14 +4703,15 @@ impl BindingProof {
                 }
             }
             None => {
-                if matches!(
-                    self.fingerprint.role.as_str(),
-                    "AXMenu" | "AXMenuItem" | "AXMenuBar"
-                ) || self
-                    .fingerprint
-                    .ancestor_roles
-                    .iter()
-                    .any(|role| role == "AXMenu" || role == "AXMenuBar")
+                if self.row_popup_scope.is_none()
+                    && (matches!(
+                        self.fingerprint.role.as_str(),
+                        "AXMenu" | "AXMenuItem" | "AXMenuBar"
+                    ) || self
+                        .fingerprint
+                        .ancestor_roles
+                        .iter()
+                        .any(|role| role == "AXMenu" || role == "AXMenuBar"))
                 {
                     return Err("menu items require an explicit menu binding scope".into());
                 }
@@ -2356,6 +4832,32 @@ impl BindingProof {
                             <= b.source_anchor().verified_source_sequence
                         && a.source_anchor().verified_observed_ms
                             <= b.source_anchor().verified_observed_ms
+                }
+                _ => false,
+            }
+            && match (&self.row_popup_scope, &other.row_popup_scope) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.same_identity(b)
+                        && self.environment_revision <= other.environment_revision
+                        && a.source_anchor().verified_source_sequence
+                            <= b.source_anchor().verified_source_sequence
+                        && a.source_anchor().verified_observed_ms
+                            <= b.source_anchor().verified_observed_ms
+                }
+                _ => false,
+            }
+            && match (&self.modal_scope, &other.modal_scope) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.same_identity(b)
+                        && self.environment_revision <= other.environment_revision
+                        && a.current_source_sequence()
+                            .zip(b.current_source_sequence())
+                            .is_none_or(|(old, new)| old <= new)
+                        && a.current_observed_ms()
+                            .zip(b.current_observed_ms())
+                            .is_none_or(|(old, new)| old <= new)
                 }
                 _ => false,
             }
@@ -2492,6 +4994,28 @@ pub fn instance_fingerprint(
         ],
         scroll_container: None,
     }
+}
+
+fn nearest_source_scroll_ancestor<'a>(
+    snapshot: &'a StructureSnapshot,
+    object: &UiObject,
+) -> Option<&'a UiObject> {
+    let mut parent_ref = object.parent.as_ref();
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(reference) = parent_ref {
+        if !visited.insert(reference.as_str()) {
+            return None;
+        }
+        let parent = snapshot
+            .objects
+            .iter()
+            .find(|candidate| &candidate.instance_ref == reference)?;
+        if parent.role == "AXScrollArea" {
+            return Some(parent);
+        }
+        parent_ref = parent.parent.as_ref();
+    }
+    None
 }
 
 #[derive(Serialize)]
@@ -2739,6 +5263,1163 @@ pub fn derive_row_selection_binding_evidence(
     Ok(BindingDerivationEvidence {
         continuity: derived.continuity,
         device_context,
+    })
+}
+
+/// Compile the dedicated proof for one bounded row-viewport scroll. The
+/// frozen selector must not match any row in the complete current viewport;
+/// this is local visibility evidence only and never proves whole-list absence.
+pub fn derive_row_viewport_scroll_binding_evidence(
+    snapshot: &StructureSnapshot,
+    target: &RowTargetSpec,
+    scroll_container_instance_ref: &ObjectRef,
+    now_ms: u64,
+    max_age_ms: u64,
+) -> Result<BindingDerivationEvidence, String> {
+    target.validate()?;
+    snapshot.validate()?;
+    if max_age_ms == 0
+        || max_age_ms > 10_000
+        || now_ms < snapshot.observed_ms
+        || now_ms.saturating_sub(snapshot.observed_ms) >= max_age_ms
+        || snapshot.session_epoch == 0
+        || snapshot.source_sequence == 0
+        || snapshot.identity_boundary.is_none()
+        || snapshot.observer_coverage.state == super::source::SourceState::Unavailable
+        || snapshot.menu_context.is_some()
+    {
+        return Err("row viewport scroll requires a fresh, available, non-menu Source read".into());
+    }
+
+    let window_id = snapshot
+        .global_focus
+        .known_window_for_app(&snapshot.app)
+        .ok_or("row viewport scroll requires a known active window")?;
+    let windows: Vec<_> = snapshot
+        .windows
+        .iter()
+        .filter(|window| window.window_id == window_id)
+        .collect();
+    let roots: Vec<_> = snapshot
+        .objects
+        .iter()
+        .filter(|object| {
+            object.window_id == window_id && object.parent.is_none() && object.role == "AXWindow"
+        })
+        .collect();
+    let ([window], [root]) = (windows.as_slice(), roots.as_slice()) else {
+        return Err("row viewport scroll requires one actual active window and root".into());
+    };
+    if window.owner_bundle_id != snapshot.app.bundle_id
+        || window.kind != LayerKind::Window
+        || window.modal
+        || root.subrole.as_deref() != Some("AXStandardWindow")
+        || root.frame != window.frame
+        || root.secure
+    {
+        return Err("row viewport scroll requires the actual active standard window".into());
+    }
+
+    let census = snapshot
+        .table_scope_search
+        .as_ref()
+        .ok_or("row viewport scroll requires the exact same-read table census")?;
+    if census.requested_scope != target.table_scope
+        || census.process_id != snapshot.app.pid
+        || census.window_id != window_id
+        || !matches!(
+            &census.state,
+            super::table_scope::TableScopeSearchState::Complete
+        )
+    {
+        return Err(
+            "row viewport scroll requires one complete census for the exact frozen scope".into(),
+        );
+    }
+    census.validate_against_snapshot(snapshot)?;
+    let candidate = census
+        .unique_candidate()
+        .ok_or("row viewport scroll requires one exact scoped table candidate")?;
+    if candidate.scroll_container_instance_ref != *scroll_container_instance_ref
+        || candidate.scroll_path.last().map(|path| &path.instance_ref)
+            != Some(scroll_container_instance_ref)
+    {
+        return Err("row viewport scroll target is not the exact nearest scoped container".into());
+    }
+    let viewport = snapshot
+        .table_viewports
+        .iter()
+        .find(|viewport| viewport.table_instance_ref == candidate.table_instance_ref)
+        .ok_or("row viewport scroll census has no same-read table viewport")?;
+    if !viewport.visible_rows_complete
+        || !viewport.columns_complete
+        || viewport.visible_rows.is_empty()
+        || viewport.columns.is_empty()
+    {
+        return Err(
+            "row viewport scroll requires complete visible rows and ordered columns".into(),
+        );
+    }
+    let table = snapshot
+        .objects
+        .iter()
+        .find(|object| object.instance_ref == viewport.table_instance_ref)
+        .ok_or("row viewport scroll table is absent from the current Source read")?;
+    let container = snapshot
+        .objects
+        .iter()
+        .find(|object| object.instance_ref == *scroll_container_instance_ref)
+        .ok_or("row viewport scroll container is absent from the current Source read")?;
+    // AXEnabled describes whether an AX element can be activated. This route
+    // sends a bounded wheel to the exact viewport, so eligibility comes from
+    // its actual AXScrollArea role, active-window ancestry, visible geometry,
+    // and current vertical ScrollState instead.
+    if table.role != "AXTable"
+        || table.secure
+        || table.window_id != window_id
+        || table.parent.as_ref() != Some(scroll_container_instance_ref)
+        || container.role != "AXScrollArea"
+        || container.secure
+        || !container.in_view
+        || container.window_id != window_id
+        || container
+            .scroll
+            .as_ref()
+            .is_none_or(|scroll| !scroll.valid() || scroll.vertical.is_none())
+        || viewport.scroll_container_instance_ref != *scroll_container_instance_ref
+        || !container.frame.contains_rect(&viewport.viewport_frame)
+        || !window.frame.contains_rect(&viewport.viewport_frame)
+    {
+        return Err(
+            "row viewport scroll does not match the actual active table and scroll container"
+                .into(),
+        );
+    }
+
+    let mut ordered_columns = Vec::with_capacity(viewport.columns.len());
+    for column in &viewport.columns {
+        let ax_index = column
+            .ax_index
+            .and_then(|index| u8::try_from(index).ok())
+            .ok_or("row viewport scroll requires each actual column AXIndex")?;
+        let header = column
+            .header
+            .as_ref()
+            .ok_or("row viewport scroll requires every actual column header")?;
+        if column.parent_instance_ref != viewport.table_instance_ref
+            || column.instance_ref.is_none()
+            || column.header_instance_ref.is_none()
+        {
+            return Err(
+                "row viewport scroll requires actual same-read column and header refs".into(),
+            );
+        }
+        ordered_columns.push(DeviceContextTableColumn {
+            ax_index,
+            header: header.clone(),
+            frame: column.frame,
+        });
+    }
+
+    let mut selector_columns = Vec::with_capacity(target.conditions.len());
+    for condition in &target.conditions {
+        let mut matches = ordered_columns
+            .iter()
+            .filter(|column| column.header == condition.column_name);
+        let Some(column) = matches.next() else {
+            return Err(
+                "row viewport scroll selector does not map to one exact actual column".into(),
+            );
+        };
+        if matches.next().is_some() {
+            return Err("row viewport scroll selector maps to duplicate actual columns".into());
+        }
+        selector_columns.push(DeviceContextRowSelectorColumn {
+            ax_index: column.ax_index,
+            header: column.header.clone(),
+            expected_value: expected_row_ui_value(&condition.value),
+        });
+    }
+
+    let objects: std::collections::BTreeMap<_, _> = snapshot
+        .objects
+        .iter()
+        .map(|object| (object.instance_ref.as_str(), object))
+        .collect();
+    if candidate.scroll_path.len() != target.table_scope.scroll_path.len() {
+        return Err("row viewport scroll census path length differs from the frozen scope".into());
+    }
+    let mut scroll_path = Vec::with_capacity(candidate.scroll_path.len());
+    for (part, expected) in candidate
+        .scroll_path
+        .iter()
+        .zip(&target.table_scope.scroll_path)
+    {
+        let object = objects
+            .get(part.instance_ref.as_str())
+            .copied()
+            .ok_or("row viewport scroll path ref is absent from this Source read")?;
+        if object.role != expected.role.ax_role()
+            || part.label != expected.label
+            || object.description.as_deref() != Some(part.label.as_str())
+            || object.frame != part.frame
+        {
+            return Err("row viewport scroll path differs from its actual Source ancestry".into());
+        }
+        scroll_path.push(device_context_object(object));
+    }
+    if scroll_path.last() != Some(&device_context_object(container)) {
+        return Err("row viewport scroll path does not end at the bound container".into());
+    }
+
+    let mut visible_rows = Vec::with_capacity(viewport.visible_rows.len());
+    for row in &viewport.visible_rows {
+        if !row.cells_complete || row.parent_instance_ref != viewport.table_instance_ref {
+            return Err(
+                "row viewport scroll requires complete actual cells for every visible row".into(),
+            );
+        }
+        let ax_index = row
+            .ax_index
+            .ok_or("row viewport scroll requires each visible row's actual global AXIndex")?;
+        let mut selector_values = Vec::with_capacity(target.conditions.len());
+        for (condition, selector) in target.conditions.iter().zip(&selector_columns) {
+            let mut matches = row
+                .cells
+                .iter()
+                .filter(|cell| cell.column_header.as_deref() == Some(&condition.column_name));
+            let Some(cell) = matches.next() else {
+                return Err(
+                    "row viewport scroll requires one known selector cell per visible row".into(),
+                );
+            };
+            if matches.next().is_some() {
+                return Err(
+                    "row viewport scroll found duplicate selector cells in a visible row".into(),
+                );
+            }
+            if cell.row_ax_index != Some(ax_index)
+                || cell.column_ax_index != Some(u32::from(selector.ax_index))
+                || cell.value.is_none()
+            {
+                return Err("row viewport scroll selector cell lacks exact row, column, or value provenance".into());
+            }
+            selector_values.push(cell.value.clone().unwrap());
+        }
+        visible_rows.push(DeviceContextVisibleRow {
+            ax_index,
+            frame: row.frame,
+            selector_values,
+        });
+    }
+
+    let witness = DeviceContextWitness::TableViewportScrollV1 {
+        app: Box::new(DeviceContextApp {
+            bundle_id: snapshot.app.bundle_id.clone(),
+            pid: snapshot.app.pid,
+        }),
+        window: Box::new(DeviceContextWindow {
+            window_id: window.window_id.clone(),
+            title: root.title.as_deref().map(normalize_label),
+            frame: window.frame,
+            kind: window.kind,
+            modal: window.modal,
+            owner_bundle_id: window.owner_bundle_id.clone(),
+        }),
+        table: device_context_object(table),
+        target: Box::new(DeviceContextTarget {
+            object: device_context_object(container),
+            group: container.group.as_deref().map(normalize_label),
+            scroll: container.scroll.clone(),
+        }),
+        scroll_path,
+        viewport_frame: viewport.viewport_frame,
+        table_scope: target.table_scope.clone(),
+        ordered_columns,
+        selector_columns,
+        visible_rows,
+    };
+    witness.validate()?;
+    let scope = BindingProofScope::TableViewportScroll {
+        table_instance_ref: viewport.table_instance_ref.clone(),
+        scroll_container_instance_ref: viewport.scroll_container_instance_ref.clone(),
+        viewport_frame: viewport.viewport_frame,
+        visible_rows_complete: viewport.visible_rows_complete,
+        columns_complete: viewport.columns_complete,
+        target: target.clone(),
+    };
+    scope.validate()?;
+    let fingerprint = instance_fingerprint(snapshot, container);
+    let continuity_kind = ObjectIdentityContinuity::ReadScoped;
+    let context_digest = row_viewport_scroll_context_digest(RowViewportScrollBindingClosure {
+        version: 1,
+        source_instance: &container.instance_ref,
+        snapshot_id: &snapshot.snapshot_id,
+        source_sequence: snapshot.source_sequence,
+        continuity_kind,
+        scope: &scope,
+        fingerprint: &fingerprint,
+        display_frame: container.frame,
+        device_context: &witness,
+    })?;
+    let continuity = BindingContinuityProof {
+        kind: continuity_kind,
+        source_sequence: snapshot.source_sequence,
+        context_digest,
+        scope,
+    };
+    continuity.validate()?;
+    Ok(BindingDerivationEvidence {
+        continuity,
+        device_context: witness,
+    })
+}
+
+/// Compile a single current LIST-04 editor stage. The frozen row remains
+/// Record-only; status is checked from that uniquely selected row's actual
+/// cell and the matching registered popup. The menu item stage rebinds every
+/// row/cell/editor fact from this read and carries only the prior opaque anchor.
+pub fn derive_row_popup_edit_binding_evidence(
+    snapshot: &StructureSnapshot,
+    static_scope: &BindingProofScope,
+    dynamic_scope: &RowPopupBindingScope,
+    now_ms: u64,
+    max_age_ms: u64,
+) -> Result<RowPopupEditBindingEvidence, String> {
+    let BindingProofScope::RowPopupEdit {
+        profile_id,
+        target,
+        value_column,
+        editor_semantic,
+        editor_label,
+        allowed_choices,
+        desired_choice,
+        ..
+    } = static_scope
+    else {
+        return Err("LIST-04 compiler requires the exact RowPopupEdit profile".into());
+    };
+    static_scope.validate()?;
+    dynamic_scope.validate()?;
+    snapshot.validate()?;
+    if max_age_ms == 0
+        || max_age_ms > 10_000
+        || now_ms < snapshot.observed_ms
+        || now_ms.saturating_sub(snapshot.observed_ms) >= max_age_ms
+        || snapshot.session_epoch == 0
+        || snapshot.source_sequence == 0
+        || snapshot.identity_boundary.is_none()
+        || snapshot.observer_coverage.state == super::source::SourceState::Unavailable
+        || snapshot.menu_context.is_some()
+        || snapshot.focus_context.is_some()
+        || snapshot.objects.iter().any(|object| object.secure)
+        || snapshot.windows.iter().any(|window| window.modal)
+    {
+        return Err(
+            "LIST-04 requires a fresh available watch read without generic menu/focus authority"
+                .into(),
+        );
+    }
+    let window_id = snapshot
+        .global_focus
+        .known_window_for_app(&snapshot.app)
+        .ok_or("LIST-04 requires the app and current active window to be known")?;
+    let windows: Vec<_> = snapshot
+        .windows
+        .iter()
+        .filter(|window| window.window_id == window_id)
+        .collect();
+    let [window] = windows.as_slice() else {
+        return Err("LIST-04 requires one exact current active window".into());
+    };
+    let roots: Vec<_> = snapshot
+        .objects
+        .iter()
+        .filter(|object| {
+            object.window_id == window_id && object.parent.is_none() && object.role == "AXWindow"
+        })
+        .collect();
+    let [root] = roots.as_slice() else {
+        return Err("LIST-04 requires the actual standard window root".into());
+    };
+    if snapshot.app.bundle_id != "com.lingxi.computer-user.mvp-fixture"
+        || window.owner_bundle_id != snapshot.app.bundle_id
+        || window.kind != LayerKind::Window
+        || window.modal
+        || root.subrole.as_deref() != Some("AXStandardWindow")
+        || root.frame != window.frame
+        || root.secure
+    {
+        return Err("LIST-04 requires the fixed fixture's active standard window".into());
+    }
+
+    let search = snapshot
+        .table_scope_search
+        .as_ref()
+        .ok_or("LIST-04 requires a same-read scoped Records table census")?;
+    if search.requested_scope != target.table_scope
+        || search.process_id != snapshot.app.pid
+        || search.window_id != window_id
+        || !matches!(
+            &search.state,
+            super::table_scope::TableScopeSearchState::Complete
+        )
+    {
+        return Err("LIST-04 table census differs from its exact frozen Record scope".into());
+    }
+    search.validate_against_snapshot(snapshot)?;
+    let projection = search
+        .row_popup_edit
+        .as_ref()
+        .ok_or("LIST-04 Source did not provide its dedicated row-popup projection")?;
+    if projection.profile_id != *profile_id {
+        return Err("LIST-04 Source popup projection profile differs from its frozen scope".into());
+    }
+    match (
+        dynamic_scope,
+        projection.anchor.as_ref(),
+        projection.menu_context.as_ref(),
+    ) {
+        (RowPopupBindingScope::Opener { anchor, .. }, Some(source), None)
+            if anchor.same_identity(source) => {}
+        (RowPopupBindingScope::Item { context, .. }, None, Some(source))
+            if context.same_identity(source) => {}
+        _ => return Err("LIST-04 Source popup stage differs from its exact dynamic scope".into()),
+    }
+    let candidate = search
+        .unique_candidate()
+        .ok_or("LIST-04 requires one unique Records table in the scoped census")?;
+    let viewport_matches: Vec<_> = snapshot
+        .table_viewports
+        .iter()
+        .filter(|viewport| viewport.table_instance_ref == candidate.table_instance_ref)
+        .collect();
+    let [viewport] = viewport_matches.as_slice() else {
+        return Err("LIST-04 requires one same-read table viewport for its scoped census".into());
+    };
+    if !viewport.visible_rows_complete
+        || !viewport.columns_complete
+        || viewport.visible_rows.is_empty()
+        || viewport.columns.len() != target.table_scope.column_headers.len()
+        || viewport.visible_rows.len() > 32
+    {
+        return Err("LIST-04 requires a complete bounded local row and column census".into());
+    }
+    let objects: std::collections::BTreeMap<_, _> = snapshot
+        .objects
+        .iter()
+        .map(|object| (object.instance_ref.as_str(), object))
+        .collect();
+    if candidate.scroll_path.len() != target.table_scope.scroll_path.len()
+        || candidate.scroll_path.len() != 2
+    {
+        return Err("LIST-04 scoped table path differs from its exact two-level profile".into());
+    }
+    let mut scroll_path = Vec::with_capacity(candidate.scroll_path.len());
+    for (part, expected) in candidate
+        .scroll_path
+        .iter()
+        .zip(&target.table_scope.scroll_path)
+    {
+        let object = objects
+            .get(part.instance_ref.as_str())
+            .copied()
+            .ok_or("LIST-04 scoped scroll ancestor is absent from the current Source read")?;
+        if part.label != expected.label
+            || object.role != expected.role.ax_role()
+            || object.description.as_deref() != Some(part.label.as_str())
+            || object.frame != part.frame
+            || object.secure
+            || object.window_id != window_id
+        {
+            return Err("LIST-04 scroll ancestry differs from its actual public scope".into());
+        }
+        scroll_path.push(device_context_object(object));
+    }
+    let table = objects
+        .get(candidate.table_instance_ref.as_str())
+        .copied()
+        .ok_or("LIST-04 scoped table is absent from the current Source read")?;
+    if table.role != "AXTable"
+        || table.window_id != window_id
+        || table.secure
+        || candidate.scroll_container_instance_ref
+            != candidate
+                .scroll_path
+                .last()
+                .expect("two-level path")
+                .instance_ref
+        || viewport.scroll_container_instance_ref != candidate.scroll_container_instance_ref
+    {
+        return Err("LIST-04 table is not the actual unique scoped table".into());
+    }
+
+    let mut ordered_columns = Vec::with_capacity(viewport.columns.len());
+    let mut seen_columns = std::collections::BTreeSet::new();
+    for column in &viewport.columns {
+        let ax_index = column
+            .ax_index
+            .and_then(|index| u8::try_from(index).ok())
+            .ok_or("LIST-04 requires every exact actual AXColumn index")?;
+        let header = column
+            .header
+            .as_ref()
+            .ok_or("LIST-04 requires every exact actual AXColumn header")?;
+        if column.parent_instance_ref != viewport.table_instance_ref
+            || column.instance_ref.is_none()
+            || column.header_instance_ref.is_none()
+            || !seen_columns.insert(header.as_str())
+        {
+            return Err("LIST-04 columns lack unique same-read AX identity".into());
+        }
+        ordered_columns.push(DeviceContextTableColumn {
+            ax_index,
+            header: header.clone(),
+            frame: column.frame,
+        });
+    }
+    let mut selector_columns = Vec::with_capacity(target.conditions.len());
+    for condition in &target.conditions {
+        let mut matches = ordered_columns
+            .iter()
+            .filter(|column| column.header == condition.column_name);
+        let Some(column) = matches.next() else {
+            return Err("LIST-04 Record selector does not map to one exact actual column".into());
+        };
+        if matches.next().is_some() {
+            return Err("LIST-04 Record selector maps to duplicate actual columns".into());
+        }
+        selector_columns.push(DeviceContextRowSelectorColumn {
+            ax_index: column.ax_index,
+            header: column.header.clone(),
+            expected_value: expected_row_ui_value(&condition.value),
+        });
+    }
+    if !ordered_columns_match_scope(&ordered_columns, &target.table_scope)
+        || !selector_conditions_match(&target.conditions, &selector_columns)
+    {
+        return Err("LIST-04 actual columns differ from the immutable Record selector".into());
+    }
+
+    let mut visible_rows = Vec::with_capacity(viewport.visible_rows.len());
+    let mut target_rows = Vec::new();
+    for row in &viewport.visible_rows {
+        if !row.cells_complete || row.parent_instance_ref != viewport.table_instance_ref {
+            return Err("LIST-04 requires complete cells for every current visible row".into());
+        }
+        let ax_index = row
+            .ax_index
+            .ok_or("LIST-04 requires each current visible row AXIndex")?;
+        let selected = row
+            .selected
+            .ok_or("LIST-04 requires actual selected state for every current visible row")?;
+        let mut selector_values = Vec::with_capacity(selector_columns.len());
+        for selector in &selector_columns {
+            let mut cells = row
+                .cells
+                .iter()
+                .filter(|cell| cell.column_header.as_deref() == Some(selector.header.as_str()));
+            let Some(cell) = cells.next() else {
+                return Err(
+                    "LIST-04 needs one known Record selector cell for each visible row".into(),
+                );
+            };
+            if cells.next().is_some()
+                || cell.row_ax_index != Some(ax_index)
+                || cell.column_ax_index != Some(u32::from(selector.ax_index))
+            {
+                return Err(
+                    "LIST-04 visible row has duplicate or mismatched selector cell provenance"
+                        .into(),
+                );
+            }
+            selector_values.push(
+                cell.value
+                    .clone()
+                    .ok_or("LIST-04 requires a known public Record value for every visible row")?,
+            );
+        }
+        let row_witness = DeviceContextRowPopupRow {
+            ax_index,
+            frame: row.frame,
+            selected,
+            selector_values,
+        };
+        if row_witness.selector_values
+            == selector_columns
+                .iter()
+                .map(|selector| selector.expected_value.clone())
+                .collect::<Vec<_>>()
+        {
+            target_rows.push((row, row_witness.clone()));
+        }
+        visible_rows.push(row_witness);
+    }
+    if target_rows.len() != 1
+        || !target_rows[0].1.selected
+        || visible_rows.iter().filter(|row| row.selected).count() != 1
+    {
+        return Err(
+            "LIST-04 requires the unique frozen Record row to be the only selected visible row"
+                .into(),
+        );
+    }
+    let (source_row, target_row) = &target_rows[0];
+    let status_column = ordered_columns
+        .iter()
+        .find(|column| column.header == *value_column)
+        .ok_or("LIST-04 Status column is absent from the actual ordered column set")?;
+    let mut status_cells = source_row
+        .cells
+        .iter()
+        .filter(|cell| cell.column_header.as_deref() == Some(value_column.as_str()));
+    let status_source = status_cells
+        .next()
+        .ok_or("LIST-04 selected Record row has no exact Status cell")?;
+    if status_cells.next().is_some()
+        || status_source.row_ax_index != Some(target_row.ax_index)
+        || status_source.column_ax_index != Some(u32::from(status_column.ax_index))
+    {
+        return Err("LIST-04 Status cell is duplicate or belongs to a different row/column".into());
+    }
+    let status_cell = DeviceContextRowPopupCell {
+        row_ax_index: target_row.ax_index,
+        column_ax_index: status_column.ax_index,
+        header: value_column.clone(),
+        frame: status_source.frame,
+        value: status_source
+            .value
+            .clone()
+            .ok_or("LIST-04 selected Status cell has no known public value")?,
+    };
+    let current_status = match &status_cell.value {
+        UiValue::Text(value) if allowed_choices.contains(value) => value,
+        _ => {
+            return Err(
+                "LIST-04 selected Status value is outside its exact finite choice set".into(),
+            );
+        }
+    };
+    if current_status == desired_choice {
+        return Err("LIST-04 edit stage is unnecessary because the selected row already has the desired value".into());
+    }
+
+    let (anchor, source_menu_context) = match dynamic_scope {
+        RowPopupBindingScope::Opener { anchor, .. } => (anchor.as_ref(), None),
+        RowPopupBindingScope::Item { context, .. } => (&context.opener, Some(context.as_ref())),
+    };
+    let expected_scroll_ref = &candidate.scroll_path[0].instance_ref;
+    let popup_objects: Vec<_> = snapshot
+        .objects
+        .iter()
+        .filter(|object| {
+            object.role == "AXPopUpButton"
+                && object.window_id == window_id
+                && !object.secure
+                && object.enabled
+                && object.in_view
+                && object.actions.contains(&AxActionName::ShowMenu)
+                && normalize_label(
+                    object
+                        .title
+                        .as_deref()
+                        .or(object.description.as_deref())
+                        .unwrap_or(""),
+                ) == normalize_label(editor_label)
+                && nearest_source_scroll_ancestor(snapshot, object)
+                    .is_some_and(|scroll| &scroll.instance_ref == expected_scroll_ref)
+                && object.value.as_ref() == Some(&status_cell.value)
+        })
+        .collect();
+    let [popup_object] = popup_objects.as_slice() else {
+        return Err(
+            "LIST-04 requires one enabled visible Status popup bound to the selected cell value"
+                .into(),
+        );
+    };
+    let mut popup_fingerprint = instance_fingerprint(snapshot, popup_object);
+    popup_fingerprint.scroll_container =
+        Some(normalize_label(&target.table_scope.scroll_path[0].label));
+    let popup_frame = popup_object.frame;
+    if popup_fingerprint != anchor.popup_fingerprint || popup_frame != anchor.popup_frame {
+        return Err(
+            "LIST-04 current Status popup does not rebind to the Source-retained public anchor"
+                .into(),
+        );
+    }
+    let popup = DeviceContextRowPopupControl {
+        fingerprint: DeviceContextFingerprint::from_instance(&popup_fingerprint),
+        frame: popup_frame,
+        enabled: popup_object.enabled,
+        in_view: popup_object.in_view,
+        show_menu_action_available: popup_object.actions.contains(&AxActionName::ShowMenu),
+        nearest_scroll_container: normalize_label(&target.table_scope.scroll_path[0].label),
+        current_value: status_cell.value.clone(),
+    };
+
+    let (stage, input_target, input_fingerprint, input_frame) = if let Some(context) =
+        source_menu_context
+    {
+        let menus: Vec<_> = snapshot
+            .objects
+            .iter()
+            .filter(|object| {
+                object.role == "AXMenu"
+                    && object.window_id == window_id
+                    && object.parent.as_ref() == Some(&popup_object.instance_ref)
+                    && !object.secure
+                    && object.enabled
+                    && object.in_view
+                    && object.frame == context.menu_frame
+                    && instance_fingerprint(snapshot, object) == context.menu_fingerprint
+            })
+            .collect();
+        let [menu_object] = menus.as_slice() else {
+            return Err("LIST-04 choice read does not contain the exact current popup menu".into());
+        };
+        let mut menu_item_objects: Vec<_> = snapshot
+            .objects
+            .iter()
+            .filter(|object| {
+                object.role == "AXMenuItem"
+                    && object.parent.as_ref() == Some(&menu_object.instance_ref)
+                    && object.window_id == window_id
+            })
+            .collect();
+        menu_item_objects.sort_by_key(|object| object.instance_ref.as_str());
+        if menu_item_objects.len() != allowed_choices.len() {
+            return Err("LIST-04 menu must contain exactly the finite registered choices".into());
+        }
+        let mut items = Vec::with_capacity(menu_item_objects.len());
+        let mut choice_targets = Vec::new();
+        for item in menu_item_objects {
+            let label = item
+                .title
+                .as_deref()
+                .or(item.description.as_deref())
+                .unwrap_or("")
+                .to_string();
+            if !allowed_choices.contains(&label) || item.secure || !item.enabled || !item.in_view {
+                return Err("LIST-04 menu includes an unknown, disabled or hidden choice".into());
+            }
+            let fingerprint = instance_fingerprint(snapshot, item);
+            if label == *desired_choice {
+                choice_targets.push((item, fingerprint.clone()));
+            }
+            items.push(DeviceContextRowPopupMenuItem {
+                fingerprint: DeviceContextFingerprint::from_instance(&fingerprint),
+                frame: item.frame,
+                label,
+                direct_child: true,
+                enabled: item.enabled,
+                in_view: item.in_view,
+            });
+        }
+        let [(item, fingerprint)] = choice_targets.as_slice() else {
+            return Err("LIST-04 menu must contain one exact desired choice item".into());
+        };
+        let menu_fp = DeviceContextFingerprint::from_instance(&context.menu_fingerprint);
+        let stage = DeviceContextRowPopupStage::Choice {
+            menu_fingerprint: Box::new(menu_fp),
+            menu_frame: context.menu_frame,
+            drawing_window: DeviceContextDrawingWindow {
+                window_id: context.drawing_window.window_id,
+                owner_pid: context.drawing_window.owner_pid,
+                layer: context.drawing_window.layer,
+                frame: context.drawing_window.frame,
+            },
+            items,
+        };
+        (stage, *item, (*fingerprint).clone(), item.frame)
+    } else {
+        if !matches!(dynamic_scope, RowPopupBindingScope::Opener { .. }) {
+            return Err("LIST-04 opener stage requires its current popup anchor".into());
+        }
+        (
+            DeviceContextRowPopupStage::Opener,
+            *popup_object,
+            popup_fingerprint.clone(),
+            popup_frame,
+        )
+    };
+    let witness = DeviceContextWitness::RowPopupEditV1 {
+        stage: Box::new(stage),
+        app: Box::new(DeviceContextApp {
+            bundle_id: snapshot.app.bundle_id.clone(),
+            pid: snapshot.app.pid,
+        }),
+        window: Box::new(DeviceContextWindow {
+            window_id: window.window_id.clone(),
+            title: root.title.as_deref().map(normalize_label),
+            frame: window.frame,
+            kind: window.kind,
+            modal: window.modal,
+            owner_bundle_id: window.owner_bundle_id.clone(),
+        }),
+        table: device_context_object(table),
+        scroll_path,
+        viewport_frame: viewport.viewport_frame,
+        table_scope: target.table_scope.clone(),
+        ordered_columns,
+        selector_columns,
+        visible_rows,
+        status_cell,
+        popup: Box::new(popup),
+    };
+    witness.validate()?;
+    let fingerprint = input_fingerprint;
+    let continuity_kind = input_target.identity_continuity;
+    let editor_binding = BindingRef::new(editor_semantic.as_str())
+        .map_err(|_| "LIST-04 editor semantic cannot be used as the proof binding")?;
+    let context_digest = row_popup_edit_context_digest(RowPopupEditBindingClosure {
+        version: 1,
+        source_instance: &input_target.instance_ref,
+        snapshot_id: &snapshot.snapshot_id,
+        source_sequence: snapshot.source_sequence,
+        continuity_kind,
+        static_scope,
+        dynamic_scope,
+        binding: &editor_binding,
+        fingerprint: &fingerprint,
+        display_frame: input_frame,
+        device_context: &witness,
+    })?;
+    let continuity = BindingContinuityProof {
+        kind: continuity_kind,
+        source_sequence: snapshot.source_sequence,
+        context_digest,
+        scope: static_scope.clone(),
+    };
+    continuity.validate()?;
+    Ok(RowPopupEditBindingEvidence {
+        instance: input_target.instance_ref.clone(),
+        fingerprint,
+        display_frame: input_frame,
+        continuity,
+        device_context: witness,
+    })
+}
+
+/// Compile one current LIST-01 page-radio transition from the exact Source
+/// read. The projection is revalidated against its frozen row scope, and the
+/// navigation proof is regenerated from that same projection before a
+/// value-only Device witness is created.
+pub fn derive_row_revisit_navigation_binding_evidence(
+    snapshot: &StructureSnapshot,
+    projection: &RowRevisitSourceProjection,
+    navigation_proof: &RowRevisitNavigationProof,
+    static_scope: &RowRevisitNavigationBindingScope,
+    now_ms: u64,
+    max_age_ms: u64,
+) -> Result<RowRevisitNavigationBindingEvidence, String> {
+    static_scope.validate()?;
+    snapshot.validate()?;
+    if max_age_ms == 0
+        || max_age_ms > 10_000
+        || now_ms < snapshot.observed_ms
+        || now_ms.saturating_sub(snapshot.observed_ms) >= max_age_ms
+        || snapshot.session_epoch == 0
+        || snapshot.source_sequence == 0
+        || snapshot.identity_boundary.is_none()
+        || snapshot.observer_coverage.state == super::source::SourceState::Unavailable
+        || snapshot.menu_context.is_some()
+        || !snapshot.menu_anchors.is_empty()
+        || snapshot.focus_context.is_some()
+        || snapshot.modal_context.is_some()
+        || snapshot.modal_completion_context.is_some()
+        || snapshot.modal_parent_activation_context.is_some()
+        || snapshot.objects.iter().any(|object| object.secure)
+        || snapshot.windows.iter().any(|window| window.modal)
+    {
+        return Err("LIST-01 navigation requires a fresh available nonmodal Source read".into());
+    }
+
+    let scope = match static_scope.profile_id.as_str() {
+        "list01-saved-views-en-v1" => {
+            RowRevisitScope::list01_saved_views_en(static_scope.target.clone())?
+        }
+        "list01-saved-views-zh-v1" => {
+            RowRevisitScope::list01_saved_views_zh(static_scope.target.clone())?
+        }
+        _ => return Err("LIST-01 navigation scope is not registered".into()),
+    };
+    projection.validate_for_scope(&scope, snapshot)?;
+    let current_navigation = projection.transition_for_current_page(&scope, snapshot)?;
+    if current_navigation != *navigation_proof
+        || RowRevisitNavigationBindingScope::from_navigation_proof(navigation_proof)?
+            != *static_scope
+    {
+        return Err("LIST-01 transition differs from its exact current Source read".into());
+    }
+
+    let window_id = projection.read.window.origin_window_id.as_str();
+    let windows: Vec<_> = snapshot
+        .windows
+        .iter()
+        .filter(|window| window.window_id == window_id)
+        .collect();
+    let [window] = windows.as_slice() else {
+        return Err("LIST-01 binding requires one exact current normal window".into());
+    };
+    let roots: Vec<_> = snapshot
+        .objects
+        .iter()
+        .filter(|object| {
+            object.window_id == window_id
+                && object.role == "AXWindow"
+                && object.parent.is_none()
+        })
+        .collect();
+    let [root] = roots.as_slice() else {
+        return Err("LIST-01 binding requires one exact actual AXWindow root".into());
+    };
+    if root.subrole.as_deref() != Some("AXStandardWindow")
+        || root.frame != window.frame
+        || window.kind != LayerKind::Window
+        || window.modal
+        || window.owner_bundle_id != snapshot.app.bundle_id
+        || root.secure
+    {
+        return Err("LIST-01 binding requires the exact normal standard window".into());
+    }
+
+    let direct_children: Vec<_> = snapshot
+        .objects
+        .iter()
+        .filter(|object| {
+            object.window_id == window_id && object.parent.as_ref() == Some(&root.instance_ref)
+        })
+        .collect();
+    if direct_children.len() != usize::from(projection.navigation_census.scanned_nodes) {
+        return Err("LIST-01 Device witness differs from the closed Source child census".into());
+    }
+    let target_matches: Vec<_> = direct_children
+        .iter()
+        .enumerate()
+        .filter(|(_, object)| object.instance_ref == navigation_proof.target_instance_ref)
+        .collect();
+    let [(target_child_index, target)] = target_matches.as_slice() else {
+        return Err("LIST-01 destination must be one current direct child of AXWindow".into());
+    };
+    if target.role != "AXRadioButton"
+        || target.frame != navigation_proof.navigation_frame
+        || target.parent.as_ref() != Some(&root.instance_ref)
+        || target.secure
+    {
+        return Err("LIST-01 destination differs from its exact current page radio".into());
+    }
+    let target_child_index = u8::try_from(*target_child_index)
+        .map_err(|_| "LIST-01 destination index exceeds its bounded direct-child census")?;
+
+    let children = direct_children
+        .iter()
+        .map(|object| DeviceContextRowRevisitChild {
+            object: device_context_object(object),
+            secure: object.secure,
+            enabled: (object.role == "AXRadioButton").then_some(object.enabled),
+            in_view: object.in_view,
+            group: object.group.as_ref().map(|group| normalize_label(group)),
+            has_scroll: object.role == "AXScrollArea" || object.scroll.is_some(),
+            selected: if object.role == "AXRadioButton" {
+                match object.value.as_ref() {
+                    Some(UiValue::Bool(value)) => Some(*value),
+                    _ => None,
+                }
+            } else {
+                None
+            },
+            press_action: object.actions.contains(&AxActionName::Press),
+        })
+        .collect();
+    let device_context = DeviceContextWitness::RowRevisitNavigationV1 {
+        transition: static_scope.transition,
+        app: Box::new(DeviceContextApp {
+            bundle_id: snapshot.app.bundle_id.clone(),
+            pid: snapshot.app.pid,
+        }),
+        window: Box::new(DeviceContextWindow {
+            window_id: window.window_id.clone(),
+            title: None,
+            frame: window.frame,
+            kind: window.kind,
+            modal: window.modal,
+            owner_bundle_id: window.owner_bundle_id.clone(),
+        }),
+        root: device_context_object(root),
+        source: Box::new(projection.read.window.clone()),
+        children,
+        target_child_index,
+    };
+    device_context.validate()?;
+
+    let fingerprint = InstanceFingerprint {
+        app: snapshot.app.bundle_id.clone(),
+        app_pid: snapshot.app.pid,
+        window_id: window.window_id.clone(),
+        ancestor_roles: vec!["AXWindow".into()],
+        group: None,
+        role: target.role.clone(),
+        subrole: target.subrole.clone(),
+        label: normalize_label(
+            target
+                .title
+                .as_deref()
+                .or(target.description.as_deref())
+                .unwrap_or_default(),
+        ),
+        sibling_index: u32::from(target_child_index),
+        frame: [
+            target.frame.x,
+            target.frame.y,
+            target.frame.width,
+            target.frame.height,
+        ]
+        .map(|value| value.round() as i64),
+        scroll_container: None,
+    };
+    fingerprint.validate()?;
+    let scope = BindingProofScope::RowRevisitNavigationV1 {
+        scope: static_scope.clone(),
+    };
+    scope.validate()?;
+    let semantic = static_scope.destination_semantic()?;
+    let binding = BindingRef::new(semantic)
+        .map_err(|_| "LIST-01 destination semantic cannot be used as a proof binding")?;
+    let display_frame = target.frame;
+    // LIST-01 authority is strictly one-read even when Source can track the
+    // AX element across notifications. Keep that broader Source fact in the
+    // snapshot/witness inputs, but bind this purpose-specific proof to only
+    // the current sequence.
+    let continuity_kind = ObjectIdentityContinuity::ReadScoped;
+    let context_digest = row_revisit_navigation_context_digest(RowRevisitNavigationBindingClosure {
+        version: 1,
+        source_instance: &target.instance_ref,
+        snapshot_id: &snapshot.snapshot_id,
+        source_sequence: snapshot.source_sequence,
+        continuity_kind,
+        static_scope: &scope,
+        binding: &binding,
+        fingerprint: &fingerprint,
+        display_frame,
+        device_context: &device_context,
+    })?;
+    let continuity = BindingContinuityProof {
+        kind: continuity_kind,
+        source_sequence: snapshot.source_sequence,
+        context_digest,
+        scope,
+    };
+    continuity.validate()?;
+    Ok(RowRevisitNavigationBindingEvidence {
+        binding,
+        instance: target.instance_ref.clone(),
+        snapshot_id: snapshot.snapshot_id.clone(),
+        fingerprint,
+        display_frame,
+        continuity,
+        device_context,
+    })
+}
+
+/// Compile one exact MODAL action stage from the current typed Source read.
+/// The returned target is the current button/popup; category choice coordinates
+/// are derived separately from the same bounded menu witness.
+pub fn derive_modal_binding_evidence(
+    snapshot: &StructureSnapshot,
+    allowed_scope: &AllowedModalScope,
+    modal_scope: &ModalBindingScope,
+    pinned_parent_window_id: &str,
+    now_ms: u64,
+    max_age_ms: u64,
+) -> Result<ModalBindingEvidence, String> {
+    allowed_scope.validate()?;
+    modal_scope.validate()?;
+    snapshot.validate()?;
+    if max_age_ms == 0
+        || max_age_ms > 10_000
+        || now_ms < snapshot.observed_ms
+        || now_ms.saturating_sub(snapshot.observed_ms) >= max_age_ms
+        || snapshot.session_epoch == 0
+        || snapshot.source_sequence == 0
+    {
+        return Err("MODAL binding requires a fresh bounded Source read".into());
+    }
+    let source = snapshot
+        .modal_context
+        .as_ref()
+        .ok_or("MODAL binding requires its current scoped Source context")?;
+    if source.parent.window_id != pinned_parent_window_id {
+        return Err("MODAL Source parent differs from its trusted fixed window".into());
+    }
+    let context = compile_modal_device_context(
+        snapshot,
+        allowed_scope,
+        modal_scope,
+        pinned_parent_window_id,
+        now_ms,
+        max_age_ms,
+    )?;
+    let control = source
+        .controls
+        .first()
+        .ok_or("MODAL Source context has no unique current control")?;
+    let matches: Vec<_> = snapshot
+        .objects
+        .iter()
+        .filter(|object| object.instance_ref == control.instance_ref)
+        .collect();
+    let [target] = matches.as_slice() else {
+        return Err("MODAL evidence reference is not one current Source object".into());
+    };
+    let fingerprint = control.fingerprint.clone();
+    let display_frame = control.frame;
+    if target.frame != display_frame
+        || target.window_id != source.sheet.window_id
+        || target.secure
+        || !target.in_view
+    {
+        return Err("MODAL control binding differs from its exact current Source object".into());
+    }
+
+    let semantic = modal_control_semantic(allowed_scope)?;
+    let binding = BindingRef::new(semantic)
+        .map_err(|_| "MODAL semantic cannot be used as its proof binding")?;
+    let scope = BindingProofScope::ModalV1 {
+        allowed_scope: allowed_scope.clone(),
+    };
+    scope.validate()?;
+    let witness = DeviceContextWitness::ModalSheetV1 {
+        context: Box::new(context),
+    };
+    witness.validate()?;
+    let continuity_kind = target.identity_continuity;
+    let context_digest = modal_context_digest(ModalBindingClosure {
+        version: 1,
+        source_instance: &target.instance_ref,
+        snapshot_id: &snapshot.snapshot_id,
+        source_sequence: snapshot.source_sequence,
+        continuity_kind,
+        static_scope: &scope,
+        dynamic_scope: modal_scope,
+        binding: &binding,
+        fingerprint: &fingerprint,
+        display_frame,
+        device_context: &witness,
+    })?;
+    let continuity = BindingContinuityProof {
+        kind: continuity_kind,
+        source_sequence: snapshot.source_sequence,
+        context_digest,
+        scope,
+    };
+    continuity.validate()?;
+    Ok(ModalBindingEvidence {
+        instance: target.instance_ref.clone(),
+        fingerprint,
+        display_frame,
+        continuity,
+        device_context: witness,
+        modal_scope: modal_scope.clone(),
     })
 }
 
@@ -3130,6 +6811,26 @@ fn compile_binding_context_with_row_selection(
         }
         BindingProofScope::WholeStructure => {}
         BindingProofScope::TableViewport { .. } => scope.validate()?,
+        BindingProofScope::TableViewportScroll { .. } => {
+            return Err(
+                "row viewport scroll evidence must use derive_row_viewport_scroll_binding_evidence"
+                    .into(),
+            );
+        }
+        BindingProofScope::RowPopupEdit { .. } => {
+            return Err("LIST-04 row popup evidence must use its dedicated typed compiler".into());
+        }
+        BindingProofScope::ModalV1 { .. } => {
+            return Err("MODAL evidence must use its dedicated typed compiler".into());
+        }
+        BindingProofScope::ModalParentActivationV1 { .. } => {
+            return Err(
+                "MODAL parent activation evidence must use its dedicated typed compiler".into(),
+            );
+        }
+        BindingProofScope::RowRevisitNavigationV1 { .. } => {
+            return Err("LIST-01 navigation evidence must use its dedicated typed compiler".into());
+        }
         BindingProofScope::WindowRoot { .. } => {
             return Err("window-root evidence must use derive_window_root_binding_evidence".into());
         }
@@ -3451,6 +7152,21 @@ fn compile_binding_context_with_row_selection(
             BindingProofScope::TableViewport { .. } => Ok(DeviceContextWitness::Unsupported {
                 reason: DeviceContextUnsupportedReason::TableViewport,
             }),
+            BindingProofScope::TableViewportScroll { .. } => {
+                Err("row viewport scroll evidence requires its dedicated typed compiler".into())
+            }
+            BindingProofScope::RowPopupEdit { .. } => {
+                Err("LIST-04 row popup evidence requires its dedicated typed compiler".into())
+            }
+            BindingProofScope::ModalV1 { .. } => {
+                Err("MODAL sheet evidence requires its dedicated typed compiler".into())
+            }
+            BindingProofScope::ModalParentActivationV1 { .. } => {
+                Err("MODAL parent activation evidence requires its dedicated typed compiler".into())
+            }
+            BindingProofScope::RowRevisitNavigationV1 { .. } => {
+                Err("LIST-01 navigation evidence requires its dedicated typed compiler".into())
+            }
             BindingProofScope::WindowRoot { .. } => {
                 Err("window-root evidence cannot be compiled from a generic target closure".into())
             }
@@ -4195,6 +7911,23 @@ fn select_table_viewport<'a>(
 ) -> Result<Option<&'a TableViewport>, String> {
     let explicit = match scope {
         BindingProofScope::WholeStructure => None,
+        BindingProofScope::TableViewportScroll { .. } => {
+            return Err(
+                "row viewport scroll binding has its own exact table/container compiler".into(),
+            );
+        }
+        BindingProofScope::RowPopupEdit { .. } => {
+            return Err("LIST-04 row popup binding has its own exact Source compiler".into());
+        }
+        BindingProofScope::ModalV1 { .. } => {
+            return Err("MODAL sheet binding has its own exact Source compiler".into());
+        }
+        BindingProofScope::ModalParentActivationV1 { .. } => {
+            return Err("MODAL parent activation binding has its own exact Source compiler".into());
+        }
+        BindingProofScope::RowRevisitNavigationV1 { .. } => {
+            return Err("LIST-01 navigation binding has its own exact Source compiler".into());
+        }
         BindingProofScope::WindowRoot { .. } => {
             return Err("window-root scope has no generic target table viewport".into());
         }
@@ -4722,7 +8455,12 @@ mod tests {
             clock_domain: "sim/1/monotonic".into(),
             identity_boundary: None,
             frame_ref: None,
+            modal_context: None,
+            modal_completion_context: None,
+            modal_parent_activation_context: None,
+            row_revisit: None,
             owned_document_evidence: None,
+            owned_untitled_document_evidence: None,
             source_sequence: 1,
             observed_ms: 1,
             app: AppIdentity {
@@ -5193,6 +8931,433 @@ mod tests {
         result
     }
 
+    fn row_viewport_scroll_target() -> RowTargetSpec {
+        use super::super::task::{
+            ExpectedValue, RowColumnConditionSpec, RowContainerRole, RowContainerScope,
+        };
+
+        RowTargetSpec {
+            table_scope: RowTableScope {
+                scroll_path: vec![RowContainerScope {
+                    role: RowContainerRole::AxScrollArea,
+                    label: "Projects".into(),
+                }],
+                column_headers: vec!["Name".into(), "Status".into()],
+            },
+            conditions: vec![
+                RowColumnConditionSpec {
+                    column_name: "Name".into(),
+                    value: ExpectedValue::Text {
+                        value: "Missing target".into(),
+                    },
+                },
+                RowColumnConditionSpec {
+                    column_name: "Status".into(),
+                    value: ExpectedValue::Text {
+                        value: "Archived".into(),
+                    },
+                },
+            ],
+        }
+    }
+
+    fn row_viewport_scroll_snapshot() -> StructureSnapshot {
+        use super::super::source::{ScrollAxisState, ScrollState};
+        use super::super::table_scope::{
+            TableScopeCandidate, TableScopePathElement, TableScopeSearch, TableScopeSearchState,
+        };
+
+        let mut snapshot = row_selection_snapshot();
+        let target = row_viewport_scroll_target();
+        let container = &mut snapshot.objects[1];
+        container.scroll = Some(ScrollState {
+            horizontal: None,
+            vertical: Some(ScrollAxisState {
+                value: 0.0,
+                min: Some(0.0),
+                max: Some(600.0),
+            }),
+        });
+        let path = TableScopePathElement {
+            instance_ref: container.instance_ref.clone(),
+            label: "Projects".into(),
+            frame: container.frame,
+        };
+        snapshot.table_scope_search = Some(TableScopeSearch {
+            row_popup_edit: None,
+            requested_scope: target.table_scope.clone(),
+            process_id: snapshot.app.pid,
+            window_id: "w1".into(),
+            state: TableScopeSearchState::Complete,
+            candidates: vec![TableScopeCandidate {
+                table_instance_ref: ObjectRef::new("table").unwrap(),
+                scroll_container_instance_ref: ObjectRef::new("scroll").unwrap(),
+                scroll_path: vec![path],
+                column_headers: vec!["Name".into(), "Status".into()],
+            }],
+        });
+        update_identity_coverage(&mut snapshot);
+        snapshot.validate().unwrap();
+        snapshot
+    }
+
+    #[test]
+    fn row_viewport_scroll_has_a_separate_exact_local_census_proof() {
+        let snapshot = row_viewport_scroll_snapshot();
+        let target = row_viewport_scroll_target();
+        let container = snapshot
+            .objects
+            .iter()
+            .find(|object| object.instance_ref.as_str() == "scroll")
+            .unwrap();
+        let evidence = derive_row_viewport_scroll_binding_evidence(
+            &snapshot,
+            &target,
+            &container.instance_ref,
+            2,
+            100,
+        )
+        .unwrap();
+        let proof = proof_from_evidence(&snapshot, container, evidence);
+
+        assert!(proof.supports_row_viewport_scroll());
+        assert!(!proof.supports_native_input());
+        assert!(!proof.supports_row_selection());
+        assert!(!proof.supports_execution_domain(ExecutionDomain::ForegroundNative));
+        assert_eq!(
+            proof.row_viewport_scroll_point(),
+            Some(snapshot.table_viewports[0].viewport_frame.center())
+        );
+        proof.validate().unwrap();
+        let wire = serde_json::to_value(&proof).unwrap();
+        assert_eq!(wire["continuity"]["scope"]["kind"], "table_viewport_scroll");
+        assert_eq!(wire["device_context"]["scope"], "table_viewport_scroll_v1");
+        assert_eq!(
+            wire["device_context"]["table_scope"],
+            serde_json::to_value(target.table_scope).unwrap()
+        );
+    }
+
+    #[test]
+    fn row_viewport_scroll_allows_virtual_table_extent_outside_window() {
+        use super::super::task::{ExpectedValue, RowColumnConditionSpec, RowTargetSpec};
+
+        let (snapshot, table_scope, _) = scoped_window_fixture();
+        let target = RowTargetSpec {
+            table_scope,
+            conditions: vec![RowColumnConditionSpec {
+                column_name: "归档项目".into(),
+                value: ExpectedValue::Text {
+                    value: "已归档项目 101".into(),
+                },
+            }],
+        };
+        let viewport = &snapshot.table_viewports[0];
+        let active_window_id = &snapshot.window_context.as_ref().unwrap().origin_window_id;
+        let window = snapshot
+            .windows
+            .iter()
+            .find(|window| &window.window_id == active_window_id)
+            .expect("fixture viewport has an actual window");
+        let table = snapshot
+            .objects
+            .iter()
+            .find(|object| object.instance_ref == viewport.table_instance_ref)
+            .expect("fixture viewport has an actual AXTable");
+        assert!(!window.frame.contains_rect(&table.frame));
+        assert!(window.frame.contains_rect(&viewport.viewport_frame));
+        assert!(table.frame.intersects(&viewport.viewport_frame));
+
+        let container = snapshot
+            .objects
+            .iter()
+            .find(|object| object.instance_ref == viewport.scroll_container_instance_ref)
+            .expect("fixture viewport has its exact AXScrollArea");
+        let evidence = derive_row_viewport_scroll_binding_evidence(
+            &snapshot,
+            &target,
+            &container.instance_ref,
+            snapshot.observed_ms + 1,
+            5_000,
+        )
+        .expect("full virtual table extent may extend beyond the active window");
+        let proof = proof_from_evidence(&snapshot, container, evidence);
+        assert!(proof.supports_row_viewport_scroll());
+        proof.validate().unwrap();
+    }
+
+    #[test]
+    fn row_viewport_scroll_has_its_own_bounded_complete_census_size() {
+        use super::super::source::UiValue;
+        use super::super::task::{ExpectedValue, RowColumnConditionSpec, RowTargetSpec};
+
+        let (snapshot, table_scope, _) = scoped_window_fixture();
+        let target = RowTargetSpec {
+            table_scope,
+            conditions: vec![RowColumnConditionSpec {
+                column_name: "归档项目".into(),
+                value: ExpectedValue::Text {
+                    value: "已归档项目 101".into(),
+                },
+            }],
+        };
+        let viewport = &snapshot.table_viewports[0];
+        let container = snapshot
+            .objects
+            .iter()
+            .find(|object| object.instance_ref == viewport.scroll_container_instance_ref)
+            .unwrap();
+        let evidence = derive_row_viewport_scroll_binding_evidence(
+            &snapshot,
+            &target,
+            &container.instance_ref,
+            snapshot.observed_ms + 1,
+            5_000,
+        )
+        .unwrap();
+        let witness = evidence.device_context;
+        let bytes = serde_json::to_vec(&witness).unwrap();
+        assert!(bytes.len() > MAX_DEVICE_CONTEXT_WITNESS_BYTES);
+        assert!(bytes.len() <= MAX_TABLE_VIEWPORT_SCROLL_WITNESS_BYTES);
+        witness.validate().unwrap();
+
+        let mut oversized = witness;
+        let DeviceContextWitness::TableViewportScrollV1 { visible_rows, .. } = &mut oversized
+        else {
+            unreachable!("the fixture compiles to the dedicated scroll witness");
+        };
+        for row in visible_rows {
+            row.selector_values[0] = UiValue::Text("x".repeat(512));
+        }
+        assert!(
+            serde_json::to_vec(&oversized).unwrap().len() > MAX_TABLE_VIEWPORT_SCROLL_WITNESS_BYTES
+        );
+        assert!(
+            oversized
+                .validate()
+                .unwrap_err()
+                .contains("5120-byte bound")
+        );
+    }
+
+    #[test]
+    fn row_viewport_scroll_uses_vertical_state_not_ax_activatability() {
+        let target = row_viewport_scroll_target();
+        let mut snapshot = row_viewport_scroll_snapshot();
+        let container = snapshot
+            .objects
+            .iter_mut()
+            .find(|object| object.instance_ref.as_str() == "scroll")
+            .unwrap();
+        container.enabled = false;
+        snapshot.validate().unwrap();
+
+        let scroll_container_ref = ObjectRef::new("scroll").unwrap();
+        let evidence = derive_row_viewport_scroll_binding_evidence(
+            &snapshot,
+            &target,
+            &scroll_container_ref,
+            2,
+            100,
+        )
+        .expect("a visible AXScrollArea with current vertical state can receive a wheel");
+        let container = snapshot
+            .objects
+            .iter()
+            .find(|object| object.instance_ref == scroll_container_ref)
+            .unwrap();
+        let proof = proof_from_evidence(&snapshot, container, evidence);
+        assert!(proof.supports_row_viewport_scroll());
+        assert!(!proof.supports_native_input());
+        assert!(!proof.supports_row_selection());
+        assert!(!proof.supports_execution_domain(ExecutionDomain::ForegroundNative));
+
+        let mut missing_state = snapshot.clone();
+        missing_state.objects[1].scroll = None;
+        assert!(
+            derive_row_viewport_scroll_binding_evidence(
+                &missing_state,
+                &target,
+                &scroll_container_ref,
+                2,
+                100,
+            )
+            .is_err()
+        );
+
+        let mut missing_vertical_axis = snapshot;
+        missing_vertical_axis.objects[1]
+            .scroll
+            .as_mut()
+            .unwrap()
+            .vertical = None;
+        assert!(
+            derive_row_viewport_scroll_binding_evidence(
+                &missing_vertical_axis,
+                &target,
+                &scroll_container_ref,
+                2,
+                100,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn row_viewport_scroll_rejects_target_visible_or_swapped_proofs() {
+        let target = row_viewport_scroll_target();
+        let mut snapshot = row_viewport_scroll_snapshot();
+        for cell in &mut snapshot.table_viewports[0].visible_rows[0].cells {
+            match cell.column_header.as_deref() {
+                Some("Name") => {
+                    cell.value = Some(super::super::source::UiValue::Text("Missing target".into()));
+                }
+                Some("Status") => {
+                    cell.value = Some(super::super::source::UiValue::Text("Archived".into()));
+                }
+                _ => {}
+            }
+        }
+        let container_ref = ObjectRef::new("scroll").unwrap();
+        assert!(
+            derive_row_viewport_scroll_binding_evidence(
+                &snapshot,
+                &target,
+                &container_ref,
+                2,
+                100,
+            )
+            .is_err()
+        );
+
+        let snapshot = row_viewport_scroll_snapshot();
+        let container = snapshot
+            .objects
+            .iter()
+            .find(|object| object.instance_ref.as_str() == "scroll")
+            .unwrap();
+        let evidence = derive_row_viewport_scroll_binding_evidence(
+            &snapshot,
+            &target,
+            &container.instance_ref,
+            2,
+            100,
+        )
+        .unwrap();
+        let mut proof = proof_from_evidence(&snapshot, container, evidence);
+        let BindingProofScope::TableViewportScroll {
+            target: scope_target,
+            ..
+        } = &mut proof.continuity.scope
+        else {
+            unreachable!();
+        };
+        scope_target.conditions[0].value = super::super::task::ExpectedValue::Text {
+            value: "Other".into(),
+        };
+        assert!(!proof.supports_row_viewport_scroll());
+        assert!(proof.validate().is_err());
+    }
+
+    #[test]
+    fn row_viewport_scroll_observation_and_intent_are_one_purpose_bound_wheel() {
+        use super::super::device::{
+            ActionIntent, CoordinateSpace, Observation, ObservationPurpose, PermitRef,
+            ScheduledPrimitive, SourceFreshness,
+        };
+        use super::super::primitive::Primitive;
+
+        let snapshot = row_viewport_scroll_snapshot();
+        let target = row_viewport_scroll_target();
+        let container = snapshot
+            .objects
+            .iter()
+            .find(|object| object.instance_ref.as_str() == "scroll")
+            .unwrap();
+        let evidence = derive_row_viewport_scroll_binding_evidence(
+            &snapshot,
+            &target,
+            &container.instance_ref,
+            2,
+            100,
+        )
+        .unwrap();
+        let proof = proof_from_evidence(&snapshot, container, evidence);
+        let observation = Observation {
+            observation_id: "obs-row-scroll".into(),
+            session_epoch: snapshot.session_epoch,
+            surface: snapshot.surface.clone(),
+            target_ref: proof.binding.as_str().into(),
+            clock_domain: snapshot.clock_domain.clone(),
+            source_sequence: snapshot.source_sequence,
+            observed_ms: snapshot.observed_ms,
+            valid_until_ms: snapshot.observed_ms + 50,
+            freshness: SourceFreshness::Verified,
+            execution_domain: ExecutionDomain::Simulated,
+            purpose: ObservationPurpose::RowViewportScroll,
+            binding_proof: Some(proof.clone()),
+            owned_document_proof: None,
+            dependencies: Default::default(),
+        };
+        observation.validate().unwrap();
+        let intent = ActionIntent {
+            intent_id: "intent-row-scroll".into(),
+            attempt_id: Some("attempt-row-scroll".into()),
+            task_id: "root-row-scroll".into(),
+            task_revision: 1,
+            root_epoch: 1,
+            session_epoch: observation.session_epoch,
+            execution_domain: observation.execution_domain,
+            permit: PermitRef {
+                id: "permit-row-scroll".into(),
+                generation: 1,
+            },
+            surface: observation.surface.clone(),
+            target_ref: observation.target_ref.clone(),
+            binding_fingerprint: Some(proof.fingerprint.digest()),
+            binding_proof: Some(proof.clone()),
+            owned_document_proof: None,
+            coordinate_space: CoordinateSpace::DisplayPoints,
+            dependencies: observation.dependencies.clone(),
+            evidence_id: observation.observation_id.clone(),
+            latest_start_ms: observation.observed_ms,
+            duration_ms: 1,
+            steps: vec![ScheduledPrimitive {
+                offset_ms: 0,
+                primitive: Primitive::Scroll { dx: 0, dy: -120 },
+            }],
+        };
+        intent.validate_against_observation(&observation).unwrap();
+
+        let mut wrong_purpose = observation.clone();
+        wrong_purpose.purpose = ObservationPurpose::TargetInput;
+        assert!(wrong_purpose.validate().is_err());
+        let mut horizontal = intent.clone();
+        horizontal.steps[0].primitive = Primitive::Scroll { dx: -1, dy: 0 };
+        assert!(horizontal.validate().is_err());
+        let mut positive_delta = intent.clone();
+        positive_delta.steps[0].primitive = Primitive::Scroll { dx: 0, dy: 1 };
+        assert!(positive_delta.validate().is_err());
+        let mut multiple_actions = intent.clone();
+        multiple_actions.steps.push(ScheduledPrimitive {
+            offset_ms: 1,
+            primitive: Primitive::Scroll { dx: 0, dy: -120 },
+        });
+        assert!(multiple_actions.validate().is_err());
+        let mut changed_proof = intent;
+        changed_proof
+            .binding_proof
+            .as_mut()
+            .unwrap()
+            .continuity
+            .source_sequence += 1;
+        assert!(
+            changed_proof
+                .validate_against_observation(&observation)
+                .is_err()
+        );
+    }
+
     fn row_selector() -> RowSelector {
         use super::super::row::RowColumnCondition;
         use super::super::source::UiValue;
@@ -5260,6 +9425,8 @@ mod tests {
             device_context: evidence.device_context,
             menu_scope: None,
             focus_scope: None,
+            row_popup_scope: None,
+            modal_scope: None,
         }
     }
 
@@ -5992,6 +10159,130 @@ mod tests {
     }
 
     #[test]
+    fn row_selection_witness_allows_virtual_table_extent_beyond_the_window() {
+        let mut snapshot = row_selection_snapshot();
+        let table = snapshot
+            .objects
+            .iter_mut()
+            .find(|object| object.instance_ref.as_str() == "table")
+            .expect("fixture contains the actual table");
+        table.frame.height = 800.0;
+        let virtual_table_frame = table.frame;
+        let viewport = &mut snapshot.table_viewports[0];
+        viewport.table_frame = virtual_table_frame;
+
+        assert!(!snapshot.windows[0].frame.contains_rect(&virtual_table_frame));
+        assert!(snapshot.windows[0].frame.contains_rect(&viewport.viewport_frame));
+        assert!(snapshot.objects[1].frame.contains_rect(&viewport.viewport_frame));
+        assert!(virtual_table_frame.intersects(&viewport.viewport_frame));
+        snapshot
+            .validate()
+            .expect("Source permits a virtual table extent outside its visible window");
+
+        let selector = row_selector();
+        let observation = row_selection_observation(&snapshot, &selector);
+        let point = row_selection_candidate_point(observation.row_frame).unwrap();
+        let target = snapshot
+            .objects
+            .iter()
+            .find(|object| object.instance_ref == observation.row_instance_ref)
+            .unwrap();
+        let evidence = derive_row_selection_binding_evidence(
+            &snapshot,
+            &selector,
+            &observation,
+            point,
+            2,
+            100,
+        )
+        .expect("the visible row remains bounded by the current window viewport");
+        let proof = proof_from_evidence(&snapshot, target, evidence);
+        proof.validate().unwrap();
+
+        let mut viewport_outside_window = proof.device_context.clone();
+        if let DeviceContextWitness::TableViewportV1 {
+            window,
+            viewport_frame,
+            ..
+        } = &mut viewport_outside_window
+        {
+            viewport_frame.x = window.frame.x + window.frame.width;
+        }
+        assert!(viewport_outside_window.validate().is_err());
+
+        let mut viewport_outside_scroll = proof.device_context.clone();
+        if let DeviceContextWitness::TableViewportV1 {
+            scroll_path,
+            viewport_frame,
+            ..
+        } = &mut viewport_outside_scroll
+        {
+            scroll_path[0].frame = Rect {
+                x: viewport_frame.x,
+                y: viewport_frame.y,
+                width: 20.0,
+                height: 20.0,
+            };
+        }
+        assert!(viewport_outside_scroll.validate().is_err());
+    }
+
+    #[test]
+    fn row_selection_witness_has_a_separate_bounded_census_size() {
+        let snapshot = row_selection_snapshot();
+        let selector = row_selector();
+        let observation = row_selection_observation(&snapshot, &selector);
+        let point = row_selection_candidate_point(observation.row_frame).unwrap();
+        let evidence = derive_row_selection_binding_evidence(
+            &snapshot,
+            &selector,
+            &observation,
+            point,
+            2,
+            100,
+        )
+        .unwrap();
+        let mut witness = evidence.device_context;
+        let DeviceContextWitness::TableViewportV1 {
+            table, visible_rows, ..
+        } = &mut witness
+        else {
+            unreachable!("the row selection compiler returns its dedicated witness");
+        };
+        table.frame.height = 800.0;
+        let template = visible_rows[1].clone();
+        for extra_index in 0..4_u32 {
+            let mut row = template.clone();
+            row.ax_index = 200 + extra_index;
+            row.frame.y = 98.0 + f64::from(extra_index) * 24.0;
+            row.selector_values[0] = super::super::source::UiValue::Text(format!(
+                "other-{}",
+                "x".repeat(700)
+            ));
+            visible_rows.push(row);
+        }
+
+        let bytes = serde_json::to_vec(&witness).unwrap();
+        assert!(bytes.len() > MAX_DEVICE_CONTEXT_WITNESS_BYTES);
+        assert!(bytes.len() <= MAX_ROW_SELECTION_WITNESS_BYTES);
+        witness.validate().unwrap();
+
+        let mut oversized = witness.clone();
+        if let DeviceContextWitness::TableViewportV1 { visible_rows, .. } = &mut oversized {
+            let mut row = visible_rows.last().unwrap().clone();
+            row.ax_index = 300;
+            row.selector_values[0] =
+                super::super::source::UiValue::Text("x".repeat(2_048));
+            visible_rows.push(row);
+        }
+        assert!(serde_json::to_vec(&oversized).unwrap().len() > MAX_ROW_SELECTION_WITNESS_BYTES);
+        assert!(oversized
+            .validate()
+            .unwrap_err()
+            .contains("5120-byte bound"));
+    }
+
+    #[test]
     fn row_selection_witness_rejects_unknown_ambiguous_out_of_scope_and_oversized_rows() {
         let snapshot = row_selection_snapshot();
         let selector = row_selector();
@@ -6039,10 +10330,11 @@ mod tests {
                 visible_rows.push(row);
             }
         }
-        assert!(
-            oversized.validate().is_err(),
-            "row witness retains the 4 KiB wire cap"
-        );
+        assert!(serde_json::to_vec(&oversized).unwrap().len() > MAX_ROW_SELECTION_WITNESS_BYTES);
+        assert!(oversized
+            .validate()
+            .unwrap_err()
+            .contains("5120-byte bound"));
 
         let mut missing_row_index = row_selection_snapshot();
         missing_row_index.table_viewports[0].visible_rows[1].ax_index = None;
@@ -7045,6 +11337,167 @@ mod tests {
 }
 
 #[cfg(test)]
+mod row_revisit_navigation_compiler_tests {
+    use super::*;
+    use crate::desktop::row_revisit::{
+        RowRevisitNavigationCensus, RowRevisitPage, RowRevisitReadIdentity,
+    };
+    use crate::desktop::task::{RowColumnConditionSpec, RowContainerRole, RowContainerScope};
+
+    fn notification_covered_fixture() -> (
+        StructureSnapshot,
+        RowRevisitSourceProjection,
+        RowRevisitNavigationProof,
+        RowRevisitNavigationBindingScope,
+    ) {
+        let mut wire: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/desktop-v1/native-binding/scoped-window-synthetic.json"
+        )))
+        .unwrap();
+        wire["table_scope_search"]["requested_scope"]["scroll_path"][1]["label"] =
+            serde_json::Value::String("已保存视图".into());
+        wire["table_scope_search"]["requested_scope"]["column_headers"] =
+            serde_json::json!(["条目"]);
+        wire["table_scope_search"]["candidates"][0]["scroll_path"][1]["label"] =
+            serde_json::Value::String("已保存视图".into());
+        wire["table_scope_search"]["candidates"][0]["column_headers"] =
+            serde_json::json!(["条目"]);
+        for object in wire["objects"].as_array_mut().unwrap() {
+            if object["role"] == "AXScrollArea" && object["description"] == "归档" {
+                object["description"] = serde_json::Value::String("已保存视图".into());
+            }
+        }
+        let viewport = &mut wire["table_viewports"][0];
+        viewport["columns"][0]["header"] = serde_json::Value::String("条目".into());
+        for (index, row) in viewport["visible_rows"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            row["selected"] = serde_json::Value::Bool(index == 0);
+            for cell in row["cells"].as_array_mut().unwrap() {
+                cell["column_header"] = serde_json::Value::String("条目".into());
+                if index == 0 {
+                    cell["value"] = serde_json::json!({
+                        "type": "text", "value": "季度回顾 01"
+                    });
+                }
+            }
+        }
+        let snapshot: StructureSnapshot = serde_json::from_value(wire).unwrap();
+        let target = RowTargetSpec {
+            table_scope: RowTableScope {
+                scroll_path: vec![
+                    RowContainerScope {
+                        role: RowContainerRole::AxScrollArea,
+                        label: "偏好设置内容".into(),
+                    },
+                    RowContainerScope {
+                        role: RowContainerRole::AxScrollArea,
+                        label: "已保存视图".into(),
+                    },
+                ],
+                column_headers: vec!["条目".into()],
+            },
+            conditions: vec![RowColumnConditionSpec {
+                column_name: "条目".into(),
+                value: ExpectedValue::Text {
+                    value: "季度回顾 01".into(),
+                },
+            }],
+        };
+        let scope = RowRevisitScope::list01_saved_views_zh(target.clone()).unwrap();
+        let window = snapshot.window_context.clone().unwrap();
+        let home = snapshot
+            .objects
+            .iter()
+            .find(|object| object.title.as_deref() == Some("设置"))
+            .unwrap();
+        let away = snapshot
+            .objects
+            .iter()
+            .find(|object| object.title.as_deref() == Some("概览"))
+            .unwrap();
+        let window_root = home.parent.as_ref().unwrap();
+        let direct_child_count = snapshot
+            .objects
+            .iter()
+            .filter(|object| {
+                object.window_id == window.origin_window_id
+                    && object.parent.as_ref() == Some(window_root)
+            })
+            .count();
+        let projection = RowRevisitSourceProjection {
+            profile_id: scope.profile_id.clone(),
+            target: scope.target.clone(),
+            read: RowRevisitReadIdentity {
+                snapshot_id: snapshot.snapshot_id.clone(),
+                session_epoch: snapshot.session_epoch,
+                surface: snapshot.surface.clone(),
+                clock_domain: snapshot.clock_domain.clone(),
+                source_sequence: snapshot.source_sequence,
+                observed_ms: snapshot.observed_ms,
+                identity_boundary: snapshot.identity_boundary.clone().unwrap(),
+                window,
+            },
+            navigation_census: RowRevisitNavigationCensus {
+                complete: true,
+                scanned_nodes: u8::try_from(direct_child_count).unwrap(),
+                matching_home: 1,
+                matching_away: 1,
+                radio_controls: 2,
+                secure_nodes: 0,
+            },
+            home_instance_ref: home.instance_ref.clone(),
+            away_instance_ref: away.instance_ref.clone(),
+            current_page: RowRevisitPage::Home,
+        };
+        let navigation = projection
+            .transition_for_current_page(&scope, &snapshot)
+            .unwrap();
+        let binding_scope = RowRevisitNavigationBindingScope::from_navigation_proof(&navigation)
+            .unwrap();
+        (snapshot, projection, navigation, binding_scope)
+    }
+
+    #[test]
+    fn notification_covered_page_radios_compile_to_read_scoped_navigation_proof() {
+        let (snapshot, projection, navigation, binding_scope) = notification_covered_fixture();
+        let page_radios: Vec<_> = snapshot
+            .objects
+            .iter()
+            .filter(|object| {
+                object.role == "AXRadioButton"
+                    && matches!(object.title.as_deref(), Some("设置" | "概览"))
+            })
+            .collect();
+        assert_eq!(page_radios.len(), 2);
+        assert!(page_radios.iter().all(|radio| {
+            radio.identity_continuity == ObjectIdentityContinuity::NotificationCovered
+        }));
+
+        let evidence = derive_row_revisit_navigation_binding_evidence(
+            &snapshot,
+            &projection,
+            &navigation,
+            &binding_scope,
+            snapshot.observed_ms + 1,
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(evidence.continuity.kind, ObjectIdentityContinuity::ReadScoped);
+        assert_eq!(evidence.continuity.source_sequence, snapshot.source_sequence);
+        assert!(page_radios.iter().all(|radio| {
+            radio.identity_continuity == ObjectIdentityContinuity::NotificationCovered
+        }));
+        let proof = evidence.to_binding_proof(1, 1).unwrap();
+        assert!(proof.supports_row_revisit_navigation());
+    }
+}
+
+#[cfg(test)]
 mod background_ax_contract_tests {
     use super::*;
     use crate::desktop::device::{
@@ -7128,7 +11581,12 @@ mod background_ax_contract_tests {
             window_context: None,
             table_viewports: vec![],
             table_scope_search: None,
+            modal_context: None,
+            modal_completion_context: None,
+            modal_parent_activation_context: None,
+            row_revisit: None,
             owned_document_evidence: None,
+            owned_untitled_document_evidence: None,
         };
         let mut root = UiObject {
             instance_ref: ObjectRef::new("root").unwrap(),
@@ -7355,6 +11813,8 @@ mod background_ax_contract_tests {
             device_context: witness,
             menu_scope: None,
             focus_scope: None,
+            row_popup_scope: None,
+            modal_scope: None,
         }
     }
 
@@ -7560,5 +12020,643 @@ mod background_ax_contract_tests {
         intent.coordinate_space = CoordinateSpace::TargetObject;
         intent.dependencies.insert("focus".into(), 1);
         assert!(intent.validate_against_observation(&observation).is_err());
+    }
+
+    fn row_popup_scope() -> BindingProofScope {
+        use super::super::task::{
+            ExpectedValue, RowColumnConditionSpec, RowContainerRole, RowContainerScope,
+            RowTargetSpec,
+        };
+
+        BindingProofScope::RowPopupEdit {
+            application: "Interaction Fixture".into(),
+            profile_id: "list04-record-status-en-v1".into(),
+            target: RowTargetSpec {
+                table_scope: RowTableScope {
+                    scroll_path: vec![
+                        RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: "Preferences content".into(),
+                        },
+                        RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: "Records".into(),
+                        },
+                    ],
+                    column_headers: vec!["Record".into(), "Status".into(), "Updated".into()],
+                },
+                conditions: vec![RowColumnConditionSpec {
+                    column_name: "Record".into(),
+                    value: ExpectedValue::Text {
+                        value: "North team record 01".into(),
+                    },
+                }],
+            },
+            value_column: "Status".into(),
+            editor_semantic: SemanticTargetRef::new("record-status-en").unwrap(),
+            editor_label: "Status".into(),
+            allowed_choices: vec!["Open".into(), "Reviewed".into()],
+            desired_choice: "Reviewed".into(),
+            no_unrelated_rows: true,
+            no_unrelated_controls: true,
+        }
+    }
+
+    fn row_popup_anchor() -> RowPopupAnchor {
+        RowPopupAnchor {
+            anchor_id: "row-popup-anchor-1".into(),
+            source_session_id: "native-watch-1".into(),
+            anchor_revision: 1,
+            process: KernelProcessIdentity {
+                pid: 42,
+                start_seconds: 100,
+                start_micros: 0,
+            },
+            origin_window_id: "window-1".into(),
+            origin_window_frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+            popup_fingerprint: InstanceFingerprint {
+                app: "com.lingxi.computer-user.mvp-fixture".into(),
+                app_pid: 42,
+                window_id: "window-1".into(),
+                ancestor_roles: vec!["AXWindow".into(), "AXScrollArea".into()],
+                group: None,
+                role: "AXPopUpButton".into(),
+                subrole: None,
+                label: "status".into(),
+                sibling_index: 1,
+                frame: [1000, 300, 160, 30],
+                scroll_container: Some("preferences content".into()),
+            },
+            popup_frame: Rect {
+                x: 1000.0,
+                y: 300.0,
+                width: 160.0,
+                height: 30.0,
+            },
+            verified_source_sequence: 8,
+            verified_observed_ms: 200,
+            continuity: MenuAnchorContinuity::ObservedLifetime,
+        }
+    }
+
+    fn row_popup_witness() -> DeviceContextWitness {
+        use super::super::source::LayerKind;
+
+        let window_frame = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let outer_frame = Rect {
+            x: 180.0,
+            y: 120.0,
+            width: 1000.0,
+            height: 650.0,
+        };
+        let inner_frame = Rect {
+            x: 210.0,
+            y: 240.0,
+            width: 800.0,
+            height: 500.0,
+        };
+        let viewport_frame = Rect {
+            x: 220.0,
+            y: 270.0,
+            width: 780.0,
+            height: 460.0,
+        };
+        let table_frame = Rect {
+            x: 220.0,
+            y: 270.0,
+            width: 780.0,
+            height: 2200.0,
+        };
+        let table_scope = match row_popup_scope() {
+            BindingProofScope::RowPopupEdit { target, .. } => target.table_scope,
+            _ => unreachable!(),
+        };
+        let popup_frame = Rect {
+            x: 1000.0,
+            y: 300.0,
+            width: 160.0,
+            height: 30.0,
+        };
+        DeviceContextWitness::RowPopupEditV1 {
+            stage: Box::new(DeviceContextRowPopupStage::Opener),
+            app: Box::new(DeviceContextApp {
+                bundle_id: "com.lingxi.computer-user.mvp-fixture".into(),
+                pid: 42,
+            }),
+            window: Box::new(DeviceContextWindow {
+                window_id: "window-1".into(),
+                title: Some("interaction fixture".into()),
+                frame: window_frame,
+                kind: LayerKind::Window,
+                modal: false,
+                owner_bundle_id: "com.lingxi.computer-user.mvp-fixture".into(),
+            }),
+            table: DeviceContextObject {
+                role: "AXTable".into(),
+                subrole: None,
+                label: String::new(),
+                frame: table_frame,
+            },
+            scroll_path: vec![
+                DeviceContextObject {
+                    role: "AXScrollArea".into(),
+                    subrole: None,
+                    label: "preferences content".into(),
+                    frame: outer_frame,
+                },
+                DeviceContextObject {
+                    role: "AXScrollArea".into(),
+                    subrole: None,
+                    label: "records".into(),
+                    frame: inner_frame,
+                },
+            ],
+            viewport_frame,
+            table_scope,
+            ordered_columns: vec![
+                DeviceContextTableColumn {
+                    ax_index: 0,
+                    header: "Record".into(),
+                    frame: Rect {
+                        x: 220.0,
+                        y: 270.0,
+                        width: 260.0,
+                        height: 2200.0,
+                    },
+                },
+                DeviceContextTableColumn {
+                    ax_index: 1,
+                    header: "Status".into(),
+                    frame: Rect {
+                        x: 480.0,
+                        y: 270.0,
+                        width: 260.0,
+                        height: 2200.0,
+                    },
+                },
+                DeviceContextTableColumn {
+                    ax_index: 2,
+                    header: "Updated".into(),
+                    frame: Rect {
+                        x: 740.0,
+                        y: 270.0,
+                        width: 260.0,
+                        height: 2200.0,
+                    },
+                },
+            ],
+            selector_columns: vec![DeviceContextRowSelectorColumn {
+                ax_index: 0,
+                header: "Record".into(),
+                expected_value: UiValue::Text("North team record 01".into()),
+            }],
+            visible_rows: vec![
+                DeviceContextRowPopupRow {
+                    ax_index: 0,
+                    frame: Rect {
+                        x: 220.0,
+                        y: 310.0,
+                        width: 780.0,
+                        height: 22.0,
+                    },
+                    selected: true,
+                    selector_values: vec![UiValue::Text("North team record 01".into())],
+                },
+                DeviceContextRowPopupRow {
+                    ax_index: 1,
+                    frame: Rect {
+                        x: 220.0,
+                        y: 332.0,
+                        width: 780.0,
+                        height: 22.0,
+                    },
+                    selected: false,
+                    selector_values: vec![UiValue::Text("North team record 02".into())],
+                },
+            ],
+            status_cell: DeviceContextRowPopupCell {
+                row_ax_index: 0,
+                column_ax_index: 1,
+                header: "Status".into(),
+                frame: Rect {
+                    x: 480.0,
+                    y: 310.0,
+                    width: 260.0,
+                    height: 22.0,
+                },
+                value: UiValue::Text("Open".into()),
+            },
+            popup: Box::new(DeviceContextRowPopupControl {
+                fingerprint: DeviceContextFingerprint {
+                    app: "com.lingxi.computer-user.mvp-fixture".into(),
+                    app_pid: 42,
+                    window_id: "window-1".into(),
+                    ancestor_roles: vec!["AXWindow".into(), "AXScrollArea".into()],
+                    group: None,
+                    role: "AXPopUpButton".into(),
+                    subrole: None,
+                    label: "status".into(),
+                    sibling_index: 1,
+                    frame: [1000, 300, 160, 30],
+                },
+                frame: popup_frame,
+                enabled: true,
+                in_view: true,
+                show_menu_action_available: true,
+                nearest_scroll_container: "preferences content".into(),
+                current_value: UiValue::Text("Open".into()),
+            }),
+        }
+    }
+
+    fn row_popup_contract_fixture(
+        opening: bool,
+    ) -> (
+        super::super::device::Observation,
+        super::super::device::ActionIntent,
+    ) {
+        use crate::desktop::device::{
+            ActionIntent, CoordinateSpace, Observation, ObservationPurpose, PermitRef,
+            ScheduledPrimitive, SourceFreshness, SurfaceRef,
+        };
+        use crate::desktop::primitive::{AxActionKind, Primitive};
+
+        let static_scope = row_popup_scope();
+        let anchor = row_popup_anchor();
+        let (
+            dynamic_scope,
+            witness,
+            instance,
+            sequence,
+            observed_ms,
+            target_fingerprint,
+            display_frame,
+        ) = if opening {
+            let witness = row_popup_witness();
+            let DeviceContextWitness::RowPopupEditV1 { popup, .. } = &witness else {
+                unreachable!()
+            };
+            let mut popup_fingerprint = popup.fingerprint.to_instance();
+            // The value-only Device fingerprint omits Source's scroll-container
+            // field; restore the public outer container carried by the anchor.
+            popup_fingerprint.scroll_container = Some("preferences content".into());
+            let popup_frame = popup.frame;
+            let dynamic = RowPopupBindingScope::Opener {
+                anchor: Box::new(anchor),
+                attempt_deadline_ms: 300,
+            };
+            (
+                dynamic,
+                witness,
+                ObjectRef::new("status-popup-instance").unwrap(),
+                8,
+                200,
+                popup_fingerprint,
+                popup_frame,
+            )
+        } else {
+            let menu_frame = Rect {
+                x: 1000.0,
+                y: 330.0,
+                width: 160.0,
+                height: 52.0,
+            };
+            let menu_fingerprint = DeviceContextFingerprint {
+                app: "com.lingxi.computer-user.mvp-fixture".into(),
+                app_pid: 42,
+                window_id: "window-1".into(),
+                ancestor_roles: vec![
+                    "AXWindow".into(),
+                    "AXScrollArea".into(),
+                    "AXPopUpButton".into(),
+                ],
+                group: None,
+                role: "AXMenu".into(),
+                subrole: None,
+                label: "status".into(),
+                sibling_index: 2,
+                frame: [1000, 330, 160, 52],
+            };
+            let drawing_window = DeviceContextDrawingWindow {
+                window_id: 5,
+                owner_pid: 42,
+                layer: 101,
+                frame: menu_frame,
+            };
+            let item = |label: &str, sibling_index: u32, y: f64| {
+                let frame = Rect {
+                    x: 1000.0,
+                    y,
+                    width: 160.0,
+                    height: 26.0,
+                };
+                DeviceContextRowPopupMenuItem {
+                    fingerprint: DeviceContextFingerprint {
+                        app: "com.lingxi.computer-user.mvp-fixture".into(),
+                        app_pid: 42,
+                        window_id: "window-1".into(),
+                        ancestor_roles: vec![
+                            "AXWindow".into(),
+                            "AXScrollArea".into(),
+                            "AXPopUpButton".into(),
+                            "AXMenu".into(),
+                        ],
+                        group: None,
+                        role: "AXMenuItem".into(),
+                        subrole: None,
+                        label: normalize_label(label),
+                        sibling_index,
+                        frame: [1000, y.round() as i64, 160, 26],
+                    },
+                    frame,
+                    label: label.into(),
+                    direct_child: true,
+                    enabled: true,
+                    in_view: true,
+                }
+            };
+            let items = vec![item("Open", 0, 330.0), item("Reviewed", 1, 356.0)];
+            let choice_item = items[1].clone();
+            let mut witness = row_popup_witness();
+            let DeviceContextWitness::RowPopupEditV1 { stage, .. } = &mut witness else {
+                unreachable!()
+            };
+            **stage = DeviceContextRowPopupStage::Choice {
+                menu_fingerprint: Box::new(menu_fingerprint.clone()),
+                menu_frame,
+                drawing_window: drawing_window.clone(),
+                items,
+            };
+            let context = RowPopupMenuContext {
+                context_id: "menu-context-1".into(),
+                source_session_id: "native-watch-1".into(),
+                opener: anchor,
+                menu_fingerprint: menu_fingerprint.to_instance(),
+                menu_frame,
+                drawing_window: MenuDrawingWindow {
+                    window_id: drawing_window.window_id,
+                    owner_pid: drawing_window.owner_pid,
+                    layer: drawing_window.layer,
+                    frame: drawing_window.frame,
+                },
+            };
+            let dynamic = RowPopupBindingScope::Item {
+                context: Box::new(context),
+                opened_by: MenuOpeningRef {
+                    attempt_id: AttemptId::new("attempt-1").unwrap(),
+                    intent_id: "row-popup-open-intent".into(),
+                    attempt_deadline_ms: 300,
+                },
+            };
+            (
+                dynamic,
+                witness,
+                ObjectRef::new("reviewed-menu-item-instance").unwrap(),
+                9,
+                250,
+                choice_item.fingerprint.to_instance(),
+                choice_item.frame,
+            )
+        };
+        let binding = match &static_scope {
+            BindingProofScope::RowPopupEdit {
+                editor_semantic, ..
+            } => BindingRef::new(editor_semantic.as_str()).unwrap(),
+            _ => unreachable!(),
+        };
+        let snapshot_id = RequestId::new(format!("snapshot-{sequence}")).unwrap();
+        let continuity_kind = ObjectIdentityContinuity::ReadScoped;
+        let context_digest = row_popup_edit_context_digest(RowPopupEditBindingClosure {
+            version: 1,
+            source_instance: &instance,
+            snapshot_id: &snapshot_id,
+            source_sequence: sequence,
+            continuity_kind,
+            static_scope: &static_scope,
+            dynamic_scope: &dynamic_scope,
+            binding: &binding,
+            fingerprint: &target_fingerprint,
+            display_frame,
+            device_context: &witness,
+        })
+        .unwrap();
+        let proof = BindingProof {
+            binding,
+            instance,
+            snapshot_id,
+            environment_revision: 1,
+            layer_revision: 1,
+            fingerprint: target_fingerprint,
+            display_frame,
+            continuity: BindingContinuityProof {
+                kind: continuity_kind,
+                source_sequence: sequence,
+                context_digest,
+                scope: static_scope,
+            },
+            device_context: witness,
+            menu_scope: None,
+            focus_scope: None,
+            row_popup_scope: Some(dynamic_scope),
+            modal_scope: None,
+        };
+        let purpose = if opening {
+            ObservationPurpose::RowPopupEditOpen
+        } else {
+            ObservationPurpose::RowPopupEditChoice
+        };
+        let target_ref = "record-status-en".to_string();
+        let dependencies = if opening {
+            BTreeMap::from([
+                ("authorization".into(), 1),
+                ("binding".into(), 1),
+                ("focus".into(), 1),
+                ("geometry".into(), 1),
+                ("layer".into(), 1),
+            ])
+        } else {
+            BTreeMap::from([
+                ("authorization".into(), 1),
+                ("binding".into(), 1),
+                ("focus".into(), 1),
+                ("geometry".into(), 1),
+                ("layer".into(), 1),
+                ("menu".into(), 1),
+            ])
+        };
+        let observation = Observation {
+            observation_id: format!("row-popup-observation-{sequence}"),
+            session_epoch: 1,
+            surface: SurfaceRef {
+                id: "main".into(),
+                epoch: 1,
+            },
+            target_ref: target_ref.clone(),
+            clock_domain: "sim/1/monotonic".into(),
+            source_sequence: sequence,
+            observed_ms,
+            valid_until_ms: 290,
+            freshness: SourceFreshness::Verified,
+            execution_domain: ExecutionDomain::Simulated,
+            purpose,
+            owned_document_proof: None,
+            binding_proof: Some(proof.clone()),
+            dependencies: dependencies.clone(),
+        };
+        let intent = ActionIntent {
+            intent_id: if opening {
+                "row-popup-open-intent".into()
+            } else {
+                "row-popup-choice-intent".into()
+            },
+            attempt_id: Some("attempt-1".into()),
+            task_id: "root-1".into(),
+            task_revision: 1,
+            root_epoch: 1,
+            session_epoch: 1,
+            execution_domain: ExecutionDomain::Simulated,
+            permit: PermitRef {
+                id: format!("permit-{sequence}"),
+                generation: sequence,
+            },
+            surface: observation.surface.clone(),
+            target_ref,
+            binding_fingerprint: Some(proof.fingerprint.digest()),
+            binding_proof: Some(proof),
+            owned_document_proof: None,
+            coordinate_space: CoordinateSpace::DisplayPoints,
+            dependencies,
+            evidence_id: observation.observation_id.clone(),
+            latest_start_ms: observed_ms,
+            duration_ms: 10,
+            steps: vec![ScheduledPrimitive {
+                offset_ms: 0,
+                primitive: Primitive::AxAction {
+                    action: if opening {
+                        AxActionKind::ShowMenu
+                    } else {
+                        AxActionKind::Press
+                    },
+                },
+            }],
+        };
+        (observation, intent)
+    }
+
+    #[test]
+    fn row_popup_profile_and_source_anchor_are_closed_and_read_bound() {
+        let scope = row_popup_scope();
+        assert!(scope.validate().is_ok());
+
+        let mut wrong_value = scope.clone();
+        if let BindingProofScope::RowPopupEdit { desired_choice, .. } = &mut wrong_value {
+            *desired_choice = "Open".into();
+        }
+        assert!(wrong_value.validate().is_err());
+
+        let mut scope_target = match &scope {
+            BindingProofScope::RowPopupEdit { target, .. } => target.table_scope.clone(),
+            _ => unreachable!(),
+        };
+        scope_target.scroll_path[1].label = "Archive".into();
+        let mut anchor = row_popup_anchor();
+        let projection = RowPopupSourceProjection {
+            profile_id: "list04-record-status-en-v1".into(),
+            anchor: Some(anchor.clone()),
+            menu_context: None,
+        };
+        let target_scope = match &scope {
+            BindingProofScope::RowPopupEdit { target, .. } => &target.table_scope,
+            _ => unreachable!(),
+        };
+        assert!(
+            projection
+                .validate_for_scope(target_scope, 42, "window-1", 8, 200)
+                .is_ok()
+        );
+        anchor.verified_source_sequence = 7;
+        let stale = RowPopupSourceProjection {
+            profile_id: "list04-record-status-en-v1".into(),
+            anchor: Some(anchor),
+            menu_context: None,
+        };
+        assert!(
+            stale
+                .validate_for_scope(target_scope, 42, "window-1", 8, 200)
+                .is_err()
+        );
+        assert_eq!(scope_target.scroll_path[1].label, "Archive");
+    }
+
+    #[test]
+    fn row_popup_witness_requires_unique_selected_record_and_matching_status_editor() {
+        let witness = row_popup_witness();
+        assert!(witness.validate().is_ok(), "{:?}", witness.validate());
+        let mut no_selected = witness.clone();
+        if let DeviceContextWitness::RowPopupEditV1 { visible_rows, .. } = &mut no_selected {
+            visible_rows[0].selected = false;
+        }
+        assert!(no_selected.validate().is_err());
+
+        let mut multiple_selected = witness.clone();
+        if let DeviceContextWitness::RowPopupEditV1 { visible_rows, .. } = &mut multiple_selected {
+            visible_rows[1].selected = true;
+        }
+        assert!(multiple_selected.validate().is_err());
+
+        let mut mismatched_popup = witness;
+        if let DeviceContextWitness::RowPopupEditV1 { popup, .. } = &mut mismatched_popup {
+            popup.current_value = UiValue::Text("Reviewed".into());
+        }
+        assert!(mismatched_popup.validate().is_err());
+    }
+
+    #[test]
+    fn row_popup_open_and_choice_are_stage_bound_same_attempt_actions() {
+        let (open_observation, open_intent) = row_popup_contract_fixture(true);
+        open_observation
+            .validate()
+            .unwrap_or_else(|error| panic!("invalid LIST-04 opener observation: {error}"));
+        assert!(open_intent.validate().is_ok());
+        assert!(
+            open_intent
+                .validate_against_observation(&open_observation)
+                .is_ok()
+        );
+
+        let (choice_observation, choice_intent) = row_popup_contract_fixture(false);
+        choice_observation
+            .validate()
+            .unwrap_or_else(|error| panic!("invalid LIST-04 choice observation: {error}"));
+        assert!(choice_intent.validate().is_ok());
+        assert!(
+            choice_intent
+                .validate_against_observation(&choice_observation)
+                .is_ok()
+        );
+
+        let mut generic = open_observation.clone();
+        generic.purpose = crate::desktop::device::ObservationPurpose::TargetInput;
+        assert!(generic.validate().is_err());
+
+        let mut wrong_action = choice_intent.clone();
+        wrong_action.steps[0].primitive = crate::desktop::primitive::Primitive::AxAction {
+            action: crate::desktop::primitive::AxActionKind::ShowMenu,
+        };
+        assert!(wrong_action.validate().is_err());
+
+        let mut wrong_attempt = choice_intent;
+        wrong_attempt.attempt_id = Some("another-attempt".into());
+        assert!(wrong_attempt.validate().is_err());
     }
 }

@@ -3,12 +3,14 @@
 //! the model never declares an effect class for a control.
 
 use interaction_contracts::desktop::binding::normalize_label;
+use interaction_contracts::desktop::browser::BrowserPageProfile;
 use interaction_contracts::desktop::effect::EffectClass;
 use interaction_contracts::desktop::ids::SemanticTargetRef;
 use interaction_contracts::desktop::source::{AxActionName, StructureSnapshot, UiObject, UiValue};
 use interaction_contracts::desktop::task::{
-    AllowedControlTarget, RowContainerRole, RowContainerScope, RowTableScope, RowTargetSpec,
-    ScopedCommitBinding, ScopedCommitKind, ScopedCommitReceiptBinding, TargetSpec,
+    AllowedControlTarget, AllowedModalScope, FrozenTaskProfile, ModalBackgroundPolicy,
+    RowContainerRole, RowContainerScope, RowTableScope, RowTargetSpec, ScopedCommitBinding,
+    ScopedCommitKind, ScopedCommitReceiptBinding, TargetSpec,
 };
 
 use super::read::focused_window_id;
@@ -81,6 +83,108 @@ pub struct RowOperationDef {
     pub selection_effect: EffectClass,
 }
 
+/// A fixed row-cell editor profile. It binds an immutable public row selector
+/// to one typed popup and a finite set of localized values; user scope supplies
+/// only the desired value, never the choices or control semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowEditOperationDef {
+    pub profile_id: String,
+    pub semantic_target: String,
+    pub table_scope: RowTableScope,
+    pub row_identity_column: String,
+    pub value_column: String,
+    pub editor_semantic: String,
+    pub editor_label: String,
+    pub editor_role: String,
+    pub choices: Vec<String>,
+    pub effect: EffectClass,
+}
+
+/// Fixed metadata for one of the fixture's public modal workflows. These
+/// entries are deliberately separate from `ControlDef`: registering a modal
+/// profile does not make its control available to generic input planning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModalOperationDef {
+    pub profile_id: &'static str,
+    pub kind: ModalOperationKind,
+    pub modal_label: &'static str,
+    pub control_semantic: &'static str,
+    pub control_label: &'static str,
+    pub control_role: &'static str,
+    pub background: Option<ModalBackgroundPolicy>,
+    pub choices: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalOperationKind {
+    DismissNotice,
+    SetReminderCategory,
+    KeepPreferences,
+}
+
+const MVP_MODAL_OPERATIONS: [ModalOperationDef; 6] = [
+    ModalOperationDef {
+        profile_id: "modal-dismiss-notice-en-v1",
+        kind: ModalOperationKind::DismissNotice,
+        modal_label: "Session notice",
+        control_semantic: "modal-session-notice-continue-en",
+        control_label: "Continue",
+        control_role: "AXButton",
+        background: Some(ModalBackgroundPolicy::Unchanged),
+        choices: &[],
+    },
+    ModalOperationDef {
+        profile_id: "modal-dismiss-notice-zh-v1",
+        kind: ModalOperationKind::DismissNotice,
+        modal_label: "会话提示",
+        control_semantic: "modal-session-notice-continue-zh",
+        control_label: "继续",
+        control_role: "AXButton",
+        background: Some(ModalBackgroundPolicy::Unchanged),
+        choices: &[],
+    },
+    ModalOperationDef {
+        profile_id: "modal-reminder-category-en-v1",
+        kind: ModalOperationKind::SetReminderCategory,
+        modal_label: "Create reminder",
+        control_semantic: "modal-reminder-category-en",
+        control_label: "Reminder category",
+        control_role: "AXPopUpButton",
+        background: None,
+        choices: &["Other", "Personal", "Work"],
+    },
+    ModalOperationDef {
+        profile_id: "modal-reminder-category-zh-v1",
+        kind: ModalOperationKind::SetReminderCategory,
+        modal_label: "创建提醒",
+        control_semantic: "modal-reminder-category-zh",
+        control_label: "提醒类别",
+        control_role: "AXPopUpButton",
+        background: None,
+        choices: &["其他", "个人", "工作"],
+    },
+    ModalOperationDef {
+        profile_id: "modal-keep-preferences-en-v1",
+        kind: ModalOperationKind::KeepPreferences,
+        modal_label: "Confirm preferences",
+        control_semantic: "modal-confirm-preferences-keep-en",
+        control_label: "Keep current selection",
+        control_role: "AXButton",
+        background: Some(ModalBackgroundPolicy::ReadOnly),
+        choices: &[],
+    },
+    ModalOperationDef {
+        profile_id: "modal-keep-preferences-zh-v1",
+        kind: ModalOperationKind::KeepPreferences,
+        modal_label: "确认偏好设置",
+        control_semantic: "modal-confirm-preferences-keep-zh",
+        control_label: "保留当前选择",
+        control_role: "AXButton",
+        background: Some(ModalBackgroundPolicy::ReadOnly),
+        choices: &[],
+    },
+];
+
 #[derive(Debug, Clone)]
 pub struct AppPack {
     pub bundle_id: String,
@@ -90,6 +194,12 @@ pub struct AppPack {
     /// Explicit static row-selection capabilities. Observation-only packs do
     /// not inherit capabilities from their bundle identifier.
     pub row_operations: Vec<RowOperationDef>,
+    /// Exact fixed row-cell popup editors. Generic menu semantics do not
+    /// inherit these capabilities.
+    pub row_edit_operations: Vec<RowEditOperationDef>,
+    /// Exact typed modal profiles, installed only by registered app packs.
+    /// They remain separate from generic control lookup and menu authority.
+    pub modal_operations: Vec<ModalOperationDef>,
     /// The role of controls that switch pages.
     pub nav_role: String,
     /// `description` of the control that reports the save state.
@@ -101,6 +211,7 @@ pub struct AppPack {
 const DESTRUCTIVE_WORDS: [&str; 6] = ["delete", "remove", "discard", "reset", "erase", "clear"];
 const EXTERNAL_WORDS: [&str; 5] = ["send", "publish", "post", "pay", "purchase"];
 const MVP_FIXTURE_BUNDLE: &str = "com.lingxi.computer-user.mvp-fixture";
+const BROWSER_FIXTURE_BUNDLE: &str = "browser.fixture";
 
 #[derive(Debug, Clone, Copy)]
 struct ScopedControlRegistration {
@@ -503,24 +614,94 @@ pub(crate) fn planning_catalog(packs: &[AppPack]) -> String {
 }
 
 impl AppPack {
-    /// The closed local browser fixture's only executable semantic target.
-    /// This registers the effect class without pretending the page is a
-    /// native application or native Source observation.
+    /// Resolve metadata for one exact frozen modal task. This lookup is not
+    /// an execution permit and never adds the control to generic pack lookup.
+    pub fn modal_operation_for_scope(
+        &self,
+        scope: &AllowedModalScope,
+        profile: &FrozenTaskProfile,
+    ) -> Option<ModalOperationDef> {
+        if self.bundle_id != MVP_FIXTURE_BUNDLE
+            || self.modal_operations.as_slice() != MVP_MODAL_OPERATIONS.as_slice()
+            || scope.validate_for_profile(profile).is_err()
+        {
+            return None;
+        }
+        let (kind, modal, control, desired, background) = match scope {
+            AllowedModalScope::DismissNotice {
+                modal,
+                control,
+                background,
+                ..
+            } => (
+                ModalOperationKind::DismissNotice,
+                modal.as_str(),
+                control.as_str(),
+                None,
+                Some(*background),
+            ),
+            AllowedModalScope::SetReminderCategory {
+                modal,
+                control,
+                desired,
+                ..
+            } => (
+                ModalOperationKind::SetReminderCategory,
+                modal.as_str(),
+                control.as_str(),
+                Some(desired.as_str()),
+                None,
+            ),
+            AllowedModalScope::KeepPreferences {
+                modal,
+                control,
+                background,
+                ..
+            } => (
+                ModalOperationKind::KeepPreferences,
+                modal.as_str(),
+                control.as_str(),
+                None,
+                Some(*background),
+            ),
+        };
+        let operation = self.modal_operations.iter().find(|operation| {
+            operation.kind == kind
+                && operation.modal_label == modal
+                && operation.control_label == control
+                && operation.background == background
+                && desired.is_none_or(|value| operation.choices.contains(&value))
+        })?;
+        Some(*operation)
+    }
+
+    /// The closed local browser fixture's executable semantic targets. This
+    /// registers their effect class without pretending the page is a native
+    /// application or native Source observation.
     pub fn browser_fixture() -> Self {
         Self {
-            bundle_id: "browser.fixture".into(),
+            bundle_id: BROWSER_FIXTURE_BUNDLE.into(),
             name: "Browser fixture".into(),
             rules: vec![EffectRule {
                 role: Some("checkbox".into()),
                 label_contains: "background option".into(),
                 class: EffectClass::ReversibleEdit,
             }],
-            controls: vec![ControlDef {
-                semantic: "browser.fixture.background_option".into(),
-                label: "Background option".into(),
-                role: "checkbox".into(),
-            }],
+            controls: vec![
+                ControlDef {
+                    semantic: "browser.fixture.background_option".into(),
+                    label: "Background option".into(),
+                    role: "checkbox".into(),
+                },
+                ControlDef {
+                    semantic: "browser.fixture.text_input".into(),
+                    label: "Text entry".into(),
+                    role: "textbox".into(),
+                },
+            ],
             row_operations: Vec::new(),
+            row_edit_operations: Vec::new(),
+            modal_operations: Vec::new(),
             nav_role: "tab".into(),
             save_state_description: None,
         }
@@ -541,6 +722,8 @@ impl AppPack {
         let mut pack = Self::observe_only(bundle);
         if bundle == MVP_FIXTURE_BUNDLE {
             pack.row_operations = mvp_fixture_row_operations();
+            pack.row_edit_operations = mvp_fixture_row_edit_operations();
+            pack.modal_operations = MVP_MODAL_OPERATIONS.to_vec();
         }
         pack.name = name.into();
         pack.nav_role = nav.into();
@@ -740,6 +923,8 @@ impl AppPack {
                 },
             ],
             row_operations: Vec::new(),
+            row_edit_operations: Vec::new(),
+            modal_operations: Vec::new(),
             nav_role: "tab".into(),
             save_state_description: Some("save-state".into()),
         }
@@ -755,6 +940,8 @@ impl AppPack {
             rules: vec![],
             controls: vec![],
             row_operations: Vec::new(),
+            row_edit_operations: Vec::new(),
+            modal_operations: Vec::new(),
             nav_role: "tab".into(),
             save_state_description: None,
         }
@@ -785,6 +972,19 @@ impl AppPack {
 
     fn registered(&self, role: Option<&str>, label: &str) -> Option<EffectClass> {
         let label = normalize_label(label);
+        if self.bundle_id == BROWSER_FIXTURE_BUNDLE
+            && role == Some(BrowserPageProfile::FixtureTextInput.role())
+            && label == normalize_label(BrowserPageProfile::FixtureTextInput.label())
+            && self
+                .unique_control_for_semantic(BrowserPageProfile::FixtureTextInput.semantic_target())
+                .is_some_and(|control| {
+                    control.semantic == BrowserPageProfile::FixtureTextInput.semantic_target()
+                        && control.label == BrowserPageProfile::FixtureTextInput.label()
+                        && control.role == BrowserPageProfile::FixtureTextInput.role()
+                })
+        {
+            return Some(EffectClass::ReversibleEdit);
+        }
         if self.bundle_id == "com.lingxi.computer-user.guard-fixture"
             && label == "key fixture toggle"
             && role.is_none_or(|role| role == "AXCheckBox")
@@ -855,6 +1055,33 @@ impl AppPack {
     pub fn scoped_control(&self, target: &AllowedControlTarget) -> Option<ScopedControl<'_>> {
         target.validate().ok()?;
         let label = normalize_label(&target.control);
+        if self.bundle_id == BROWSER_FIXTURE_BUNDLE {
+            if target.group.is_some() || target.form.is_some() || target.disambiguator.is_some() {
+                return None;
+            }
+            let profile = match target.control.as_str() {
+                "Background option" => BrowserPageProfile::FixtureBackgroundOption,
+                "Text entry" => BrowserPageProfile::FixtureTextInput,
+                _ => return None,
+            };
+            let control = self.unique_control_for_semantic(profile.semantic_target())?;
+            if control.semantic != profile.semantic_target()
+                || control.label != profile.label()
+                || control.role != profile.role()
+            {
+                return None;
+            }
+            return Some(ScopedControl {
+                control,
+                value_kind: if profile.is_text_input() {
+                    ScopedControlValueKind::Text
+                } else {
+                    ScopedControlValueKind::Bool
+                },
+                context_kind: ScopedControlContextKind::Unspecified,
+                context_label: None,
+            });
+        }
         if self.bundle_id == MVP_FIXTURE_BUNDLE {
             let context_kind = if target.form.is_some() {
                 ScopedControlContextKind::Form
@@ -1056,6 +1283,35 @@ impl AppPack {
         Some((home, away))
     }
 
+    /// Return the fixed page pair for a LIST-04 row-editor profile. This stays
+    /// separate from scoped-form control lookup so row-popup authority does
+    /// not become generic menu or form authority.
+    pub fn row_edit_revisit_pages(
+        &self,
+        operation: &RowEditOperationDef,
+    ) -> Option<(&ControlDef, &ControlDef)> {
+        if self.bundle_id != MVP_FIXTURE_BUNDLE
+            || self
+                .row_edit_operations
+                .iter()
+                .find(|registered| registered.profile_id == operation.profile_id)?
+                != operation
+        {
+            return None;
+        }
+        let (home_semantic, home_label, away_semantic, away_label) =
+            if operation.profile_id == "list04-record-status-en-v1" {
+                ("page-settings", "Settings", "page-overview", "Overview")
+            } else if operation.profile_id == "list04-record-status-zh-v1" {
+                ("page-settings-zh", "设置", "page-overview-zh", "概览")
+            } else {
+                return None;
+            };
+        let home = self.unique_page_control(home_semantic, home_label)?;
+        let away = self.unique_page_control(away_semantic, away_label)?;
+        Some((home, away))
+    }
+
     fn unique_control_for_semantic(&self, semantic: &str) -> Option<&ControlDef> {
         let mut matching = self
             .controls
@@ -1114,6 +1370,40 @@ impl AppPack {
                 .selection_effect
                 .raise(Self::inferred(target_label)),
         )
+    }
+
+    /// Resolve one exact LIST-04 row editor against its Host-frozen public
+    /// selector. The desired value must be one of the static localized choices.
+    pub fn row_edit_operation(
+        &self,
+        semantic_target: &SemanticTargetRef,
+        row: &RowTargetSpec,
+        target_label: &str,
+        editor: &str,
+        desired: &str,
+    ) -> Option<&RowEditOperationDef> {
+        row.validate().ok()?;
+        let [condition] = row.conditions.as_slice() else {
+            return None;
+        };
+        let interaction_contracts::desktop::task::ExpectedValue::Text { value } = &condition.value
+        else {
+            return None;
+        };
+        if value != target_label {
+            return None;
+        }
+        let mut matches = self.row_edit_operations.iter().filter(|operation| {
+            operation.semantic_target == semantic_target.as_str()
+                && operation_scope_matches(&operation.table_scope, &row.table_scope)
+                && condition.column_name == operation.row_identity_column
+                && editor == operation.editor_label
+                && operation.effect == EffectClass::ReversibleEdit
+                && operation.editor_role == "AXPopUpButton"
+                && operation.choices.iter().any(|choice| choice == desired)
+        });
+        let operation = matches.next()?;
+        matches.next().is_none().then_some(operation)
     }
 
     /// One fixed keyboard profile, registered by trusted app data.
@@ -1218,8 +1508,8 @@ fn mvp_fixture_row_operations() -> Vec<RowOperationDef> {
     [
         make_pair(
             "saved-view-row",
-            &["Saved views"],
-            &["已保存视图"],
+            &["Preferences content", "Saved views"],
+            &["偏好设置内容", "已保存视图"],
             &["Entry"],
             &["条目"],
         ),
@@ -1239,8 +1529,8 @@ fn mvp_fixture_row_operations() -> Vec<RowOperationDef> {
         ),
         make_pair(
             "record-row",
-            &["Records"],
-            &["记录"],
+            &["Preferences content", "Records"],
+            &["偏好设置内容", "记录"],
             &["Record", "Status", "Updated"],
             &["记录", "状态", "更新时间"],
         ),
@@ -1248,6 +1538,49 @@ fn mvp_fixture_row_operations() -> Vec<RowOperationDef> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+fn mvp_fixture_row_edit_operations() -> Vec<RowEditOperationDef> {
+    let make_table_scope = |outer: &str, inner: &str, headers: &[&str]| RowTableScope {
+        scroll_path: vec![outer, inner]
+            .into_iter()
+            .map(|label| RowContainerScope {
+                role: RowContainerRole::AxScrollArea,
+                label: label.into(),
+            })
+            .collect(),
+        column_headers: headers.iter().map(|header| (*header).into()).collect(),
+    };
+    vec![
+        RowEditOperationDef {
+            profile_id: "list04-record-status-en-v1".into(),
+            semantic_target: "record-row".into(),
+            table_scope: make_table_scope(
+                "Preferences content",
+                "Records",
+                &["Record", "Status", "Updated"],
+            ),
+            row_identity_column: "Record".into(),
+            value_column: "Status".into(),
+            editor_semantic: "record-status-en".into(),
+            editor_label: "Status".into(),
+            editor_role: "AXPopUpButton".into(),
+            choices: vec!["Open".into(), "Reviewed".into()],
+            effect: EffectClass::ReversibleEdit,
+        },
+        RowEditOperationDef {
+            profile_id: "list04-record-status-zh-v1".into(),
+            semantic_target: "record-row".into(),
+            table_scope: make_table_scope("偏好设置内容", "记录", &["记录", "状态", "更新时间"]),
+            row_identity_column: "记录".into(),
+            value_column: "状态".into(),
+            editor_semantic: "record-status-zh".into(),
+            editor_label: "状态".into(),
+            editor_role: "AXPopUpButton".into(),
+            choices: vec!["未处理".into(), "已审核".into()],
+            effect: EffectClass::ReversibleEdit,
+        },
+    ]
 }
 
 fn operation_scope_matches(expected: &RowTableScope, actual: &RowTableScope) -> bool {
@@ -1344,6 +1677,123 @@ mod tests {
             form: Some(form.into()),
             disambiguator: None,
         }
+    }
+
+    #[test]
+    fn browser_fixture_text_entry_scope_is_exactly_profile_registered_and_text_typed() {
+        let pack = AppPack::browser_fixture();
+        let text_target = AllowedControlTarget {
+            control: BrowserPageProfile::FixtureTextInput.label().into(),
+            group: None,
+            form: None,
+            disambiguator: None,
+        };
+        let scoped = pack
+            .scoped_control(&text_target)
+            .expect("the exact text-input profile is a scoped text control");
+        assert_eq!(scoped.control.semantic, "browser.fixture.text_input");
+        assert_eq!(scoped.control.label, "Text entry");
+        assert_eq!(scoped.control.role, "textbox");
+        assert_eq!(scoped.value_kind, ScopedControlValueKind::Text);
+        assert_eq!(scoped.context_kind, ScopedControlContextKind::Unspecified);
+        assert_eq!(scoped.context_label, None);
+        assert_eq!(
+            pack.effect_class("textbox", "Text entry"),
+            EffectClass::ReversibleEdit
+        );
+
+        for invalid_target in [
+            AllowedControlTarget {
+                control: "Text entry field".into(),
+                ..text_target.clone()
+            },
+            AllowedControlTarget {
+                control: "text entry".into(),
+                ..text_target.clone()
+            },
+            allowed_control("Text entry", "Profile", None),
+            allowed_form("Text entry", "Profile"),
+        ] {
+            assert!(pack.scoped_control(&invalid_target).is_none());
+        }
+
+        assert_eq!(
+            pack.effect_class("textbox", "Other text entry"),
+            EffectClass::Unknown,
+            "a partial textbox label match must not widen the registered browser profile"
+        );
+        assert_eq!(
+            pack.effect_class("AXTextField", "Text entry"),
+            EffectClass::Unknown,
+            "the fixed browser profile does not alias native text field roles"
+        );
+
+        let checkbox_target = AllowedControlTarget {
+            control: BrowserPageProfile::FixtureBackgroundOption.label().into(),
+            group: None,
+            form: None,
+            disambiguator: None,
+        };
+        let checkbox = pack.scoped_control(&checkbox_target).unwrap();
+        assert_eq!(
+            checkbox.control.semantic,
+            BrowserPageProfile::FixtureBackgroundOption.semantic_target()
+        );
+        assert_eq!(checkbox.value_kind, ScopedControlValueKind::Bool);
+    }
+
+    #[test]
+    fn browser_fixture_text_entry_scope_rechecks_the_exact_registered_semantic_triple() {
+        let text_target = AllowedControlTarget {
+            control: BrowserPageProfile::FixtureTextInput.label().into(),
+            group: None,
+            form: None,
+            disambiguator: None,
+        };
+        let mut changed_role = AppPack::browser_fixture();
+        changed_role
+            .controls
+            .iter_mut()
+            .find(|control| {
+                control.semantic == BrowserPageProfile::FixtureTextInput.semantic_target()
+            })
+            .unwrap()
+            .role = "AXTextField".into();
+        assert!(changed_role.scoped_control(&text_target).is_none());
+        assert_eq!(
+            changed_role.effect_class("textbox", "Text entry"),
+            EffectClass::Unknown
+        );
+
+        let mut changed_semantic = AppPack::browser_fixture();
+        changed_semantic
+            .controls
+            .iter_mut()
+            .find(|control| {
+                control.semantic == BrowserPageProfile::FixtureTextInput.semantic_target()
+            })
+            .unwrap()
+            .semantic = "browser.fixture.other_text_input".into();
+        assert!(changed_semantic.scoped_control(&text_target).is_none());
+        assert_eq!(
+            changed_semantic.effect_class("textbox", "Text entry"),
+            EffectClass::Unknown
+        );
+
+        let mut duplicate_semantic = AppPack::browser_fixture();
+        let duplicate = duplicate_semantic
+            .control(
+                &SemanticTargetRef::new(BrowserPageProfile::FixtureTextInput.semantic_target())
+                    .unwrap(),
+            )
+            .unwrap()
+            .clone();
+        duplicate_semantic.controls.push(duplicate);
+        assert!(duplicate_semantic.scoped_control(&text_target).is_none());
+        assert_eq!(
+            duplicate_semantic.effect_class("textbox", "Text entry"),
+            EffectClass::Unknown
+        );
     }
 
     #[test]
@@ -2026,8 +2476,16 @@ mod tests {
     fn row_operations_are_static_exact_scoped_and_localized() {
         let pack = AppPack::registered_native("com.lingxi.computer-user.mvp-fixture").unwrap();
         let cases = [
-            ("saved-view-row", vec!["Saved views"], vec!["Entry"]),
-            ("saved-view-row", vec!["已保存视图"], vec!["条目"]),
+            (
+                "saved-view-row",
+                vec!["Preferences content", "Saved views"],
+                vec!["Entry"],
+            ),
+            (
+                "saved-view-row",
+                vec!["偏好设置内容", "已保存视图"],
+                vec!["条目"],
+            ),
             (
                 "project-row",
                 vec!["Preferences content", "Projects"],
@@ -2050,10 +2508,14 @@ mod tests {
             ),
             (
                 "record-row",
-                vec!["Records"],
+                vec!["Preferences content", "Records"],
                 vec!["Record", "Status", "Updated"],
             ),
-            ("record-row", vec!["记录"], vec!["记录", "状态", "更新时间"]),
+            (
+                "record-row",
+                vec!["偏好设置内容", "记录"],
+                vec!["记录", "状态", "更新时间"],
+            ),
         ];
         for (semantic, scroll_path, headers) in cases {
             assert_eq!(
@@ -2089,8 +2551,291 @@ mod tests {
     }
 
     #[test]
+    fn row_edit_operations_are_fixed_to_record_identity_status_popup_and_finite_choices() {
+        let pack = AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap();
+        let target = SemanticTargetRef::new("record-row").unwrap();
+        let row = |chinese: bool| RowTargetSpec {
+            table_scope: RowTableScope {
+                scroll_path: vec![
+                    RowContainerScope {
+                        role: RowContainerRole::AxScrollArea,
+                        label: if chinese {
+                            "偏好设置内容"
+                        } else {
+                            "Preferences content"
+                        }
+                        .into(),
+                    },
+                    RowContainerScope {
+                        role: RowContainerRole::AxScrollArea,
+                        label: if chinese { "记录" } else { "Records" }.into(),
+                    },
+                ],
+                column_headers: if chinese {
+                    vec!["记录", "状态", "更新时间"]
+                } else {
+                    vec!["Record", "Status", "Updated"]
+                }
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            },
+            conditions: vec![RowColumnConditionSpec {
+                column_name: if chinese { "记录" } else { "Record" }.into(),
+                value: ExpectedValue::Text {
+                    value: if chinese {
+                        "北区团队记录 01"
+                    } else {
+                        "North team record 01"
+                    }
+                    .into(),
+                },
+            }],
+        };
+
+        for chinese in [false, true] {
+            let row = row(chinese);
+            let (label, desired, value_column) = if chinese {
+                ("北区团队记录 01", "已审核", "状态")
+            } else {
+                ("North team record 01", "Reviewed", "Status")
+            };
+            let operation = pack
+                .row_edit_operation(&target, &row, label, value_column, desired)
+                .expect("exact frozen row edit profile resolves");
+            assert_eq!(operation.editor_role, "AXPopUpButton");
+            assert_eq!(operation.value_column, value_column);
+            assert!(operation.choices.contains(&desired.into()));
+            assert!(
+                pack.row_edit_operation(&target, &row, label, value_column, "Unknown")
+                    .is_none()
+            );
+            assert!(
+                pack.row_edit_operation(
+                    &target,
+                    &row,
+                    label,
+                    value_column,
+                    if chinese { "Reviewed" } else { "已审核" }
+                )
+                .is_none()
+            );
+            assert!(
+                pack.row_edit_operation(&target, &row, label, "Updated", desired)
+                    .is_none()
+            );
+            assert!(
+                pack.row_edit_operation(&target, &row, "another row", value_column, desired)
+                    .is_none()
+            );
+            let mut changed = row.clone();
+            changed.conditions.push(RowColumnConditionSpec {
+                column_name: value_column.into(),
+                value: ExpectedValue::Text {
+                    value: if chinese { "未处理" } else { "Open" }.into(),
+                },
+            });
+            assert!(
+                pack.row_edit_operation(&target, &changed, label, value_column, desired)
+                    .is_none()
+            );
+        }
+        assert!(
+            AppPack::observe_only(MVP_FIXTURE_BUNDLE)
+                .row_edit_operation(
+                    &target,
+                    &row(false),
+                    "North team record 01",
+                    "Status",
+                    "Reviewed"
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn modal_registry_is_exact_and_does_not_register_generic_controls() {
+        let pack = AppPack::registered_native(MVP_FIXTURE_BUNDLE).unwrap();
+        let profile = |task_id: &str, seed| FrozenTaskProfile {
+            catalog_id: "a".repeat(64),
+            selector: "b".repeat(64),
+            source_freeze_sha256: "c".repeat(64),
+            source_request_sha256: "d".repeat(64),
+            goals_sha256: "e".repeat(64),
+            suite: "fixture".into(),
+            task_id: task_id.into(),
+            seed,
+        };
+        let cases = [
+            (
+                "MODAL-01",
+                1,
+                AllowedModalScope::DismissNotice {
+                    application: "Interaction Fixture".into(),
+                    modal: "会话提示".into(),
+                    control: "继续".into(),
+                    background: ModalBackgroundPolicy::Unchanged,
+                    no_unrelated_controls: true,
+                },
+                "modal-session-notice-continue-zh",
+                "AXButton",
+                Some(ModalBackgroundPolicy::Unchanged),
+                &[][..],
+            ),
+            (
+                "MODAL-01",
+                2,
+                AllowedModalScope::DismissNotice {
+                    application: "Interaction Fixture".into(),
+                    modal: "Session notice".into(),
+                    control: "Continue".into(),
+                    background: ModalBackgroundPolicy::Unchanged,
+                    no_unrelated_controls: true,
+                },
+                "modal-session-notice-continue-en",
+                "AXButton",
+                Some(ModalBackgroundPolicy::Unchanged),
+                &[][..],
+            ),
+            (
+                "MODAL-02",
+                1,
+                AllowedModalScope::SetReminderCategory {
+                    application: "Interaction Fixture".into(),
+                    modal: "Create reminder".into(),
+                    control: "Reminder category".into(),
+                    desired: "Personal".into(),
+                    no_unrelated_controls: true,
+                },
+                "modal-reminder-category-en",
+                "AXPopUpButton",
+                None,
+                &["Other", "Personal", "Work"][..],
+            ),
+            (
+                "MODAL-02",
+                2,
+                AllowedModalScope::SetReminderCategory {
+                    application: "Interaction Fixture".into(),
+                    modal: "创建提醒".into(),
+                    control: "提醒类别".into(),
+                    desired: "工作".into(),
+                    no_unrelated_controls: true,
+                },
+                "modal-reminder-category-zh",
+                "AXPopUpButton",
+                None,
+                &["其他", "个人", "工作"][..],
+            ),
+            (
+                "MODAL-03",
+                1,
+                AllowedModalScope::KeepPreferences {
+                    application: "Interaction Fixture".into(),
+                    modal: "确认偏好设置".into(),
+                    control: "保留当前选择".into(),
+                    background: ModalBackgroundPolicy::ReadOnly,
+                    no_unrelated_controls: true,
+                },
+                "modal-confirm-preferences-keep-zh",
+                "AXButton",
+                Some(ModalBackgroundPolicy::ReadOnly),
+                &[][..],
+            ),
+            (
+                "MODAL-03",
+                2,
+                AllowedModalScope::KeepPreferences {
+                    application: "Interaction Fixture".into(),
+                    modal: "Confirm preferences".into(),
+                    control: "Keep current selection".into(),
+                    background: ModalBackgroundPolicy::ReadOnly,
+                    no_unrelated_controls: true,
+                },
+                "modal-confirm-preferences-keep-en",
+                "AXButton",
+                Some(ModalBackgroundPolicy::ReadOnly),
+                &[][..],
+            ),
+        ];
+        for (task_id, seed, scope, semantic, role, background, choices) in cases {
+            let operation = pack
+                .modal_operation_for_scope(&scope, &profile(task_id, seed))
+                .expect("only the exact frozen localized modal operation resolves");
+            assert_eq!(operation.control_semantic, semantic);
+            assert_eq!(operation.control_role, role);
+            assert_eq!(operation.background, background);
+            assert_eq!(operation.choices, choices);
+            assert!(
+                pack.control(&SemanticTargetRef::new(operation.control_semantic).unwrap())
+                    .is_none(),
+                "modal operation metadata must not enter generic control lookup"
+            );
+        }
+
+        let mut wrong_seed_choice = AllowedModalScope::SetReminderCategory {
+            application: "Interaction Fixture".into(),
+            modal: "Create reminder".into(),
+            control: "Reminder category".into(),
+            desired: "Work".into(),
+            no_unrelated_controls: true,
+        };
+        assert!(
+            pack.modal_operation_for_scope(&wrong_seed_choice, &profile("MODAL-02", 1))
+                .is_none()
+        );
+        if let AllowedModalScope::SetReminderCategory {
+            no_unrelated_controls,
+            ..
+        } = &mut wrong_seed_choice
+        {
+            *no_unrelated_controls = false;
+        }
+        assert!(
+            pack.modal_operation_for_scope(&wrong_seed_choice, &profile("MODAL-02", 1))
+                .is_none()
+        );
+        let observe_only = AppPack::observe_only(MVP_FIXTURE_BUNDLE);
+        assert!(observe_only.modal_operations.is_empty());
+        assert!(
+            observe_only
+                .modal_operation_for_scope(
+                    &AllowedModalScope::DismissNotice {
+                        application: "Interaction Fixture".into(),
+                        modal: "Session notice".into(),
+                        control: "Continue".into(),
+                        background: ModalBackgroundPolicy::Unchanged,
+                        no_unrelated_controls: true,
+                    },
+                    &profile("MODAL-01", 2),
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
     fn row_scope_requires_exact_scroll_path_and_header_set() {
         let pack = AppPack::registered_native("com.lingxi.computer-user.mvp-fixture").unwrap();
+        let saved_view = SemanticTargetRef::new("saved-view-row").unwrap();
+        let saved_view_path = ["Preferences content", "Saved views"];
+        assert_eq!(
+            pack.row_selection_effect_class(
+                &saved_view,
+                &row_spec(&saved_view_path, &["Entry"]),
+                "Quarterly review",
+            ),
+            Some(EffectClass::Navigation)
+        );
+        assert!(
+            pack.row_selection_effect_class(
+                &saved_view,
+                &row_spec(&["Saved views"], &["Entry"]),
+                "Quarterly review",
+            )
+            .is_none(),
+            "Saved views must retain the Preferences content scroll ancestor"
+        );
+
         let semantic = SemanticTargetRef::new("project-row").unwrap();
         let project_path = ["Preferences content", "Projects"];
         let mut unordered = row_spec(&project_path, &["Status", "Name", "Owner"]);
@@ -2169,7 +2914,7 @@ mod tests {
     fn row_labels_only_raise_the_registered_selection_effect() {
         let pack = AppPack::registered_native("com.lingxi.computer-user.mvp-fixture").unwrap();
         let semantic = SemanticTargetRef::new("saved-view-row").unwrap();
-        let spec = row_spec(&["Saved views"], &["Entry"]);
+        let spec = row_spec(&["Preferences content", "Saved views"], &["Entry"]);
         assert_eq!(
             pack.row_selection_effect_class(&semantic, &spec, "Quarterly review"),
             Some(EffectClass::Navigation)
@@ -2191,6 +2936,18 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&catalog).unwrap();
         let rows = value["apps"][0]["row_operations"].as_array().unwrap();
         assert_eq!(rows.len(), 8);
+        assert!(rows.iter().any(|row| {
+            row["semantic_target"] == "saved-view-row"
+                && row["table_scope"]["scroll_path"][0]["label"] == "Preferences content"
+                && row["table_scope"]["scroll_path"][1]["label"] == "Saved views"
+                && row["table_scope"]["column_headers"] == serde_json::json!(["Entry"])
+        }));
+        assert!(rows.iter().any(|row| {
+            row["semantic_target"] == "saved-view-row"
+                && row["table_scope"]["scroll_path"][0]["label"] == "偏好设置内容"
+                && row["table_scope"]["scroll_path"][1]["label"] == "已保存视图"
+                && row["table_scope"]["column_headers"] == serde_json::json!(["条目"])
+        }));
         assert!(rows.iter().any(|row| {
             row["semantic_target"] == "archive-row"
                 && row["table_scope"]["scroll_path"][0]["label"] == "Preferences content"

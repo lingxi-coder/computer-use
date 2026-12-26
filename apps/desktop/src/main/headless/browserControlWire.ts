@@ -9,6 +9,7 @@ import {
   type BrowserControlReady,
   type BrowserControlReply,
   type BrowserControlSubmit,
+  type BrowserPageProfile,
 } from '@computer-use/desktop-api';
 
 const PREFIX_BYTES = 12;
@@ -31,6 +32,12 @@ export type BrowserControlInbound =
 function fail(): never {
   // Do not include decoded payloads here: bootstrap diagnostics must never echo the token.
   throw new Error('browser control FD3 frame is invalid');
+}
+
+function canonicalProfile(profile: BrowserPageProfile): BrowserPageProfile {
+  if (profile.kind === 'fixture_background_option') return { kind: 'fixture_background_option' };
+  if (profile.kind === 'fixture_text_input') return { kind: 'fixture_text_input' };
+  return fail();
 }
 
 function canonicalScope(scope: BrowserControlBootstrap['scope']): BrowserControlBootstrap['scope'] {
@@ -71,7 +78,7 @@ export function encodeBrowserControlBootstrap(value: BrowserControlBootstrap): B
     version: value.version,
     token: value.token,
     channel_generation: value.channel_generation,
-    browser_page_profile: { kind: 'fixture_background_option' },
+    browser_page_profile: canonicalProfile(value.browser_page_profile),
     scope: canonicalScope(value.scope),
   };
   return encodeFrame(BROWSER_CONTROL_BOOTSTRAP_MAGIC, bootstrap, MAX_BROWSER_CONTROL_BOOTSTRAP_BYTES);
@@ -231,7 +238,7 @@ export class BrowserControlFrameDecoder {
       version: bootstrap.version,
       token: bootstrap.token,
       channel_generation: bootstrap.channel_generation,
-      browser_page_profile: Object.freeze({ kind: 'fixture_background_option' }),
+      browser_page_profile: Object.freeze(canonicalProfile(bootstrap.browser_page_profile)),
       scope,
     });
   }

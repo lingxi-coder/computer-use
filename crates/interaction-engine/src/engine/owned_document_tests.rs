@@ -473,7 +473,7 @@ fn owned_document_root(
     engine.device.note_lease(true);
     let confirmation_outputs = engine.handle(
         100,
-        Input::Operator(OperatorCommand::ConfirmGoal {
+        Input::operator(OperatorCommand::ConfirmGoal {
             confirmation_id: confirmation.confirmation_id,
             approved: true,
         }),
@@ -2129,7 +2129,7 @@ fn incomplete_generic_health_keeps_private_proof_but_unavailable_refresh_and_sto
 
     engine.handle(
         1_140,
-        Input::Operator(OperatorCommand::StopTask { root_task_id: None }),
+        Input::operator(OperatorCommand::StopTask { root_task_id: None }),
     );
     assert!(engine.owned_document_binding().is_none());
 }
@@ -2676,7 +2676,7 @@ fn replacement_receiver_stales_pending_owned_evidence_and_stop_never_resubmits()
     let root = stopped.run.as_ref().unwrap().goal.root_task_id.clone();
     stop_outputs.extend(stopped.handle(
         1_060,
-        Input::Operator(OperatorCommand::StopTask {
+        Input::operator(OperatorCommand::StopTask {
             root_task_id: Some(root),
         }),
     ));
@@ -2752,7 +2752,7 @@ fn stop_while_owned_observation_is_pending_cannot_replay_the_setter() {
     let root = engine.run.as_ref().unwrap().goal.root_task_id.clone();
     outputs.extend(engine.handle(
         1_060,
-        Input::Operator(OperatorCommand::StopTask {
+        Input::operator(OperatorCommand::StopTask {
             root_task_id: Some(root),
         }),
     ));
@@ -2868,7 +2868,7 @@ fn pause_clears_the_source_scope_and_resume_refreshes_from_the_frozen_goal() {
 
     let pause_outputs = engine.handle(
         102,
-        Input::Operator(OperatorCommand::PauseTask {
+        Input::operator(OperatorCommand::PauseTask {
             root_task_id: root.clone(),
         }),
     );
@@ -2929,7 +2929,7 @@ fn pause_clears_the_source_scope_and_resume_refreshes_from_the_frozen_goal() {
     engine.outputs.clear();
     let resume_outputs = engine.handle(
         104,
-        Input::Operator(OperatorCommand::ResumeTask {
+        Input::operator(OperatorCommand::ResumeTask {
             root_task_id: root.clone(),
         }),
     );
@@ -2973,7 +2973,7 @@ fn stop_failure_and_finish_clear_a_previously_scoped_source_without_spending_bud
         .observations_used;
     let outputs = stopped.handle(
         102,
-        Input::Operator(OperatorCommand::StopTask {
+        Input::operator(OperatorCommand::StopTask {
             root_task_id: Some(root),
         }),
     );

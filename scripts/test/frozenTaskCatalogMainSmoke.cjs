@@ -186,18 +186,33 @@ function assertCatalog(catalog) {
   assert.deepEqual([...actual].sort(), [...expected].sort());
   const scopeCompatible = catalog.tasks.filter((task) => task.scope_compatible);
   const scopeIncompatible = catalog.tasks.filter((task) => !task.scope_compatible);
-  assert.equal(scopeCompatible.length, 30);
-  assert.equal(scopeIncompatible.length, 90);
+  assert.equal(scopeCompatible.length, 75);
+  assert.equal(scopeIncompatible.length, 45);
   const selected = catalog.tasks.find((task) => task.suite === 'fixture' && task.task_id === 'SET-02' && task.seed === '1');
   assert(selected?.scope_compatible, 'SET-02 seed 1 must have a schema-expressible control scope.');
   const form = catalog.tasks.find((task) => task.suite === 'fixture' && task.task_id === 'FORM-01' && task.seed === '1');
-  assert(form && !form.scope_compatible && form.unsupported_reason === 'form_scope_not_supported');
+  assert(form?.scope_compatible, 'Typed form scope remains catalog-compatible.');
+  const list01 = catalog.tasks.filter((task) => task.suite === 'fixture' && task.task_id === 'LIST-01');
+  assert.equal(list01.length, 5);
+  assert(list01.every((task) => task.scope_compatible), 'All five seed-bound LIST-01 rows must be compatible.');
+  const list02 = catalog.tasks.filter((task) => task.suite === 'fixture' && task.task_id === 'LIST-02');
+  assert.equal(list02.length, 5);
+  assert(list02.every((task) => task.scope_compatible), 'All five seed-bound LIST-02 rows must be compatible.');
+  const otherLists = catalog.tasks.filter((task) => task.suite === 'fixture' && /^LIST-(?:03|04)$/.test(task.task_id));
+  assert.equal(otherLists.length, 10);
+  assert(otherLists.every((task) => !task.scope_compatible && task.unsupported_reason === 'list_scope_not_supported'),
+    'LIST-03 and LIST-04 must remain unsupported.');
+  const unsupportedList = catalog.tasks.find((task) => task.suite === 'fixture' && task.task_id === 'LIST-03' && task.seed === '1');
+  assert(unsupportedList && !unsupportedList.scope_compatible);
   return {
     bytes: bytes.length,
     scopeCompatibleCount: scopeCompatible.length,
     incompatibleScopeCount: scopeIncompatible.length,
     selected,
     form,
+    list01: list01[0],
+    list02: list02[0],
+    unsupportedList,
   };
 }
 
@@ -450,7 +465,7 @@ async function runDiagnostic() {
   assert(typeof initialDom.heading === 'string' && initialDom.heading.length > 0);
   assert(typeof initialDom.catalogNote === 'string' && initialDom.catalogNote.length > 0);
   assert.equal(initialDom.optionCount, 120);
-  assert.equal(initialDom.scopeIncompatibleCount, 90);
+  assert.equal(initialDom.scopeIncompatibleCount, 50);
   assert(catalog.tasks.every((task, index) => task.scope_compatible
     || (initialDom.rowStates[index]?.disabled && typeof initialDom.rowStates[index]?.note === 'string'
       && initialDom.rowStates[index].note.length > 0)),
@@ -480,13 +495,19 @@ async function runDiagnostic() {
   mark('main_ipc_rejects_goal_catalog_initial_state_and_path_injection', result.ipc_rejections.length === malformedCases.length);
 
   const tasks = catalog.tasks;
-  const formIndex = tasks.indexOf(catalogFacts.form);
+  const unsupportedListIndex = tasks.indexOf(catalogFacts.unsupportedList);
+  const list01Index = tasks.indexOf(catalogFacts.list01);
+  const list02Index = tasks.indexOf(catalogFacts.list02);
   const set02Index = tasks.indexOf(selected);
-  assert(formIndex >= 0 && set02Index >= 0);
+  assert(unsupportedListIndex >= 0 && list01Index >= 0 && list02Index >= 0 && set02Index >= 0);
   const beforeSelection = await domFacts();
-  assert(beforeSelection.rowStates[formIndex]?.disabled, 'Scope-incompatible FORM option must remain disabled in the UI.');
-  assert(typeof beforeSelection.rowStates[formIndex]?.note === 'string'
-    && beforeSelection.rowStates[formIndex].note.length > 0);
+  assert(beforeSelection.rowStates[unsupportedListIndex]?.disabled, 'Scope-incompatible LIST-03 option must remain disabled in the UI.');
+  assert(typeof beforeSelection.rowStates[unsupportedListIndex]?.note === 'string'
+    && beforeSelection.rowStates[unsupportedListIndex].note.length > 0);
+  assert.equal(beforeSelection.rowStates[list01Index]?.disabled, false,
+    'Seed-bound LIST-01 must be selectable in the normal UI.');
+  assert.equal(beforeSelection.rowStates[list02Index]?.disabled, false,
+    'Seed-bound LIST-02 must be selectable in the normal UI.');
   assert.equal(beforeSelection.rowStates[set02Index]?.disabled, false,
     'Schema-compatible SET-02 must be selectable in the normal UI.');
 
@@ -501,20 +522,20 @@ async function runDiagnostic() {
     return facts.rowStates[set02Index]?.pressed && facts.createButtonEnabled ? facts : null;
   }, 'normal UI selection of SET-02');
 
-  const formOutcome = await invokeFrozenTask({
-    catalog_id: catalogFacts.form.catalog_id,
-    selector: catalogFacts.form.selector,
+  const listOutcome = await invokeFrozenTask({
+    catalog_id: catalogFacts.unsupportedList.catalog_id,
+    selector: catalogFacts.unsupportedList.selector,
   });
-  assert.equal(formOutcome?.resolved, false, 'Scope-incompatible FORM was not rejected by Main.');
-  assert(/refused: form_scope_not_supported/i.test(safeText(formOutcome.message)),
-    'Main did not report the expected FORM scope incompatibility refusal.');
-  result.ipc_rejections.push({ name: 'scope_incompatible_form', refused_by_main: true,
-    message: safeText(formOutcome.message), ui_button_disabled: true });
+  assert.equal(listOutcome?.resolved, false, 'Scope-incompatible LIST-03 was not rejected by Main.');
+  assert(/refused: list_scope_not_supported/i.test(safeText(listOutcome.message)),
+    'Main did not report the expected LIST scope incompatibility refusal.');
+  result.ipc_rejections.push({ name: 'scope_incompatible_list', refused_by_main: true,
+    message: safeText(listOutcome.message), ui_button_disabled: true });
   const retainedSelection = await domFacts();
   assert.equal(retainedSelection.rowStates[set02Index]?.pressed, true,
-    'Rejected FORM request must leave the selected SET-02 entry intact.');
+    'Rejected LIST-03 request must leave the selected SET-02 entry intact.');
   assert.equal((await readProjection()).root ?? null, null);
-  mark('scope_incompatible_form_is_disabled_and_main_rejection_preserves_set02_selection', true);
+  mark('scope_incompatible_list_is_disabled_and_main_rejection_preserves_set02_selection', true);
 
   activeStep = 'normal_ui_create_frozen_task';
   await js(`(() => {

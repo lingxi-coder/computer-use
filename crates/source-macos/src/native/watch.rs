@@ -13,12 +13,22 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desktop_ipc::{SharedClock, socket};
+use interaction_contracts::desktop::binding::BindingProofScope;
+use interaction_contracts::desktop::owned_first_save::{
+    OwnedFirstSaveScope, OwnedFirstSaveSourceEvent, OwnedFirstSaveStage,
+};
 use interaction_contracts::desktop::source::{
     FrameMeta, FrameStatus, SourceCommand, SourceHealth, SourceKind, SourceState, StructureSnapshot,
 };
 use serde_json::json;
 
-use crate::config::{NativeConfig, write_owned_document_child_prefix};
+use crate::config::{
+    NativeConfig, NativeScopeValidationContext, native_modal_scope_request,
+    native_owned_document_bootstrap_argument,
+    native_row_popup_scope_request, native_row_revisit_scope_request, validate_modal_scope_config,
+    validate_row_popup_scope_config, validate_row_revisit_scope_config,
+    write_owned_document_child_prefix, write_owned_untitled_document_child_prefix,
+};
 use crate::native::{MAX_DIAGNOSTICS, MAX_HELPER_OUTPUT, private_json};
 
 pub mod tracker;
@@ -190,6 +200,7 @@ pub struct WatchReport {
     pub frame_meta: Option<FrameMeta>,
     pub image: Option<Arc<[u8]>>,
     pub snapshot: Option<StructureSnapshot>,
+    pub owned_first_save_source_event: Option<OwnedFirstSaveSourceEvent>,
     pub health: Vec<SourceHealth>,
     pub manifest: Option<PathBuf>,
     pub capture_failure: Option<CaptureFailure>,
@@ -210,6 +221,7 @@ impl WatchReport {
             frame_meta: None,
             image: None,
             snapshot: None,
+            owned_first_save_source_event: None,
             health: Vec::new(),
             manifest: None,
             capture_failure: None,
@@ -227,6 +239,7 @@ struct Mailbox {
     complete: Option<WatchReport>,
     frame: Option<WatchReport>,
     snapshot: Option<WatchReport>,
+    owned_first_save: Option<WatchReport>,
     health: [Option<WatchReport>; 4],
     negative: [Option<WatchReport>; 4],
     terminal_report: Option<WatchReport>,
@@ -263,8 +276,11 @@ impl Mailbox {
             .frame_meta
             .as_ref()
             .is_some_and(|frame| frame.status == FrameStatus::Complete)
-            || report.snapshot.is_some();
-        let slot = if report.capture_failure.is_some()
+            || report.snapshot.is_some()
+            || report.owned_first_save_source_event.is_some();
+        let slot = if report.owned_first_save_source_event.is_some() {
+            &mut self.owned_first_save
+        } else if report.capture_failure.is_some()
             || report
                 .frame_meta
                 .as_ref()
@@ -279,7 +295,7 @@ impl Mailbox {
             &mut self.complete
         } else if report.frame_meta.is_some() {
             &mut self.frame
-        } else if report.snapshot.is_some() {
+        } else if report.snapshot.is_some() || report.owned_first_save_source_event.is_some() {
             &mut self.snapshot
         } else {
             return;
@@ -297,6 +313,7 @@ impl Mailbox {
         self.complete = None;
         self.frame = None;
         self.snapshot = None;
+        self.owned_first_save = None;
         self.capture = None;
         self.negative = Default::default();
         self.health = Default::default();
@@ -309,6 +326,7 @@ impl Mailbox {
             self.complete.take(),
             self.frame.take(),
             self.snapshot.take(),
+            self.owned_first_save.take(),
             self.capture.take(),
             self.terminal_report.take(),
         ]
@@ -344,6 +362,9 @@ impl Mailbox {
                 if previous.snapshot.is_none() {
                     previous.snapshot = report.snapshot;
                 }
+                if previous.owned_first_save_source_event.is_none() {
+                    previous.owned_first_save_source_event = report.owned_first_save_source_event;
+                }
                 if previous.manifest.is_none() {
                     previous.manifest = report.manifest;
                 }
@@ -376,12 +397,137 @@ pub struct NativeWatch {
     watch_id: String,
     controls: Arc<Mutex<WatchControls>>,
     supports_capture: bool,
+    owned_untitled_registration: Option<Box<interaction_contracts::desktop::owned_untitled_document::OwnedUntitledDocumentRegistration>>,
+    session_epoch: u64,
+    supports_owned_first_save: bool,
 }
 
 #[derive(Default)]
 struct WatchControls {
     capture: Option<SourceCommand>,
     cancel: Option<SourceCommand>,
+    owned_first_save: Option<SourceCommand>,
+    owned_first_save_inflight: bool,
+    active_owned_first_save: Option<SourceCommand>,
+    completed_owned_first_save_stage: Option<OwnedFirstSaveStage>,
+    owned_first_save_saved_document_observed: bool,
+    admitted_owned_first_save_scope: Option<Box<OwnedFirstSaveScope>>,
+}
+
+impl WatchControls {
+    fn next_owned_first_save_stage(&self) -> Option<OwnedFirstSaveStage> {
+        let next_index = self
+            .completed_owned_first_save_stage
+            .and_then(|stage| OwnedFirstSaveStage::ORDERED.iter().position(|item| *item == stage))
+            .map_or(0, |index| index + 1);
+        OwnedFirstSaveStage::ORDERED.get(next_index).copied()
+    }
+
+    fn queue_owned_first_save(&mut self, command: SourceCommand) -> Result<(), String> {
+        command.validate()?;
+        let (requested_scope, requested_stage) = match &command {
+            SourceCommand::ObserveOwnedFirstSaveStage { scope, stage } => (scope, Some(*stage)),
+            SourceCommand::ObserveOwnedFirstSaveSavedDocument { scope } => (scope, None),
+            _ => return Err("owned first-save Source command required".into()),
+        };
+        if self.owned_first_save.is_some()
+            || self.owned_first_save_inflight
+            || self.active_owned_first_save.is_some()
+        {
+            return Err("owned first-save Source queue is busy".into());
+        }
+        if self.owned_first_save_saved_document_observed {
+            return Err("owned first-save Source route is terminal".into());
+        }
+        if let Some(active) = self.admitted_owned_first_save_scope.as_deref() {
+            if active != requested_scope.as_ref() {
+                return Err("owned first-save Source command changed its admitted scope".into());
+            }
+        } else if requested_stage != Some(OwnedFirstSaveStage::EditReceiver) {
+            return Err("only EditReceiver may install the owned first-save scope".into());
+        }
+
+        match requested_stage {
+            Some(stage) if self.next_owned_first_save_stage() == Some(stage) => {}
+            None if self.completed_owned_first_save_stage == Some(OwnedFirstSaveStage::CommitSave) => {}
+            _ => return Err("owned first-save Source command is out of order".into()),
+        }
+        requested_scope.validate()?;
+
+        if self.admitted_owned_first_save_scope.is_none() {
+            self.admitted_owned_first_save_scope = Some(Box::new(requested_scope.as_ref().clone()));
+        }
+        self.owned_first_save = Some(command);
+        Ok(())
+    }
+
+    fn begin_owned_first_save(&mut self) -> Option<SourceCommand> {
+        let command = self.owned_first_save.take()?;
+        self.owned_first_save_inflight = true;
+        self.active_owned_first_save = Some(command.clone());
+        Some(command)
+    }
+
+    fn complete_owned_first_save_event(
+        &mut self,
+        event: &OwnedFirstSaveSourceEvent,
+    ) -> Result<(), String> {
+        match event {
+            OwnedFirstSaveSourceEvent::Stage(proof) => {
+                self.complete_owned_first_save_stage(&proof.scope, proof.stage)?;
+            }
+            OwnedFirstSaveSourceEvent::SavedDocument(proof) => {
+                self.complete_owned_first_save_saved_document(&proof.scope)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn complete_owned_first_save_stage(
+        &mut self,
+        scope: &OwnedFirstSaveScope,
+        stage: OwnedFirstSaveStage,
+    ) -> Result<(), String> {
+        let Some(SourceCommand::ObserveOwnedFirstSaveStage {
+            scope: active_scope,
+            stage: active_stage,
+        }) = self.active_owned_first_save.as_ref()
+        else {
+            return Err("owned first-save stage event has no matching active command".into());
+        };
+        if active_scope.as_ref() != scope
+            || *active_stage != stage
+            || self.next_owned_first_save_stage() != Some(stage)
+        {
+            return Err("owned first-save stage event does not advance its active command".into());
+        }
+        self.completed_owned_first_save_stage = Some(stage);
+        self.active_owned_first_save = None;
+        self.owned_first_save_inflight = false;
+        Ok(())
+    }
+
+    fn complete_owned_first_save_saved_document(
+        &mut self,
+        scope: &OwnedFirstSaveScope,
+    ) -> Result<(), String> {
+        let Some(SourceCommand::ObserveOwnedFirstSaveSavedDocument {
+            scope: active_scope,
+        }) = self.active_owned_first_save.as_ref()
+        else {
+            return Err("saved-document event has no matching active command".into());
+        };
+        if active_scope.as_ref() != scope
+            || self.completed_owned_first_save_stage != Some(OwnedFirstSaveStage::CommitSave)
+            || self.owned_first_save_saved_document_observed
+        {
+            return Err("saved-document event is outside the terminal first-save route".into());
+        }
+        self.owned_first_save_saved_document_observed = true;
+        self.active_owned_first_save = None;
+        self.owned_first_save_inflight = false;
+        Ok(())
+    }
 }
 
 impl NativeWatch {
@@ -408,8 +554,15 @@ impl NativeWatch {
         let assets = run_dir.clone();
         let watch_id = socket::new_token().map_err(|error| error.to_string())?;
         let expected_watch = watch_id.clone();
-        let controls = Arc::new(Mutex::new(WatchControls::default()));
-        let supports_capture = config.owned_document_bootstrap.is_none();
+        let controls = Arc::new(Mutex::new(WatchControls {
+            admitted_owned_first_save_scope: config.owned_first_save_scope.clone(),
+            ..WatchControls::default()
+        }));
+        let supports_capture = !config.has_private_owned_document_bootstrap();
+        let owned_first_save_scope = config.owned_first_save_scope.clone();
+        let owned_untitled_registration = config.owned_untitled_document_bootstrap.clone();
+        let supports_owned_first_save = owned_first_save_scope.is_some()
+            || owned_untitled_registration.is_some();
         let control_queue = controls.clone();
         let worker = std::thread::Builder::new()
             .name("source-native-watch".into())
@@ -421,7 +574,9 @@ impl NativeWatch {
                     clock.origin_unix_ms(),
                     interval_ms,
                 );
-                if config.owned_document_bootstrap.is_none() {
+                if !config.has_private_owned_document_bootstrap()
+                    || config.owned_first_save_scope.is_some()
+                {
                     tracker.bind_watch(expected_watch);
                 }
                 let result = watch_process(
@@ -455,6 +610,9 @@ impl NativeWatch {
             watch_id,
             controls,
             supports_capture,
+            owned_untitled_registration,
+            session_epoch,
+            supports_owned_first_save,
         })
     }
 
@@ -467,6 +625,14 @@ impl NativeWatch {
 
     pub fn ended(&self) -> bool {
         self.ended.load(Ordering::Acquire)
+    }
+
+    pub fn has_admitted_owned_first_save_scope(&self) -> bool {
+        self.controls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .admitted_owned_first_save_scope
+            .is_some()
     }
 
     pub fn request_capture(&self, command: SourceCommand) -> Result<(), String> {
@@ -483,6 +649,35 @@ impl NativeWatch {
         }
         controls.capture = Some(command);
         Ok(())
+    }
+
+    pub fn request_owned_first_save(&self, command: SourceCommand) -> Result<(), String> {
+        command.validate()?;
+        let (requested_scope, requested_stage) = match &command {
+            SourceCommand::ObserveOwnedFirstSaveStage { scope, stage } => (scope, Some(*stage)),
+            SourceCommand::ObserveOwnedFirstSaveSavedDocument { scope } => (scope, None),
+            _ => return Err("owned first-save Source command required".into()),
+        };
+        if !self.supports_owned_first_save || self.ended() {
+            return Err("owned first-save Source watch is unavailable".into());
+        }
+        let mut controls = self.controls.lock().unwrap();
+        if let Some(active) = controls.admitted_owned_first_save_scope.as_deref() {
+            if active != requested_scope.as_ref() {
+                return Err("owned first-save Source command changed its admitted scope".into());
+            }
+        } else {
+            let Some(registration) = self.owned_untitled_registration.as_deref() else {
+                return Err("owned first-save Source watch has no untitled registration".into());
+            };
+            if requested_stage != Some(interaction_contracts::desktop::owned_first_save::OwnedFirstSaveStage::EditReceiver)
+                || requested_scope.session_epoch != self.session_epoch
+            {
+                return Err("only the admitted first EditReceiver stage may install first-save scope".into());
+            }
+            requested_scope.validate_for_untitled_registration(registration)?;
+        }
+        controls.queue_owned_first_save(command)
     }
 
     pub fn cancel_capture(
@@ -537,6 +732,120 @@ fn unix_ms() -> u64 {
         .map_or(0, |duration| duration.as_millis() as u64)
 }
 
+fn add_row_popup_scope_request(
+    config: &NativeConfig,
+    request: &mut serde_json::Value,
+) -> Result<(), String> {
+    let Some(scope) = config.row_popup_scope.as_ref() else {
+        return Ok(());
+    };
+    if request.get("row_popup_scope").is_some()
+        || config.row_revisit_scope.is_some()
+        || config.owned_untitled_document_bootstrap.is_some()
+    {
+        return Err("native watch request already has a row popup scope".into());
+    }
+    let scope_context = NativeScopeValidationContext::from_config(config);
+    validate_row_popup_scope_config(scope, &scope_context)?;
+    let BindingProofScope::RowPopupEdit { target, .. } = scope else {
+        return Err("native row popup request is not the fixed LIST-04 profile".into());
+    };
+    let expected_table_scope = serde_json::to_value(&target.table_scope)
+        .map_err(|error| format!("native table scope: {error}"))?;
+    if request.get("table_scope") != Some(&expected_table_scope) {
+        return Err("native row popup request differs from the fixed table scope".into());
+    }
+    request["row_popup_scope"] = native_row_popup_scope_request(scope)?;
+    Ok(())
+}
+
+fn add_row_revisit_scope_request(
+    config: &NativeConfig,
+    request: &mut serde_json::Value,
+) -> Result<(), String> {
+    let Some(scope) = config.row_revisit_scope.as_ref() else {
+        return Ok(());
+    };
+    if request.get("row_revisit_scope").is_some()
+        || config.row_popup_scope.is_some()
+        || config.modal_scope.is_some()
+        || config.background_target.is_some()
+        || config.owned_document_bootstrap.is_some()
+        || config.owned_untitled_document_bootstrap.is_some()
+    {
+        return Err("native row revisit request conflicts with another scope".into());
+    }
+    let scope_context = NativeScopeValidationContext::from_config(config);
+    validate_row_revisit_scope_config(scope, &scope_context)?;
+    let expected_table_scope = serde_json::to_value(&scope.target.table_scope)
+        .map_err(|error| format!("native table scope: {error}"))?;
+    if request.get("table_scope") != Some(&expected_table_scope) {
+        return Err("native row revisit request differs from its fixed table scope".into());
+    }
+    request["row_revisit_scope"] = native_row_revisit_scope_request(scope)?;
+    Ok(())
+}
+
+fn add_modal_scope_request(
+    config: &NativeConfig,
+    request: &mut serde_json::Value,
+) -> Result<(), String> {
+    match (
+        config.modal_scope.as_ref(),
+        config.modal_parent_window_id.as_deref(),
+    ) {
+        (None, None) => Ok(()),
+        (Some(scope), Some(parent_window_id)) => {
+            if config.row_revisit_scope.is_some()
+                || config.owned_untitled_document_bootstrap.is_some()
+                || request.get("modal_scope").is_some()
+                || request.get("modal_parent_window_id").is_some()
+            {
+                return Err("native watch request already has a modal scope".into());
+            }
+            let scope_context = NativeScopeValidationContext::from_config(config);
+            validate_modal_scope_config(scope, parent_window_id, &scope_context)?;
+            request["modal_scope"] = native_modal_scope_request(scope)?;
+            request["modal_parent_window_id"] =
+                serde_json::Value::String(parent_window_id.to_string());
+            Ok(())
+        }
+        _ => Err("native modal scope and fixed parent window must be configured together".into()),
+    }
+}
+
+fn write_control_record(
+    input: &mut Option<std::process::ChildStdin>,
+    record: &serde_json::Value,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let Some(input) = input.as_mut() else {
+        return Err("native control is unavailable for this watch profile".into());
+    };
+    let mut bytes = serde_json::to_vec(record).map_err(|error| error.to_string())?;
+    bytes.push(b'\n');
+    if bytes.len() > 8_192 {
+        return Err("native control exceeds byte limit".into());
+    }
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let mut sent = 0;
+    while sent < bytes.len() && !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+        match input.write(&bytes[sent..]) {
+            Ok(0) => break,
+            Ok(count) => sent += count,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1))
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    if sent != bytes.len() {
+        return Err("native control pipe failed its bounded write".into());
+    }
+    Ok(())
+}
+
 fn watch_process(
     config: &NativeConfig,
     assets: &std::path::Path,
@@ -552,6 +861,13 @@ fn watch_process(
         "interval_ms":interval_ms,"clock_origin_unix_ms":clock.origin_unix_ms(),"text_policy":config.text_policy,
         "table_scope":config.table_scope,
         "max_nodes":512,"max_depth":12,"max_ocr_blocks":128,"session_epoch":tracker.session_epoch()});
+    if let Some(scope) = &config.owned_first_save_scope {
+        request["owned_first_save_scope"] = serde_json::to_value(scope)
+            .map_err(|error| format!("native owned first-save scope: {error}"))?;
+    }
+    add_row_popup_scope_request(config, &mut request)?;
+    add_row_revisit_scope_request(config, &mut request)?;
+    add_modal_scope_request(config, &mut request)?;
     if let Some(target) = &config.background_target {
         let mut wire = json!({"window_id": target.window_id});
         if let Some(process) = &target.process {
@@ -559,7 +875,7 @@ fn watch_process(
         }
         request["background_target"] = wire;
     }
-    if config.owned_document_bootstrap.is_none() {
+    if !config.has_private_owned_document_bootstrap() || config.owned_first_save_scope.is_some() {
         request["watch_id"] = json!(tracker.bound_watch_id());
         request["surface"] = json!({"id":"main","epoch":tracker.session_epoch()});
     }
@@ -574,8 +890,8 @@ fn watch_process(
     // Failure disables diagnostics only, never the Source protocol or evidence.
     let diagnostic_sink = DiagnosticSink::new(assets).ok();
     let mut command = Command::new(&config.helper_path);
-    if config.owned_document_bootstrap.is_some() {
-        command.arg("--owned-document-bootstrap");
+    if let Some(argument) = native_owned_document_bootstrap_argument(config) {
+        command.arg(argument);
     }
     let mut child = command
         .stdin(Stdio::piped())
@@ -585,10 +901,21 @@ fn watch_process(
         .map_err(|error| format!("starting native watch helper: {error}"))?;
     let mut input = child.stdin.take().expect("piped stdin");
     let write = {
-        let prefix = config
-            .owned_document_bootstrap
-            .as_ref()
-            .map(|_| write_owned_document_child_prefix(config, &mut input, unix_ms()));
+        let prefix = if config.owned_document_bootstrap.is_some() {
+            Some(write_owned_document_child_prefix(
+                config,
+                &mut input,
+                unix_ms(),
+            ))
+        } else if config.owned_untitled_document_bootstrap.is_some() {
+            Some(write_owned_untitled_document_child_prefix(
+                config,
+                &mut input,
+                unix_ms(),
+            ))
+        } else {
+            None
+        };
         match prefix {
             Some(Ok(())) | None => input.write_all(&request),
             Some(Err(error)) => Err(io::Error::other(error)),
@@ -605,7 +932,10 @@ fn watch_process(
         terminate(&mut child);
         return Err("native control pipe could not become nonblocking".into());
     }
-    let mut input = config.owned_document_bootstrap.is_none().then_some(input);
+    let mut input = (!config.has_private_owned_document_bootstrap()
+        || config.owned_first_save_scope.is_some()
+        || config.owned_untitled_document_bootstrap.is_some())
+    .then_some(input);
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     // The reader cannot allocate past a record limit and at most four records
@@ -632,50 +962,28 @@ fn watch_process(
             .max(3_000)
             .max(config.timeout_ms),
     );
+    let mut require_callback = config.owned_first_save_scope.is_none();
     let mut last_record = Instant::now();
+    let mut owned_first_save_deadline: Option<Instant> = None;
     let mut assets_kept = VecDeque::new();
     let result = 'watch: loop {
         if cancel.load(Ordering::Acquire) {
             break Ok(());
         }
-        let (cancel_command, capture_command) = {
+        let (cancel_command, capture_command, first_save_command) = {
             let mut queue = controls.lock().unwrap();
-            (queue.cancel.take(), queue.capture.take())
+            let first_save_command = queue.begin_owned_first_save();
+            (
+                queue.cancel.take(),
+                queue.capture.take(),
+                first_save_command,
+            )
         };
         for command in cancel_command.into_iter().chain(capture_command) {
             match tracker.control_record(&command, clock.now_ms()) {
                 Ok(Some(record)) => {
-                    let Some(input) = input.as_mut() else {
-                        break 'watch Err(
-                            "native control is unavailable for this watch profile".into()
-                        );
-                    };
-                    let mut bytes =
-                        serde_json::to_vec(&record).map_err(|error| error.to_string())?;
-                    bytes.push(b'\n');
-                    if bytes.len() > 8192 {
-                        break 'watch Err("native control exceeds byte budget".into());
-                    }
-                    let deadline = Instant::now() + Duration::from_millis(50);
-                    let mut sent = 0;
-                    while sent < bytes.len()
-                        && !cancel.load(Ordering::Acquire)
-                        && Instant::now() < deadline
-                    {
-                        match input.write(&bytes[sent..]) {
-                            Ok(0) => break,
-                            Ok(count) => sent += count,
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(1))
-                            }
-                            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                            Err(_) => break,
-                        }
-                    }
-                    if sent != bytes.len() {
-                        break 'watch Err(
-                            "native capture control pipe failed its bounded write".into()
-                        );
+                    if let Err(error) = write_control_record(&mut input, &record, cancel) {
+                        break 'watch Err(error);
                     }
                 }
                 Ok(None) => {}
@@ -686,7 +994,27 @@ fn watch_process(
                 }
             }
         }
-        if last_record.elapsed() >= timeout {
+        if let Some(command) = first_save_command {
+            // The first command is also the one-time scope installation for a
+            // regular untitled watch. From this point, only bounded command
+            // deadlines apply; idle first-save mode has no AX callback cadence.
+            require_callback = false;
+            let record = match tracker.owned_first_save_control_record(&command) {
+                Ok(record) => record,
+                Err(error) => break 'watch Err(error),
+            };
+            if let Err(error) = write_control_record(&mut input, &record, cancel) {
+                break 'watch Err(error);
+            }
+            owned_first_save_deadline =
+                Some(Instant::now() + Duration::from_millis(config.timeout_ms.max(100)));
+        }
+        if owned_first_save_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break Err(
+                "owned first-save Source control produced no proof before its deadline".into(),
+            );
+        }
+        if require_callback && last_record.elapsed() >= timeout {
             break Err("native watch produced no callback before its deadline".into());
         }
         match received.recv_timeout(Duration::from_millis(10)) {
@@ -704,6 +1032,16 @@ fn watch_process(
                     Ok(report) => report,
                     Err(error) => break Err(error),
                 };
+                if let Some(event) = report.owned_first_save_source_event.as_ref() {
+                    if let Err(error) = controls
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .complete_owned_first_save_event(event)
+                    {
+                        break 'watch Err(error);
+                    }
+                    owned_first_save_deadline = None;
+                }
                 if let Some(asset) = asset {
                     assets_kept.push_back(assets.join(asset));
                     while assets_kept.len() > 8 {

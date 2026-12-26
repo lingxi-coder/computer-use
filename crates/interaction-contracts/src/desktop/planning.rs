@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use super::error::FailureCode;
 use super::ids::{RequestId, RootTaskId, SemanticTargetRef};
-use super::task::{AllowedControlScope, ConfirmationScope, ExpectedValue, TargetSpec};
+use super::task::{
+    AllowedControlScope, AllowedModalScope, AllowedRowEditScope, ConfirmationScope,
+    ExpectedValue, TargetSpec,
+};
 use super::verification::EvidenceNeed;
 use crate::desktop::effect::EffectClass;
 
@@ -31,6 +34,13 @@ pub struct PlanningContext {
     /// every planning phase. The planner may refine a plan, never this scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_scope: Option<AllowedControlScope>,
+    /// Host-frozen LIST-04 Record/Status editor boundary, when applicable.
+    /// It is context for plan construction and never planner-owned authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_row_edit_scope: Option<AllowedRowEditScope>,
+    /// Host-frozen MODAL control boundary; never planner-owned authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_modal_scope: Option<AllowedModalScope>,
     pub unknown_items: Vec<String>,
     pub allowed_skills: Vec<String>,
     pub recent_failures: Vec<String>,

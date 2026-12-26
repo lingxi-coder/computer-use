@@ -591,7 +591,7 @@ impl World {
     }
 
     pub fn operator(&mut self, command: OperatorCommand) {
-        self.send(Input::Operator(command));
+        self.send(Input::operator(command));
     }
 
     pub fn take_computer_commands(&mut self) -> Vec<ComputerCommand> {
@@ -673,6 +673,17 @@ impl World {
                 }
             }
             Output::BrowserRefresh(_) => {}
+            Output::OwnedFirstSavePromotionChallenge(_)
+            | Output::OwnedFirstSaveWatchHandoff(_)
+            | Output::OwnedFirstSaveRevisitChallenge(_) => {
+                panic!("private first-save Main controls require the dedicated integration harness")
+            }
+            Output::Source {
+                command:
+                    SourceCommand::ObserveOwnedFirstSaveStage { .. }
+                    | SourceCommand::ObserveOwnedFirstSaveSavedDocument { .. },
+                ..
+            } => panic!("native first-save Source proof cannot be synthesized by the simulator"),
             Output::Source {
                 command:
                     command @ (SourceCommand::CaptureNow { .. } | SourceCommand::CancelCapture { .. }),
@@ -706,6 +717,7 @@ impl World {
             DeviceCommand::Stop(_) => "stop",
             DeviceCommand::Resume(_) => "resume",
             DeviceCommand::RenewLease(_) => "renew_lease",
+            DeviceCommand::OwnedFirstSave(_) => "owned_first_save",
         };
         self.device_log.push((self.now, name));
         let observing = matches!(&command, DeviceCommand::Observe(_));
@@ -738,6 +750,11 @@ impl World {
                 let receipt = self.core.submit(request);
                 self.core.dispatch_next();
                 DeviceReply::Receipt(Some(Box::new(receipt)))
+            }
+            DeviceCommand::OwnedFirstSave(_) => {
+                panic!(
+                    "private first-save execution requires the dedicated Core integration harness"
+                )
             }
             DeviceCommand::Revoke(request) => DeviceReply::Ack(match self.core.revoke(request) {
                 Ok(()) => CommandAck::ok(),

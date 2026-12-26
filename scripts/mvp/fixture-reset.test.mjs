@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fixtureTaskIds } from './business-results.mjs';
+import { projectFixtureList02RowScope, projectFixtureList03RowScope, projectFixtureList04RowEditScope,
+  projectFixtureListRowScope, projectFixtureModalScope } from './frozen-fixture-scope.mjs';
 import { buildTaskProfileBundle, canonicalSha256, sha256, stableJson, writeFrozenTaskProfiles } from './task-profiles.mjs';
 import { FIXTURE_APPLICATION, loadFixtureReset, projectFixtureReset } from './fixture-reset.mjs';
 
@@ -49,11 +51,109 @@ test('all 100 frozen fixture resets omit the goal; every model projection omits 
   for (const taskId of fixtureTaskIds) for (const seed of [1, 2, 3, 4, 5]) {
     const output = projectFixtureReset({ ...input, taskId, seed });
     assert.deepEqual(Object.keys(output.resetProfile).sort(), ['initial_state', 'seed', 'task_id', 'version']);
-    assert.deepEqual(Object.keys(output.modelGoal).sort(), ['allowed_scope', 'objective']);
+    const isRowGoal = taskId === 'LIST-01' || taskId === 'LIST-02' || taskId === 'LIST-03';
+    const isRowEditGoal = taskId === 'LIST-04';
+    const isModalGoal = taskId.startsWith('MODAL-');
+    assert.deepEqual(Object.keys(output.modelGoal).sort(), isRowGoal
+      ? ['allowed_row_scope', 'objective'] : isRowEditGoal ? ['allowed_row_edit_scope', 'objective']
+        : isModalGoal ? ['allowed_modal_scope', 'objective'] : ['allowed_scope', 'objective']);
     assert.equal(output.resetProfile.task_id, taskId);
     assert.equal(output.resetProfile.seed, seed);
+    if (isRowGoal) {
+      const record = input.bundle.onlineRequests.records.find(item => item.task_id === taskId && item.seed === seed);
+      const project = taskId === 'LIST-01' ? projectFixtureListRowScope
+        : taskId === 'LIST-02' ? projectFixtureList02RowScope : projectFixtureList03RowScope;
+      assert.deepEqual(output.modelGoal.allowed_row_scope,
+        project(record.task_request.allowed_scope, taskId, seed));
+    }
+    if (isModalGoal) {
+      const record = input.bundle.onlineRequests.records.find(item => item.task_id === taskId && item.seed === seed);
+      assert.deepEqual(output.modelGoal.allowed_modal_scope,
+        projectFixtureModalScope(record.task_request.allowed_scope, taskId, seed));
+    }
+    if (isRowEditGoal) {
+      const record = input.bundle.onlineRequests.records.find(item => item.task_id === taskId && item.seed === seed);
+      assert.deepEqual(output.modelGoal.allowed_row_edit_scope,
+        projectFixtureList04RowEditScope(record.task_request.allowed_scope, taskId, seed));
+    }
     assert.doesNotMatch(JSON.stringify(output.modelGoal), /initial_state|evaluator_truth|expected_|driver_answer/);
     assert.equal(output.pins.request_sha256, sha256(input.requestBytes));
+  }
+});
+
+test('LIST-01 through LIST-03 reset projections reject a valid row scope borrowed from another seed', t => {
+  const input = setup(t);
+  const mutations = [
+    {
+      taskId: 'LIST-01',
+      mutate(requests) {
+        const request = requests.records.find(item => item.task_id === 'LIST-01' && item.seed === 1).task_request;
+        const target = request.allowed_scope.targets[0];
+        const suffix = '02';
+        target.target = target.list === 'Saved views' ? `Quarterly review ${suffix}` : `季度回顾 ${suffix}`;
+      },
+      message: /locale and seed/,
+    },
+    {
+      taskId: 'LIST-02',
+      mutate(requests) {
+        const request = requests.records.find(item => item.task_id === 'LIST-02' && item.seed === 1).task_request;
+        const target = request.allowed_scope.targets[0];
+        target.owner = 'Omar';
+        target.status = target.list === '项目' ? '草稿' : 'Draft';
+      },
+      message: /frozen seed/,
+    },
+    {
+      taskId: 'LIST-03',
+      mutate(requests) {
+        const request = requests.records.find(item => item.task_id === 'LIST-03' && item.seed === 1).task_request;
+        request.allowed_scope.targets[0].target = request.allowed_scope.targets[0].list === '归档'
+          ? '已归档项目 102' : 'Archived item 102';
+      },
+      message: /locale and seed/,
+    },
+  ];
+  for (const row of mutations) {
+    const changed = alter(input, row.mutate);
+    assert.throws(() => projectFixtureReset({ ...changed, taskId: row.taskId, seed: 1 }), row.message);
+  }
+});
+
+test('MODAL reset projections bind the action, locale, and desired choice to the frozen task and seed', t => {
+  const input = setup(t);
+  const cases = [
+    {
+      taskId: 'MODAL-01',
+      mutate(requests) {
+        const target = requests.records.find(item => item.task_id === 'MODAL-01' && item.seed === 1)
+          .task_request.allowed_scope.targets[0];
+        Object.assign(target, { modal: 'Session notice', control: 'Continue' });
+      },
+      message: /modal label differs|control differs/,
+    },
+    {
+      taskId: 'MODAL-02',
+      mutate(requests) {
+        const target = requests.records.find(item => item.task_id === 'MODAL-02' && item.seed === 1)
+          .task_request.allowed_scope.targets[0];
+        target.desired = 'Work';
+      },
+      message: /desired choice differs/,
+    },
+    {
+      taskId: 'MODAL-03',
+      mutate(requests) {
+        const target = requests.records.find(item => item.task_id === 'MODAL-03' && item.seed === 1)
+          .task_request.allowed_scope.targets[0];
+        Object.assign(target, { modal: 'Confirm preferences', control: 'Keep current selection' });
+      },
+      message: /modal label differs|control differs/,
+    },
+  ];
+  for (const item of cases) {
+    const changed = alter(input, item.mutate);
+    assert.throws(() => projectFixtureReset({ ...changed, taskId: item.taskId, seed: 1 }), item.message);
   }
 });
 

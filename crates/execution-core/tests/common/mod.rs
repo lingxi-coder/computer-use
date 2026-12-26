@@ -167,7 +167,12 @@ pub fn snapshot_from_objects(objects: Vec<UiObject>, source_sequence: u64) -> St
         window_context: None,
         table_scope_search: None,
         table_viewports: vec![],
+        modal_context: None,
+        modal_completion_context: None,
+        modal_parent_activation_context: None,
+        row_revisit: None,
         owned_document_evidence: None,
+        owned_untitled_document_evidence: None,
     }
 }
 
@@ -201,5 +206,7 @@ pub fn binding_proof(
         device_context: evidence.device_context,
         menu_scope,
         focus_scope,
+        row_popup_scope: None,
+        modal_scope: None,
     }
 }

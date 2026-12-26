@@ -2,7 +2,7 @@ import { demoModels, demoProviders } from './demoProviderFixture.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import type { FrozenTaskCatalogEntry, OperatorCommand } from '@computer-use/desktop-api';
+import type { AllowedControlScope, AllowedOwnedDocumentScope, FrozenTaskCatalogEntry, NativeAuthorization, NativeWindowTarget, OperatorCommand, UiProjection } from '@computer-use/desktop-api';
 
 import { HostBridge, type ModelControl, type NativeControl } from '../src/main/hostBridge.js';
 import type { ProviderSettings } from '../src/main/providerSettings.js';
@@ -13,10 +13,23 @@ import { Channels, INVOKE_CHANNELS } from '../src/shared/channels.js';
 
 const trusted: TrustedOrigins = { files: ['/app/out/renderer/index.html'], devOrigin: 'http://localhost:5173' };
 const good: IpcEventLike = { senderFrame: { url: 'file:///app/out/renderer/index.html' } };
+const WORKFLOW_DRAFT_CHANNELS = new Set<string>([
+  Channels.workflowDrafts,
+  Channels.createWorkflowDraft,
+  Channels.saveWorkflowDraft,
+  Channels.deleteWorkflowDraft,
+  Channels.validateWorkflowDraft,
+  Channels.workflowExecutionSnapshot, Channels.workflowVersions, Channels.trialWorkflow,
+  Channels.publishWorkflow, Channels.executeWorkflow, Channels.stopWorkflow,
+  Channels.taskQueue, Channels.enqueueTask, Channels.resumeTaskQueue, Channels.pauseTaskQueue, Channels.cancelQueuedTask,
+  Channels.scheduleSnapshot, Channels.createSchedule, Channels.previewSchedule, Channels.setScheduleActive,
+  Channels.scheduleHistory, Channels.resumeScheduleDispatch,
+]);
+const HOST_BRIDGE_CHANNELS = INVOKE_CHANNELS.filter((channel) => !WORKFLOW_DRAFT_CHANNELS.has(channel));
 
 function setup(models?: ModelControl, native?: NativeControl,
   operator?: (command: OperatorCommand) => void | Promise<void>,
-  selectBrowserPageProfile?: () => Promise<void>,
+  selectBrowserPageProfile?: (kind?: 'text') => Promise<void>,
   frozenTasks?: FrozenTaskCatalogPort,
   providers?: ProviderSettings) {
   const commands: OperatorCommand[] = [];
@@ -61,7 +74,8 @@ test('only the packaged page or the loopback dev server may call main', () => {
 
 test('exactly the listed channels are registered', () => {
   const { handlers } = setup();
-  assert.deepEqual([...handlers.keys()].sort(), [...INVOKE_CHANNELS].sort());
+  assert.deepEqual([...handlers.keys()].sort(), [...HOST_BRIDGE_CHANNELS].sort());
+  for (const channel of WORKFLOW_DRAFT_CHANNELS) assert.equal(handlers.has(channel), false, 'workflow drafts use their own trusted Main registration');
   // What main sends to the renderer is not something the renderer can invoke.
   assert.equal(handlers.has(Channels.projection), false);
   assert.equal(handlers.has(Channels.stopStatus), false);
@@ -87,10 +101,24 @@ test('fixed browser profile selection is trusted, zero-argument, and Main-owned'
   assert.equal(selections, 1, 'a connected model cannot cross into the fixed browser profile');
 });
 
+test('text browser selection remains a closed Main-owned profile and requires a disconnected model', async () => {
+  const selected: (string | undefined)[] = [];
+  const model = { authorization: { phase: 'not_configured', authorized_purposes: [] } } as unknown as ModelControl;
+  const { call, commands } = setup(model, undefined, undefined, async kind => { selected.push(kind); });
+  assert.throws(() => call(Channels.selectBrowserTextPageProfile, { senderFrame: { url: 'https://example.com' } }), /untrusted/);
+  assert.throws(() => call(Channels.selectBrowserTextPageProfile, good, { kind: 'arbitrary' }), /takes no arguments/);
+  await call(Channels.selectBrowserTextPageProfile, good);
+  assert.deepEqual(selected, ['text']);
+  assert.deepEqual(commands, []);
+  const connected = setup({ authorization: { phase: 'authorized', authorized_purposes: ['s2_planning'] } } as unknown as ModelControl,
+    undefined, undefined, async () => { throw new Error('must not switch'); });
+  assert.throws(() => connected.call(Channels.selectBrowserTextPageProfile, good), /Revoke the model connection/);
+});
+
 test('a call from an untrusted page is refused before anything happens', () => {
   const { call, commands, stops } = setup();
   const evil: IpcEventLike = { senderFrame: { url: 'https://example.com/' } };
-  for (const channel of INVOKE_CHANNELS) {
+  for (const channel of HOST_BRIDGE_CHANNELS) {
     assert.throws(() => call(channel, evil, 'x', true), /untrusted sender/, channel);
     assert.throws(() => call(channel, { senderFrame: null }, 'x', true), /untrusted sender/, channel);
   }
@@ -275,7 +303,7 @@ test('frozen selection resolves only through the catalog and maps its immutable 
 
 test('frozen FORM selection preserves the exact form field into Host admission', () => {
   const formSelector = '9'.repeat(64);
-  const formAllowedScope: FrozenTaskCanonicalGoal['allowed_scope'] = {
+  const formAllowedScope: AllowedControlScope = {
     application: 'Interaction Fixture',
     targets: [{ control: 'Display name', form: 'Profile' }],
     no_unrelated_controls: true,
@@ -306,6 +334,285 @@ test('frozen FORM selection preserves the exact form field into Host admission',
   assert.deepEqual((commands[0] as Extract<OperatorCommand, { command: 'create_frozen_task' }>).allowed_scope.targets[0], {
     control: 'Display name', form: 'Profile',
   });
+});
+
+test('frozen LIST-01 selection emits only the typed row command with the complete public table scope', async () => {
+  const rowSelector = '8'.repeat(64);
+  const rowGoal = Object.freeze({
+    objective: 'Open the Saved views entry named “Quarterly review 03”.',
+    allowed_row_scope: Object.freeze({
+      application: 'Interaction Fixture',
+      target: Object.freeze({
+        table_scope: Object.freeze({
+          scroll_path: Object.freeze([
+            Object.freeze({ role: 'ax_scroll_area' as const, label: 'Preferences content' }),
+            Object.freeze({ role: 'ax_scroll_area' as const, label: 'Saved views' }),
+          ]),
+          column_headers: Object.freeze(['Entry']),
+        }),
+        conditions: Object.freeze([Object.freeze({
+          column_name: 'Entry', value: Object.freeze({ type: 'text' as const, value: 'Quarterly review 03' }),
+        })]),
+      }),
+      no_unrelated_rows: true,
+    }),
+  });
+  const rowProfile = Object.freeze({ ...frozenProfile, selector: rowSelector, task_id: 'LIST-01', seed: 3 });
+  const rowEntry = Object.freeze({ ...compatibleEntry, selector: rowSelector, task_id: 'LIST-01', seed: '3', scope_family: 'list' as const });
+  const rows = Object.freeze([rowEntry, ...defaultCatalogRows.slice(1)]);
+  const rowCatalog: FrozenTaskCatalogPort = {
+    snapshot: () => Object.freeze({ status: Object.freeze({ state: 'available' as const }), tasks: rows }),
+    resolve: (selection) => selection.catalog_id === catalogId && selection.selector === rowSelector
+      ? { status: 'available', goal: rowGoal as unknown as FrozenTaskCanonicalGoal, profile: rowProfile, profileMetadata: rowEntry }
+      : null,
+  };
+  const rowWindow: NativeWindowTarget = {
+    snapshot_id: 'list01-window-snapshot', app: 'com.lingxi.computer-user.mvp-fixture',
+    pid: 42, window_id: 'window-9', window_title: 'Settings', frame_points: [10, 20, 640, 480],
+    contains_private_fields: false, expires_unix_ms: 20_000,
+  };
+  const preparations: OperatorCommand[] = [];
+  const native: NativeControl = {
+    authorization: { phase: 'authorized', candidate: rowWindow, authorized: rowWindow, can_authorize: false,
+      candidate_domain: 'foreground_native', authorized_domain: 'foreground_native', can_refresh_observation: false, reason: null },
+    authorizeNativeWindow: async () => { throw new Error('LIST-01 should reuse the current window grant'); },
+    refreshNativeObservation: async () => {}, revokeNativeWindow: async () => {},
+    prepareFrozenRowRevisitTask: async (command) => { preparations.push(command); },
+  };
+  const { call, commands } = setup(undefined, native, undefined, undefined, rowCatalog);
+  await call(Channels.createFrozenTask, good, { catalog_id: catalogId, selector: rowSelector });
+  assert.deepEqual(commands, [{
+    command: 'create_frozen_row_task',
+    objective: rowGoal.objective,
+    allowed_row_scope: rowGoal.allowed_row_scope,
+    profile: rowProfile,
+  }]);
+  assert.deepEqual(preparations, commands, 'Main installs the exact frozen LIST-01 Source scope before forwarding it');
+  assert.equal(commands.some((item) => item.command === 'create_frozen_task'), false,
+    'row admission must never fall back to a generic frozen control task');
+});
+
+test('frozen LIST-04 selection installs its Source scope before exactly one typed row-edit admission', async () => {
+  const rowEditSelector = '7'.repeat(64);
+  const rowEditGoal = Object.freeze({
+    objective: 'Set the status of the North team record 01 to Reviewed.',
+    allowed_row_edit_scope: Object.freeze({
+      application: 'Interaction Fixture',
+      target: Object.freeze({
+        table_scope: Object.freeze({
+          scroll_path: Object.freeze([
+            Object.freeze({ role: 'ax_scroll_area' as const, label: 'Preferences content' }),
+            Object.freeze({ role: 'ax_scroll_area' as const, label: 'Records' }),
+          ]),
+          column_headers: Object.freeze(['Record', 'Status', 'Updated']),
+        }),
+        conditions: Object.freeze([Object.freeze({
+          column_name: 'Record', value: Object.freeze({ type: 'text' as const, value: 'North team record 01' }),
+        })]),
+      }),
+      editor: 'Status',
+      desired: 'Reviewed',
+      no_unrelated_rows: true,
+      no_unrelated_controls: true,
+    }),
+  });
+  const rowEditProfile = Object.freeze({ ...frozenProfile, selector: rowEditSelector, task_id: 'LIST-04', seed: 1 });
+  const rowEditEntry = Object.freeze({ ...compatibleEntry, selector: rowEditSelector, task_id: 'LIST-04', seed: '1', scope_family: 'list' as const });
+  const rows = Object.freeze([rowEditEntry, ...defaultCatalogRows.slice(1)]);
+  const rowEditCatalog: FrozenTaskCatalogPort = {
+    snapshot: () => Object.freeze({ status: Object.freeze({ state: 'available' as const }), tasks: rows }),
+    resolve: (selection) => selection.catalog_id === catalogId && selection.selector === rowEditSelector
+      ? { status: 'available', goal: rowEditGoal as unknown as FrozenTaskCanonicalGoal,
+        profile: rowEditProfile, profileMetadata: rowEditEntry }
+      : null,
+  };
+  const preparationCalls: OperatorCommand[] = [];
+  const forwardedCommands: OperatorCommand[] = [];
+  const sequence: string[] = [];
+  let finishPreparation!: () => void;
+  const preparation = new Promise<void>((resolve) => { finishPreparation = resolve; });
+  const candidate: NativeWindowTarget = { snapshot_id: 'row-window-snapshot', app: 'com.lingxi.computer-user.mvp-fixture',
+    pid: 42, window_id: 'window-9', window_title: 'Records', frame_points: [10, 20, 640, 480],
+    contains_private_fields: false, expires_unix_ms: 20_000 };
+  let nativeStatus: NativeAuthorization = { phase: 'observing', candidate, authorized: null, can_authorize: true,
+    candidate_domain: 'foreground_native', authorized_domain: null, can_refresh_observation: false, reason: null };
+  const native: NativeControl = {
+    get authorization() { return nativeStatus; },
+    authorizeNativeWindow: async (snapshotId) => {
+      assert.equal(snapshotId, candidate.snapshot_id);
+      sequence.push('authorize');
+      nativeStatus = { phase: 'authorized', candidate: null, authorized: candidate, can_authorize: false,
+        candidate_domain: null, authorized_domain: 'foreground_native', can_refresh_observation: false, reason: null };
+    },
+    refreshNativeObservation: async () => {}, revokeNativeWindow: async () => {},
+    prepareFrozenRowEditTask: async (value) => { sequence.push('prepare'); preparationCalls.push(value); await preparation; },
+  };
+  const { call, commands } = setup(undefined, native, (value) => { sequence.push('dispatch'); forwardedCommands.push(value); }, undefined, rowEditCatalog);
+  const request = { catalog_id: catalogId, selector: rowEditSelector };
+  const firstAdmission = call(Channels.createFrozenTask, good, request) as Promise<void>;
+  const duplicateAdmission = call(Channels.createFrozenTask, good, request) as Promise<void>;
+  await assert.rejects(duplicateAdmission, /already in progress/);
+  assert.equal(preparationCalls.length, 1);
+  assert.deepEqual(commands, [], 'Host cannot receive the row edit before the scoped Source replacement completes');
+  finishPreparation();
+  await firstAdmission;
+
+  assert.deepEqual(forwardedCommands, [{
+    command: 'create_frozen_row_edit_task',
+    objective: rowEditGoal.objective,
+    allowed_row_edit_scope: rowEditGoal.allowed_row_edit_scope,
+    profile: rowEditProfile,
+  }]);
+  assert.deepEqual(preparationCalls, forwardedCommands, 'Main prepares and forwards the same exact frozen command once');
+  assert.deepEqual(sequence, ['prepare', 'authorize', 'dispatch'], 'fresh window consent precedes the single Host admission');
+  assert.deepEqual(commands, [], 'the test observes Host forwarding through its explicit ordering probe');
+
+  const noSource = setup(undefined, undefined, undefined, undefined, rowEditCatalog);
+  await assert.rejects(noSource.call(Channels.createFrozenTask, good, request) as Promise<void>, /Source scope is unavailable/);
+  assert.deepEqual(noSource.commands, [], 'missing Source scope must fail before Host admission');
+
+  const failedPreparation = setup(undefined, {
+    authorization: { phase: 'observing', candidate: null, authorized: null, can_authorize: false,
+      candidate_domain: null, authorized_domain: null, can_refresh_observation: false, reason: null },
+    authorizeNativeWindow: async () => {}, refreshNativeObservation: async () => {}, revokeNativeWindow: async () => {},
+    prepareFrozenRowEditTask: async () => { throw new Error('Source replacement failed'); },
+  }, undefined, undefined, rowEditCatalog);
+  await assert.rejects(failedPreparation.call(Channels.createFrozenTask, good, request) as Promise<void>, /Source replacement failed/);
+  assert.deepEqual(failedPreparation.commands, [], 'a failed Source replacement cannot forward the frozen task to Host');
+
+  const declinedStatus: NativeAuthorization = { phase: 'observing', candidate, authorized: null, can_authorize: true,
+    candidate_domain: 'foreground_native', authorized_domain: null, can_refresh_observation: false, reason: null };
+  const declinedNative: NativeControl = {
+    get authorization() { return declinedStatus; },
+    authorizeNativeWindow: async () => {}, refreshNativeObservation: async () => {}, revokeNativeWindow: async () => {},
+    prepareFrozenRowEditTask: async () => {},
+  };
+  const consentDeclined = setup(undefined, declinedNative, undefined, undefined, rowEditCatalog);
+  await assert.rejects(consentDeclined.call(Channels.createFrozenTask, good, request) as Promise<void>, /was not authorized/);
+  assert.deepEqual(consentDeclined.commands, [], 'declined window consent must leave Host without a new root');
+});
+
+test('frozen MODAL selection prepares exact parent Source, gets normal consent, then uses only dedicated admission', async () => {
+  const modalSelector = '6'.repeat(64);
+  const modalScope = Object.freeze({
+    kind: 'dismiss_notice' as const, application: 'Interaction Fixture', modal: 'Session notice', control: 'Continue',
+    background: 'unchanged' as const, no_unrelated_controls: true as const,
+  });
+  const modalGoal = Object.freeze({ objective: 'Continue the session notice.', allowed_modal_scope: modalScope }) as FrozenTaskCanonicalGoal;
+  const modalProfile = Object.freeze({ ...frozenProfile, selector: modalSelector, task_id: 'MODAL-01' });
+  const modalEntry = Object.freeze({ ...compatibleEntry, selector: modalSelector, task_id: 'MODAL-01', scope_family: 'modal' as const });
+  const rows = Object.freeze([modalEntry, ...defaultCatalogRows.slice(1)]);
+  const modalCatalog: FrozenTaskCatalogPort = {
+    snapshot: () => Object.freeze({ status: Object.freeze({ state: 'available' as const }), tasks: rows }),
+    resolve: selection => selection.catalog_id === catalogId && selection.selector === modalSelector
+      ? { status: 'available', goal: modalGoal, profile: modalProfile, profileMetadata: modalEntry } : null,
+  };
+  const candidate: NativeWindowTarget = { snapshot_id: 'modal-window-snapshot', app: 'com.lingxi.computer-user.mvp-fixture',
+    pid: 42, window_id: 'window-9', window_title: 'Settings', frame_points: [10, 20, 640, 480],
+    contains_private_fields: false, expires_unix_ms: 20_000 };
+  let nativeStatus: NativeAuthorization = { phase: 'observing', candidate, authorized: null, can_authorize: true,
+    candidate_domain: 'foreground_native', authorized_domain: null, can_refresh_observation: false, reason: null };
+  const sequence: string[] = [];
+  const prepared: OperatorCommand[] = [];
+  const admitted: OperatorCommand[] = [];
+  const accepted: UiProjection = { revision: 1, mode: 'observe', stop_status: 'not_stopped', cleanup: 'not_needed',
+    capabilities: null, pending_confirmation: null, timeline: [], observation: null,
+    root: { root_task_id: 'modal-root', root_epoch: 1, task_revision: 1, state: 'compiling_goal',
+      headline: 'Compiling modal goal', attempts_used: 0, attempts_max: 10 } };
+  const native: NativeControl = {
+    get authorization() { return nativeStatus; },
+    authorizeNativeWindow: async snapshotId => {
+      assert.equal(snapshotId, candidate.snapshot_id);
+      sequence.push('authorize');
+      nativeStatus = { phase: 'authorized', candidate, authorized: candidate, can_authorize: false,
+        candidate_domain: 'foreground_native', authorized_domain: 'foreground_native', can_refresh_observation: false, reason: null };
+    },
+    refreshNativeObservation: async () => {}, revokeNativeWindow: async () => {},
+    prepareFrozenModalObservation: async command => { sequence.push('prepare'); prepared.push(command); },
+    submitFrozenModalTask: async command => { sequence.push('admit'); admitted.push(command); return accepted; },
+  };
+  const { call, commands } = setup(undefined, native, command => { commands.push(command); }, undefined, modalCatalog);
+  await call(Channels.createFrozenTask, good, { catalog_id: catalogId, selector: modalSelector });
+  const expected: Extract<OperatorCommand, { command: 'create_frozen_modal_task' }> = {
+    command: 'create_frozen_modal_task', objective: modalGoal.objective,
+    allowed_modal_scope: modalScope, profile: modalProfile,
+  };
+  assert.deepEqual(prepared, [expected]);
+  assert.deepEqual(admitted, [expected]);
+  assert.deepEqual(sequence, ['prepare', 'authorize', 'admit']);
+  assert.deepEqual(commands, [], 'MODAL goes through its private Main admission method, never generic operator');
+
+  const wrongProfileCatalog: FrozenTaskCatalogPort = {
+    ...modalCatalog,
+    resolve: selection => selection.catalog_id === catalogId && selection.selector === modalSelector
+      ? { status: 'available', goal: modalGoal, profile: Object.freeze({ ...modalProfile, task_id: 'MODAL-02' }),
+        profileMetadata: modalEntry } : null,
+  };
+  const wrongProfile = setup(undefined, native, undefined, undefined, wrongProfileCatalog);
+  assert.throws(() => wrongProfile.call(Channels.createFrozenTask, good, { catalog_id: catalogId, selector: modalSelector }),
+    /provenance does not match/);
+  assert.deepEqual(wrongProfile.commands, [], 'a mismatched modal profile cannot reach Main admission');
+});
+
+test('frozen TextEdit first-save selection uses only the dedicated prepare and Root admission path', async () => {
+  const textEditSelector = '7'.repeat(64);
+  const textEditScope: AllowedOwnedDocumentScope = {
+    task_id: 'TEXTEDIT-01', seed: 1,
+    application: { name: 'TextEdit', bundle_id: 'com.apple.TextEdit' },
+    output_directory: '/private/tmp/cu-first-save-ipc', file_name: 'cu-mvp-textedit-01.txt',
+    document_format: 'plain_text' as const, initial_state: 'absent_untitled_first_save' as const,
+    no_other_files: true, operations: ['write_requested_contents', 'save', 'close', 'reopen_and_read_back'],
+  };
+  Object.freeze(textEditScope.application);
+  Object.freeze(textEditScope.operations);
+  Object.freeze(textEditScope);
+  const textEditGoal = Object.freeze({ objective: 'Write the approved contents into TextEdit.',
+    allowed_owned_document_scope: textEditScope }) as FrozenTaskCanonicalGoal;
+  const textEditProfile = Object.freeze({ ...frozenProfile, selector: textEditSelector, suite: 'textedit', task_id: 'TEXTEDIT-01' });
+  const textEditEntry = Object.freeze({ ...compatibleEntry, selector: textEditSelector, task_id: 'TEXTEDIT-01',
+    suite: 'textedit', scope_family: 'textedit' as const });
+  const textEditRows = Object.freeze([textEditEntry, ...defaultCatalogRows.slice(1)]);
+  const textEditCatalog: FrozenTaskCatalogPort = {
+    snapshot: () => Object.freeze({ status: Object.freeze({ state: 'available' as const }), tasks: textEditRows }),
+    resolve: selection => selection.catalog_id === catalogId && selection.selector === textEditSelector
+      ? { status: 'available', goal: textEditGoal, profile: textEditProfile, profileMetadata: textEditEntry } : null,
+  };
+  const accepted: UiProjection = { revision: 1, mode: 'observe', stop_status: 'not_stopped', cleanup: 'not_needed',
+    capabilities: null, pending_confirmation: null, timeline: [], observation: null,
+    root: { root_task_id: 'textedit-first-save-root', root_epoch: 1, task_revision: 1, state: 'compiling_goal',
+      headline: 'Compiling TextEdit goal', attempts_used: 0, attempts_max: 10 } };
+  const sequence: string[] = [];
+  const prepared: OperatorCommand[] = [];
+  const admitted: OperatorCommand[] = [];
+  const native: NativeControl = {
+    authorization: { phase: 'not_native', candidate: null, authorized: null, can_authorize: false,
+      candidate_domain: null, authorized_domain: null, can_refresh_observation: false, reason: null },
+    authorizeNativeWindow: async () => { throw new Error('first-save has a private owned-process observer'); },
+    refreshNativeObservation: async () => {}, revokeNativeWindow: async () => {},
+    prepareFrozenOwnedDocumentTask: async command => { sequence.push('prepare'); prepared.push(command); },
+    submitFrozenOwnedDocumentTask: async command => { sequence.push('admit'); admitted.push(command); return accepted; },
+  };
+  const { call, commands } = setup(undefined, native, command => { commands.push(command); }, undefined, textEditCatalog);
+  await call(Channels.createFrozenTask, good, { catalog_id: catalogId, selector: textEditSelector });
+  const expected: Extract<OperatorCommand, { command: 'create_frozen_owned_document_task' }> = {
+    command: 'create_frozen_owned_document_task', objective: textEditGoal.objective,
+    allowed_owned_document_scope: textEditScope, profile: textEditProfile,
+  };
+  assert.deepEqual(prepared, [expected]);
+  assert.deepEqual(admitted, [expected]);
+  assert.deepEqual(sequence, ['prepare', 'admit']);
+  assert.deepEqual(commands, [], 'first-save never uses generic operator dispatch');
+
+  const wrongProfileCatalog: FrozenTaskCatalogPort = {
+    ...textEditCatalog,
+    resolve: selection => selection.catalog_id === catalogId && selection.selector === textEditSelector
+      ? { status: 'available', goal: textEditGoal, profile: Object.freeze({ ...textEditProfile, task_id: 'TEXTEDIT-11' }),
+        profileMetadata: textEditEntry } : null,
+  };
+  const wrongProfile = setup(undefined, native, undefined, undefined, wrongProfileCatalog);
+  assert.throws(() => wrongProfile.call(Channels.createFrozenTask, good, { catalog_id: catalogId, selector: textEditSelector }),
+    /provenance does not match/);
+  assert.deepEqual(wrongProfile.commands, [], 'a mismatched TextEdit profile cannot reach Main preparation');
 });
 
 test('frozen creation rejects mutable catalog values and mismatched profile provenance', () => {

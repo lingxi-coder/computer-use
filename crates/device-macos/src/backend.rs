@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use desktop_ipc::SharedClock;
 use execution_core::backend::{
-    BrowserSubmitContext, HeldState, HitTestOutcome, HitTestRequest, InputBackend, ReleaseFailure,
-    SubmitCompletion, SubmitContext, SubmitOutcome,
+    BrowserSubmitContext, HeldState, HitTestOutcome, HitTestRequest, InputBackend,
+    OwnedFirstSaveSubmitContext, ReleaseFailure, SubmitCompletion, SubmitContext, SubmitOutcome,
 };
 use interaction_contracts::desktop::browser_execution::BrowserAction;
 use interaction_contracts::desktop::device::SurfaceRef;
@@ -30,6 +30,7 @@ pub enum DeviceBackend {
     MacosBackgroundAxPassive,
     MacosBackgroundAx(Box<BackgroundAxBackend>),
     MacosOwnedValue(Box<NativeAxBackend>),
+    MacosOwnedFirstSave(Box<NativeAxBackend>),
     HeadlessBrowser(Box<BrowserControlBackend>),
 }
 
@@ -78,6 +79,19 @@ impl DeviceBackend {
                     config.owned_save_enabled,
                 )))
             }
+            DeviceBackendMode::MacosOwnedFirstSave => {
+                let bootstrap = config
+                    .owned_first_save_bootstrap
+                    .clone()
+                    .expect("validated private first-save bootstrap");
+                Self::MacosOwnedFirstSave(Box::new(NativeAxBackend::new_owned_first_save(
+                    config
+                        .native_target
+                        .clone()
+                        .expect("first-save registration derives its process target"),
+                    bootstrap,
+                )))
+            }
             DeviceBackendMode::HeadlessBrowser => {
                 let session = config
                     .browser_control_session
@@ -103,6 +117,7 @@ impl DeviceBackend {
                 DeviceBackendMode::MacosBackgroundAx
             }
             Self::MacosOwnedValue(_) => DeviceBackendMode::MacosOwnedValue,
+            Self::MacosOwnedFirstSave(_) => DeviceBackendMode::MacosOwnedFirstSave,
             Self::HeadlessBrowser(_) => DeviceBackendMode::HeadlessBrowser,
         }
     }
@@ -114,7 +129,9 @@ impl DeviceBackend {
     }
     pub fn native_mut(&mut self) -> Option<&mut NativeAxBackend> {
         match self {
-            Self::MacosAxPress(b) | Self::MacosOwnedValue(b) => Some(b),
+            Self::MacosAxPress(b) | Self::MacosOwnedValue(b) | Self::MacosOwnedFirstSave(b) => {
+                Some(b)
+            }
             _ => None,
         }
     }
@@ -126,7 +143,9 @@ impl DeviceBackend {
     }
     pub fn native_ready(&self) -> bool {
         match self {
-            Self::MacosAxPress(backend) | Self::MacosOwnedValue(backend) => backend.ready(),
+            Self::MacosAxPress(backend)
+            | Self::MacosOwnedValue(backend)
+            | Self::MacosOwnedFirstSave(backend) => backend.ready(),
             Self::MacosBackgroundAx(backend) => backend.ready(),
             _ => false,
         }
@@ -151,10 +170,26 @@ impl InputBackend for DeviceBackend {
             Self::MacosObserve => SubmitOutcome::Rejected,
             Self::MacosBackgroundAxPassive => SubmitOutcome::Rejected,
             Self::MacosBackgroundAx(backend) => backend.submit(primitive, context),
-            Self::MacosAxPress(backend) | Self::MacosOwnedValue(backend) => {
+            Self::MacosAxPress(backend)
+            | Self::MacosOwnedValue(backend)
+            | Self::MacosOwnedFirstSave(backend) => {
                 backend.submit(primitive, context)
             }
             Self::HeadlessBrowser(_) => SubmitOutcome::Rejected,
+        }
+    }
+    fn submit_owned_first_save(
+        &mut self,
+        at_ms: u64,
+        primitive: &Primitive,
+        context: &OwnedFirstSaveSubmitContext<'_>,
+    ) -> SubmitOutcome {
+        match self {
+            Self::MacosOwnedFirstSave(backend) => {
+                let _ = at_ms;
+                backend.submit_owned_first_save(primitive, context)
+            }
+            _ => SubmitOutcome::Rejected,
         }
     }
     fn submit_browser(
@@ -170,7 +205,9 @@ impl InputBackend for DeviceBackend {
     }
     fn poll_completion(&mut self) -> Option<SubmitCompletion> {
         match self {
-            Self::MacosAxPress(b) | Self::MacosOwnedValue(b) => b.poll_completion(),
+            Self::MacosAxPress(b) | Self::MacosOwnedValue(b) | Self::MacosOwnedFirstSave(b) => {
+                b.poll_completion()
+            }
             Self::MacosBackgroundAx(backend) => backend.poll_completion(),
             Self::HeadlessBrowser(backend) => backend.poll_completion(),
             _ => None,
@@ -178,7 +215,9 @@ impl InputBackend for DeviceBackend {
     }
     fn revoke(&mut self, permit: &interaction_contracts::desktop::device::PermitRef) {
         match self {
-            Self::MacosAxPress(b) | Self::MacosOwnedValue(b) => b.revoke(permit),
+            Self::MacosAxPress(b) | Self::MacosOwnedValue(b) | Self::MacosOwnedFirstSave(b) => {
+                b.revoke(permit)
+            }
             Self::MacosBackgroundAx(backend) => backend.revoke(permit),
             Self::HeadlessBrowser(backend) => backend.revoke(permit),
             _ => {}
@@ -186,7 +225,9 @@ impl InputBackend for DeviceBackend {
     }
     fn abandon_pending(&mut self) {
         match self {
-            Self::MacosAxPress(b) | Self::MacosOwnedValue(b) => b.abandon_pending(),
+            Self::MacosAxPress(b) | Self::MacosOwnedValue(b) | Self::MacosOwnedFirstSave(b) => {
+                b.abandon_pending()
+            }
             Self::MacosBackgroundAx(backend) => backend.abandon_pending(),
             Self::HeadlessBrowser(backend) => backend.abandon_pending(),
             _ => {}
@@ -197,7 +238,9 @@ impl InputBackend for DeviceBackend {
         match self {
             Self::Simulated(backend) => backend.release(at_ms, release),
             Self::MacosObserve => Err(ReleaseFailure),
-            Self::MacosAxPress(_) | Self::MacosOwnedValue(_) => Err(ReleaseFailure),
+            Self::MacosAxPress(_) | Self::MacosOwnedValue(_) | Self::MacosOwnedFirstSave(_) => {
+                Err(ReleaseFailure)
+            }
             Self::MacosBackgroundAxPassive | Self::MacosBackgroundAx(_) => Err(ReleaseFailure),
             Self::HeadlessBrowser(_) => Err(ReleaseFailure),
         }
@@ -207,7 +250,9 @@ impl InputBackend for DeviceBackend {
         match self {
             Self::Simulated(backend) => backend.held(token),
             Self::MacosObserve => HeldState::Unknown,
-            Self::MacosAxPress(_) | Self::MacosOwnedValue(_) => HeldState::Unknown,
+            Self::MacosAxPress(_) | Self::MacosOwnedValue(_) | Self::MacosOwnedFirstSave(_) => {
+                HeldState::Unknown
+            }
             Self::MacosBackgroundAxPassive | Self::MacosBackgroundAx(_) => HeldState::Unknown,
             Self::HeadlessBrowser(_) => HeldState::Unknown,
         }
@@ -220,7 +265,9 @@ impl InputBackend for DeviceBackend {
             Self::MacosBackgroundAxPassive | Self::MacosBackgroundAx(_) => {
                 HitTestOutcome::Unresolved
             }
-            Self::MacosAxPress(backend) | Self::MacosOwnedValue(backend) => {
+            Self::MacosAxPress(backend)
+            | Self::MacosOwnedValue(backend)
+            | Self::MacosOwnedFirstSave(backend) => {
                 backend.hit_test(request)
             }
             Self::HeadlessBrowser(_) => HitTestOutcome::Unresolved,

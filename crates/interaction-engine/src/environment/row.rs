@@ -819,7 +819,12 @@ mod tests {
                 columns_complete: true,
                 columns,
             }],
+            modal_context: None,
+            modal_completion_context: None,
+            modal_parent_activation_context: None,
+            row_revisit: None,
             owned_document_evidence: None,
+            owned_untitled_document_evidence: None,
         };
         let target = TargetSpec {
             semantic_target: SemanticTargetRef::new("reports-row").unwrap(),
@@ -909,6 +914,7 @@ mod tests {
             .map(|reference| table_scope_candidate(snapshot, scope, reference))
             .collect();
         snapshot.table_scope_search = Some(TableScopeSearch {
+            row_popup_edit: None,
             requested_scope: scope.clone(),
             process_id: snapshot.app.pid,
             window_id,

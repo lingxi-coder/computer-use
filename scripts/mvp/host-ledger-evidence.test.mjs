@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
-  readdirSync, realpathSync, rmSync, symlinkSync,
+  readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import test from 'node:test';
 import { tmpdir } from 'node:os';
@@ -11,7 +11,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
-import { exportHostLedgerEvidence, writeHostLedgerEvidenceFile } from './host-ledger-evidence.mjs';
+import {
+  discoverMainHostDatabasePath, exportColdStartKnowledgeEvidence, exportHostLedgerEvidence, verifyColdStartKnowledgeEvidence,
+  writeHostLedgerEvidenceFile,
+} from './host-ledger-evidence.mjs';
 
 const ROOT_A = 'root-a';
 const ROOT_B = 'root-b';
@@ -20,6 +23,25 @@ const PRIVATE_SENTINEL = 'OTHER_ROOT_PRIVATE_CONTENT_9c32608a';
 
 function databaseDir() {
   return mkdtempSync(join(realpathSync(tmpdir()), 'host-ledger-evidence-'));
+}
+
+function durableHostDatabaseFixture() {
+  const dir = databaseDir();
+  const userDataDirectory = join(dir, 'user-data');
+  const executionDirectory = join(userDataDirectory, 'execution');
+  const sessionsDirectory = join(executionDirectory, 'sessions');
+  const sessionDirectory = join(sessionsDirectory, '123e4567-e89b-12d3-a456-426614174000');
+  const dbPath = join(sessionDirectory, 'host.db');
+  mkdirSync(sessionDirectory, { recursive: true, mode: 0o700 });
+  for (const directory of [userDataDirectory, executionDirectory, sessionsDirectory, sessionDirectory]) {
+    chmodSync(directory, 0o700);
+  }
+  writeFileSync(dbPath, 'private-test-ledger', { mode: 0o600 });
+  return { dir, userDataDirectory, dbPath, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+function fakeHostProcess(pid = 240, ppid = 120, comm = '/opt/computer-use/cu-host') {
+  return `${pid} ${ppid} ${comm}\n`;
 }
 
 function createSchema(db) {
@@ -31,8 +53,18 @@ function createSchema(db) {
       plan_revision INTEGER NOT NULL DEFAULT 0, plan_json TEXT, created_ms INTEGER NOT NULL,
       frozen_ms INTEGER, deadline_ms INTEGER, cancel_requested INTEGER NOT NULL DEFAULT 0,
       cleanup TEXT NOT NULL DEFAULT 'not_needed', activation_seq INTEGER NOT NULL DEFAULT 0,
-      failure TEXT, allowed_scope_json TEXT, allowed_scope_app TEXT, frozen_profile_json TEXT
+      failure TEXT, allowed_scope_json TEXT, allowed_scope_app TEXT, frozen_profile_json TEXT,
+      allowed_row_scope_json TEXT, allowed_row_edit_scope_json TEXT, allowed_modal_scope_json TEXT,
+      allowed_owned_document_scope_json TEXT
     );
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE releases (release_id TEXT PRIMARY KEY, published_seq INTEGER NOT NULL, manifest TEXT NOT NULL);
+    CREATE TABLE release_members (
+      release_id TEXT NOT NULL REFERENCES releases(release_id), revision_id TEXT NOT NULL,
+      PRIMARY KEY (release_id, revision_id)
+    );
+    CREATE TABLE root_release_pins (root_id TEXT PRIMARY KEY, release_id TEXT NOT NULL);
+    CREATE TABLE quarantine (revision_id TEXT PRIMARY KEY, reason TEXT NOT NULL, seq INTEGER NOT NULL);
     CREATE TABLE event_log (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, root_id TEXT,
       kind TEXT NOT NULL, detail TEXT NOT NULL
@@ -87,18 +119,37 @@ function createSchema(db) {
       finished_ms INTEGER, outcome TEXT, usage_json TEXT NOT NULL,
       PRIMARY KEY(root_id, request_id, generation)
     );
-    PRAGMA user_version = 8;
+    CREATE TABLE owned_revisit_transitions (
+      transition_id TEXT PRIMARY KEY, root_id TEXT NOT NULL, save_attempt_id TEXT NOT NULL UNIQUE,
+      task_revision INTEGER NOT NULL, root_epoch INTEGER NOT NULL, state TEXT NOT NULL,
+      challenge_json TEXT NOT NULL, completion_json TEXT, created_ms INTEGER NOT NULL,
+      deadline_ms INTEGER NOT NULL, failure TEXT, origin_json TEXT
+    );
+    PRAGMA user_version = 13;
   `);
 }
 
 function seedDatabase(db) {
+  const rootAGoal = JSON.stringify({
+    user_text: 'ROOT_A_PRIVATE_GOAL',
+    budget: { deadline_ms: 500, max_attempts: 3, max_observations: 16, max_recoveries: 1, max_replans: 2 },
+  });
+  const rootAPlan = JSON.stringify({
+    subgoals: [{
+      id: 'subgoal-a', description: 'PRIVATE_PLAN_DESCRIPTION', skill: 'ui.toggle',
+      target: 'target-a',
+      expects: ['PRIVATE_PLAN_EXPECTATION'], scroll: null, select: null,
+    }],
+    dependencies: [], required_observations: ['PRIVATE_PLAN_OBSERVATION'], expected_effects: [],
+    recovery_branches: [], termination: ['PRIVATE_PLAN_TERMINATION'],
+  });
   const rootInsert = db.prepare(`INSERT INTO root_tasks(
     root_id, seq, user_text, state, state_origin, task_revision, root_epoch, draft_json,
     goal_json, plan_revision, plan_json, created_ms, frozen_ms, deadline_ms,
     cancel_requested, cleanup, activation_seq, failure
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-  rootInsert.run(ROOT_A, 1, 'ROOT_A_PRIVATE_GOAL', 'active', 'plan', 2, 1, 'ROOT_A_DRAFT', 'ROOT_A_GOAL', 3,
-    '{"s2_request_mapping":"not stored here"}', 100, null, 500, 0, 'not_needed', 1, null);
+  rootInsert.run(ROOT_A, 1, 'ROOT_A_PRIVATE_GOAL', 'active', 'plan', 2, 1, 'ROOT_A_DRAFT', rootAGoal, 3,
+    rootAPlan, 100, null, 500, 0, 'not_needed', 1, null);
   rootInsert.run(ROOT_B, 2, PRIVATE_SENTINEL, 'failed', null, 8, 4, PRIVATE_SENTINEL, PRIVATE_SENTINEL, 9,
     PRIVATE_SENTINEL, 200, null, 700, 1, 'pending', 4, PRIVATE_SENTINEL);
 
@@ -194,6 +245,55 @@ function makeDatabase({ seed = true } = {}) {
   return { dir, dbPath, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
+function makeWorkflowCatalog(parent, { draftCount = 0, versionCount = 0 } = {}) {
+  const directory = join(parent, 'workflows');
+  mkdirSync(directory, { mode: 0o700 });
+  const dbPath = join(directory, 'catalog.db');
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE workflow_drafts (
+      id TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      definition_json TEXT NOT NULL
+    );
+    CREATE TABLE workflow_versions (
+      workflow_id TEXT NOT NULL, version INTEGER NOT NULL, created_at INTEGER NOT NULL,
+      definition_json TEXT NOT NULL, capabilities_json TEXT NOT NULL, workflow_digest TEXT NOT NULL,
+      registry_digest TEXT NOT NULL, test_run_id TEXT NOT NULL, PRIMARY KEY(workflow_id, version)
+    );
+    PRAGMA user_version = 1;
+    ALTER TABLE workflow_versions ADD COLUMN execution_binding_json TEXT;
+    ALTER TABLE workflow_versions ADD COLUMN execution_parameters_json TEXT;
+    PRAGMA user_version = 3;
+  `);
+  const migratedColumns = db.prepare("PRAGMA table_info('workflow_versions')").all().map(row => row.name);
+  assert.deepEqual(migratedColumns, [
+    'workflow_id', 'version', 'created_at', 'definition_json', 'capabilities_json', 'workflow_digest',
+    'registry_digest', 'test_run_id', 'execution_binding_json', 'execution_parameters_json',
+  ], 'workflow catalog fixture follows the current v1-to-v3 ALTER TABLE order');
+  const draft = db.prepare('INSERT INTO workflow_drafts(id, revision, updated_at, definition_json) VALUES (?, ?, ?, ?)');
+  for (let index = 0; index < draftCount; index += 1) {
+    draft.run(`draft-${index}`, 1, 100 + index, 'PRIVATE_WORKFLOW_DEFINITION_SENTINEL');
+  }
+  const version = db.prepare(`INSERT INTO workflow_versions(
+    workflow_id, version, created_at, definition_json, capabilities_json, workflow_digest,
+    registry_digest, test_run_id
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+  for (let index = 0; index < versionCount; index += 1) {
+    version.run(`workflow-${index}`, 1, 200 + index, 'PRIVATE_PUBLISHED_WORKFLOW_SENTINEL', '{}',
+      'a'.repeat(64), 'b'.repeat(64), `test-${index}`);
+  }
+  db.close();
+  chmodSync(dbPath, 0o600);
+  return { dbPath };
+}
+
+function insertMinimalRoot(dbPath, rootId = ROOT_A) {
+  const db = new DatabaseSync(dbPath);
+  db.prepare(`INSERT INTO root_tasks(root_id, seq, user_text, state, task_revision, root_epoch, created_ms)
+    VALUES (?, 1, 'private user objective', 'awaiting_confirmation', 1, 1, 100)`).run(rootId);
+  db.close();
+}
+
 function sha256(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
@@ -217,9 +317,28 @@ test('exports a bounded, read-only Host snapshot for only the requested Root', (
     assert.equal(evidence.scope.root_filter, 'exact_root_id');
     assert.equal(evidence.database.opened_read_only, true);
     assert.equal(evidence.database.query_only, true);
-    assert.equal(evidence.schema.user_version, 8);
+    assert.equal(evidence.schema.user_version, 13);
+    assert.ok(evidence.schema.tables.root_tasks.columns.includes('allowed_row_scope_json'));
+    assert.ok(evidence.schema.tables.root_tasks.columns.includes('allowed_row_edit_scope_json'));
+    assert.ok(evidence.schema.tables.root_tasks.columns.includes('allowed_modal_scope_json'));
+    assert.ok(evidence.schema.tables.root_tasks.columns.includes('allowed_owned_document_scope_json'));
+    assert.ok(evidence.schema.tables.owned_revisit_transitions.columns.includes('origin_json'));
+    assert.ok(evidence.excluded_content.includes('root_tasks.allowed_row_scope_json'));
+    assert.equal(Object.hasOwn(evidence.root, 'allowed_row_scope'), false,
+      'the ledger confirms the new schema without exporting row admission scope');
     assert.equal(evidence.root.state, 'active');
     assert.equal(evidence.root.plan_revision, 3);
+    assert.deepEqual(evidence.root.execution_contract, {
+      plan_revision: 3,
+      budget: { max_attempts: 3, max_observations: 16, max_recoveries: 1, max_replans: 2 },
+      plan: {
+        subgoals: [{ id: 'subgoal-a', skill: 'ui.toggle', target: 'target-a', scroll: null, has_select: false }],
+        dependencies: [], recovery_count: 0,
+      },
+    });
+    assert.deepEqual(evidence.root.knowledge_refs, {
+      pinned_release: null, usable_revisions: [], quarantined_revisions: [], quarantine_sequence: 0,
+    });
     assert.equal(evidence.assessment.mvp_complete, false);
     assert.equal(evidence.assessment.model_quality_passed, null);
     assert.equal(evidence.assessment.business_quality_passed, null);
@@ -291,7 +410,8 @@ test('exports a bounded, read-only Host snapshot for only the requested Root', (
     assert.equal(evidence.cross_references.actual_network_requests.value, null);
 
     const serialized = JSON.stringify(evidence);
-    for (const secret of [PRIVATE_SENTINEL, 'ROOT_A_PRIVATE_GOAL', 'ROOT_A_DRAFT', 'OUTBOX_PRIVATE_PAYLOAD',
+    for (const secret of [PRIVATE_SENTINEL, 'ROOT_A_PRIVATE_GOAL', 'ROOT_A_DRAFT', 'PRIVATE_PLAN_DESCRIPTION',
+      'PRIVATE_TARGET_LABEL', 'PRIVATE_PLAN_EXPECTATION', 'PRIVATE_PLAN_OBSERVATION', 'PRIVATE_PLAN_TERMINATION', 'OUTBOX_PRIVATE_PAYLOAD',
       'EFFECT_PRIVATE_PAYLOAD_WITH_ATTEMPT_ID', 'PRIVATE_EFFECT_TARGET', 'EVENT_LOG_PRIVATE_PAYLOAD']) {
       assert.equal(serialized.includes(secret), false, `export must not include ${secret}`);
     }
@@ -324,6 +444,310 @@ test('exports a bounded, read-only Host snapshot for only the requested Root', (
       actual_network_requests_status: 'not_stored_in_current_schema',
     });
     assert.ok(evidence.limits.encoded_bytes <= evidence.limits.max_bytes);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('execution-contract projection rejects malformed and oversized stored Goal or Plan JSON', () => {
+  const mutations = [
+    { column: 'plan_json', value: 'not-json', code: 'INVALID_DATABASE_VALUE' },
+    { column: 'plan_json', value: JSON.stringify({ subgoals: [] }), code: 'INVALID_DATABASE_VALUE' },
+    { column: 'goal_json', value: JSON.stringify({ budget: { max_attempts: 4 } }), code: 'INVALID_DATABASE_VALUE' },
+    { column: 'plan_json', value: ' '.repeat(64 * 1024 + 1), code: 'FIELD_LIMIT' },
+  ];
+  for (const mutation of mutations) {
+    const fixture = makeDatabase();
+    try {
+      const db = new DatabaseSync(fixture.dbPath);
+      db.prepare(`UPDATE root_tasks SET ${mutation.column} = ? WHERE root_id = ?`).run(mutation.value, ROOT_A);
+      db.close();
+      assertCode(() => exportHostLedgerEvidence({ dbPath: fixture.dbPath, rootId: ROOT_A }), mutation.code);
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test('projects PlanBundle subgoal semantic targets and typed ScrollToSpec containers from current Rust serialization', () => {
+  const fixture = makeDatabase();
+  try {
+    const db = new DatabaseSync(fixture.dbPath);
+    const plan = JSON.parse(db.prepare('SELECT plan_json FROM root_tasks WHERE root_id = ?').get(ROOT_A).plan_json);
+    plan.subgoals[0].scroll = {
+      container: {
+        semantic_target: 'scroll-container-a', label: 'Scroll Area', group: null,
+        role_hint: 'AXScrollArea', row: null,
+      },
+      direction: 'down', pixels: 80, max_actions: 2,
+    };
+    db.prepare('UPDATE root_tasks SET plan_json = ? WHERE root_id = ?').run(JSON.stringify(plan), ROOT_A);
+    db.close();
+
+    const evidence = exportHostLedgerEvidence({ dbPath: fixture.dbPath, rootId: ROOT_A });
+    assert.deepEqual(evidence.root.execution_contract.plan.subgoals[0], {
+      id: 'subgoal-a', skill: 'ui.toggle', target: 'target-a',
+      scroll: { container: 'scroll-container-a', direction: 'down', pixels: 80, max_actions: 2 },
+      has_select: false,
+    });
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('rejects the legacy TargetSpec object encoding for PlanBundle subgoal targets', () => {
+  const fixture = makeDatabase();
+  try {
+    const db = new DatabaseSync(fixture.dbPath);
+    const plan = JSON.parse(db.prepare('SELECT plan_json FROM root_tasks WHERE root_id = ?').get(ROOT_A).plan_json);
+    plan.subgoals[0].target = {
+      semantic_target: 'target-a', label: 'Private target label', group: null, role_hint: null, row: null,
+    };
+    db.prepare('UPDATE root_tasks SET plan_json = ? WHERE root_id = ?').run(JSON.stringify(plan), ROOT_A);
+    db.close();
+    assertCode(() => exportHostLedgerEvidence({ dbPath: fixture.dbPath, rootId: ROOT_A }), 'INVALID_DATABASE_VALUE');
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('discovers only the durable Host database open by a stable direct Main child', () => {
+  const fixture = durableHostDatabaseFixture();
+  try {
+    let processReads = 0;
+    const result = discoverMainHostDatabasePath({
+      userDataDirectory: fixture.userDataDirectory,
+      mainPid: 120,
+      readProcesses: () => { processReads += 1; return fakeHostProcess(); },
+      readFiles: pid => {
+        assert.equal(pid, 240);
+        return `p${pid}\nfcwd\nn/private/tmp\nf12\nn${fixture.dbPath}\n`;
+      },
+    });
+    assert.equal(result, fixture.dbPath);
+    assert.equal(processReads, 2, 'the Main-owned Host identity is checked both before and after lsof');
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('rejects changed, ambiguous, foreign, or unsafe Main Host database discovery without exposing paths', () => {
+  const fixture = durableHostDatabaseFixture();
+  const run = overrides => discoverMainHostDatabasePath({
+    userDataDirectory: fixture.userDataDirectory,
+    mainPid: 120,
+    readProcesses: () => fakeHostProcess(),
+    readFiles: pid => `p${pid}\nf12\nn${fixture.dbPath}\n`,
+    ...overrides,
+  });
+  try {
+    let processReads = 0;
+    assert.throws(() => run({ readProcesses: () => {
+      processReads += 1;
+      return processReads === 1 ? fakeHostProcess() : fakeHostProcess(240, 121);
+    } }), error => error.code === 'MAIN_HOST_DISCOVERY_FAILED'
+      && !error.message.includes(fixture.dbPath) && !error.message.includes('240'));
+    assert.throws(() => run({ readProcesses: () => `${fakeHostProcess()}241 120 /opt/computer-use/cu-host\n` }),
+      error => error.code === 'MAIN_HOST_DISCOVERY_FAILED' && !error.message.includes(fixture.dbPath));
+    assert.throws(() => run({ readFiles: pid => `p${pid}\nf12\nn${fixture.dbPath}\np999\nf13\nn${fixture.dbPath}\n` }),
+      error => error.code === 'MAIN_HOST_DISCOVERY_FAILED' && !error.message.includes(fixture.dbPath));
+    const otherSession = join(fixture.dir, 'user-data', 'execution', 'sessions', '123e4567-e89b-12d3-a456-426614174001');
+    mkdirSync(otherSession, { mode: 0o700 });
+    chmodSync(otherSession, 0o700);
+    const otherDb = join(otherSession, 'host.db');
+    writeFileSync(otherDb, 'second-private-test-ledger', { mode: 0o600 });
+    assert.throws(() => run({ readFiles: pid => `p${pid}\nf12\nn${fixture.dbPath}\nf13\nn${otherDb}\n` }),
+      error => error.code === 'MAIN_HOST_DISCOVERY_FAILED'
+        && !error.message.includes(fixture.dbPath) && !error.message.includes(otherDb));
+    const foreignDb = join(fixture.dir, 'foreign.db');
+    writeFileSync(foreignDb, 'foreign', { mode: 0o600 });
+    assert.throws(() => run({ readFiles: pid => `p${pid}\nf12\nn${foreignDb}\n` }),
+      error => error.code === 'MAIN_HOST_DISCOVERY_FAILED' && !error.message.includes(foreignDb));
+    chmodSync(fixture.dbPath, 0o666);
+    assert.throws(() => run(), error => error.code === 'MAIN_HOST_DISCOVERY_FAILED'
+      && !error.message.includes(fixture.dbPath));
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('cold-start knowledge snapshots prove empty pre-admission state and exact post-pin refs without exporting contents', () => {
+  const fixture = makeDatabase({ seed: false });
+  const workflows = makeWorkflowCatalog(fixture.dir);
+  try {
+    const hostHash = sha256(fixture.dbPath);
+    const workflowHash = sha256(workflows.dbPath);
+    const entries = readdirSync(fixture.dir).sort();
+    const before = exportColdStartKnowledgeEvidence({ dbPath: fixture.dbPath, workflowCatalogPath: workflows.dbPath });
+    assert.deepEqual(before, {
+      version: 1,
+      kind: 'cold_start_knowledge_evidence',
+      phase: 'before_root_admission',
+      host_memory: {
+        default_release: null,
+        default_release_source: 'none',
+        default_release_key_state: 'absent',
+        published_release_count: 0,
+        release_member_count: 0,
+        root_release_pin_count: 0,
+        quarantine_count: 0,
+        root_count: 0,
+        quarantine_sequence: 0,
+      },
+      workflow_catalog: { schema_version: 3, draft_count: 0, published_version_count: 0 },
+      task_workflows_empty: true,
+      root_knowledge: null,
+      cold_start_eligible: true,
+    });
+    assert.equal(sha256(fixture.dbPath), hostHash, 'Host memory inspection must be read-only');
+    assert.equal(sha256(workflows.dbPath), workflowHash, 'workflow inspection must be read-only');
+    assert.deepEqual(readdirSync(fixture.dir).sort(), entries, 'read-only snapshots must not create sidecars');
+    const cliPath = fileURLToPath(new URL('./host-ledger-evidence.mjs', import.meta.url));
+    const cli = spawnSync(process.execPath, [cliPath, '--cold-start-knowledge', '--db', fixture.dbPath,
+      '--workflow-catalog', workflows.dbPath], {
+      encoding: 'utf8', timeout: 10_000, maxBuffer: 64 * 1024,
+      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+    });
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.equal(cli.stderr, '');
+    assert.deepEqual(JSON.parse(cli.stdout), before, 'the internal CLI emits only the bounded canonical projection');
+
+    insertMinimalRoot(fixture.dbPath);
+    const after = exportColdStartKnowledgeEvidence({ dbPath: fixture.dbPath, workflowCatalogPath: workflows.dbPath, rootId: ROOT_A });
+    assert.equal(after.phase, 'after_root_admission');
+    assert.deepEqual(after.root_knowledge, {
+      pinned_release: null, usable_revisions: [], quarantined_revisions: [], quarantine_sequence: 0,
+    });
+    assert.equal(after.host_memory.root_count, 1);
+    assert.equal(verifyColdStartKnowledgeEvidence(before, after), true);
+    const tampered = structuredClone(after);
+    tampered.root_knowledge.pinned_release = 'warm-release';
+    assert.equal(verifyColdStartKnowledgeEvidence(before, tampered), false,
+      'a Root pinned to any release cannot pass cold-start verification');
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('cold-start qualification ignores editor-only drafts but preserves their count and rejects draft changes', () => {
+  const fixture = makeDatabase({ seed: false });
+  const workflows = makeWorkflowCatalog(fixture.dir, { draftCount: 3, versionCount: 0 });
+  try {
+    const before = exportColdStartKnowledgeEvidence({ dbPath: fixture.dbPath, workflowCatalogPath: workflows.dbPath });
+    assert.equal(before.workflow_catalog.draft_count, 3);
+    assert.equal(before.workflow_catalog.published_version_count, 0);
+    assert.equal(before.task_workflows_empty, true,
+      'the cold-start flag describes executable published versions; drafts are not runtime inputs');
+    assert.equal(before.cold_start_eligible, true);
+    insertMinimalRoot(fixture.dbPath);
+    const after = exportColdStartKnowledgeEvidence({ dbPath: fixture.dbPath, workflowCatalogPath: workflows.dbPath, rootId: ROOT_A });
+    assert.equal(after.workflow_catalog.draft_count, 3);
+    assert.equal(after.workflow_catalog.published_version_count, 0);
+    assert.equal(verifyColdStartKnowledgeEvidence(before, after), true,
+      'an unchanged count of unpublished drafts does not invalidate cold-start knowledge');
+
+    const changed = new DatabaseSync(workflows.dbPath);
+    changed.prepare('INSERT INTO workflow_drafts(id, revision, updated_at, definition_json) VALUES (?, ?, ?, ?)')
+      .run('draft-new', 1, 999, 'PRIVATE_DRAFT_COUNT_SENTINEL');
+    changed.close();
+    const afterDraftChange = exportColdStartKnowledgeEvidence({ dbPath: fixture.dbPath,
+      workflowCatalogPath: workflows.dbPath, rootId: ROOT_A });
+    assert.equal(verifyColdStartKnowledgeEvidence(before, afterDraftChange), false,
+      'a changed draft count during admission remains detectable');
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('cold-start evidence exposes default-release source, exact pinned refs, workflow counts and no private contents', () => {
+  const fixture = makeDatabase({ seed: false });
+  const workflows = makeWorkflowCatalog(fixture.dir, { draftCount: 1, versionCount: 1 });
+  try {
+    const db = new DatabaseSync(fixture.dbPath);
+    db.exec(`
+      INSERT INTO meta(key, value) VALUES ('memory.default_release', 'release-live');
+      INSERT INTO releases(release_id, published_seq, manifest)
+        VALUES ('release-live', 1, 'PRIVATE_RELEASE_MANIFEST_SENTINEL');
+      INSERT INTO release_members(release_id, revision_id) VALUES ('release-live', 'revision-good');
+      INSERT INTO release_members(release_id, revision_id) VALUES ('release-live', 'revision-withdrawn');
+      INSERT INTO quarantine(revision_id, reason, seq)
+        VALUES ('revision-withdrawn', 'PRIVATE_QUARANTINE_REASON_SENTINEL', 1);
+    `);
+    db.close();
+    insertMinimalRoot(fixture.dbPath);
+    const pin = new DatabaseSync(fixture.dbPath);
+    pin.prepare('INSERT INTO root_release_pins(root_id, release_id) VALUES (?, ?)').run(ROOT_A, 'release-live');
+    pin.close();
+
+    const before = exportColdStartKnowledgeEvidence({ dbPath: fixture.dbPath, workflowCatalogPath: workflows.dbPath });
+    assert.equal(before.host_memory.default_release, 'release-live');
+    assert.equal(before.host_memory.default_release_source, 'meta');
+    assert.equal(before.host_memory.published_release_count, 1);
+    assert.equal(before.host_memory.release_member_count, 2);
+    assert.equal(before.host_memory.root_release_pin_count, 1);
+    assert.equal(before.host_memory.quarantine_count, 1);
+    assert.equal(before.host_memory.root_count, 1);
+    assert.deepEqual(before.workflow_catalog, { schema_version: 3, draft_count: 1, published_version_count: 1 });
+    assert.equal(before.task_workflows_empty, false);
+    assert.equal(before.cold_start_eligible, false);
+
+    const fallback = new DatabaseSync(fixture.dbPath);
+    fallback.prepare("UPDATE meta SET value = '' WHERE key = 'memory.default_release'").run();
+    fallback.close();
+    const newest = exportColdStartKnowledgeEvidence({ dbPath: fixture.dbPath, workflowCatalogPath: workflows.dbPath });
+    assert.equal(newest.host_memory.default_release, 'release-live');
+    assert.equal(newest.host_memory.default_release_source, 'newest');
+    assert.equal(newest.host_memory.default_release_key_state, 'empty');
+    const restore = new DatabaseSync(fixture.dbPath);
+    restore.prepare("UPDATE meta SET value = 'release-live' WHERE key = 'memory.default_release'").run();
+    restore.close();
+
+    const after = exportColdStartKnowledgeEvidence({ dbPath: fixture.dbPath, workflowCatalogPath: workflows.dbPath, rootId: ROOT_A });
+    assert.deepEqual(after.root_knowledge, {
+      pinned_release: 'release-live',
+      usable_revisions: ['revision-good'],
+      quarantined_revisions: ['revision-withdrawn'],
+      quarantine_sequence: 1,
+    });
+    assert.equal(verifyColdStartKnowledgeEvidence(before, after), false);
+    const rootLedger = exportHostLedgerEvidence({ dbPath: fixture.dbPath, rootId: ROOT_A });
+    assert.deepEqual(rootLedger.root.knowledge_refs, after.root_knowledge,
+      'the normal root export and cold-start snapshot must agree on actual pinned refs');
+    const serialized = JSON.stringify({ before, after, rootLedger });
+    for (const privateValue of [
+      'PRIVATE_RELEASE_MANIFEST_SENTINEL', 'PRIVATE_QUARANTINE_REASON_SENTINEL',
+      'PRIVATE_WORKFLOW_DEFINITION_SENTINEL', 'PRIVATE_PUBLISHED_WORKFLOW_SENTINEL',
+    ]) assert.equal(serialized.includes(privateValue), false, `${privateValue} must not be exported`);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('cold-start evidence rejects unsupported workflow catalog schema rather than treating it as empty', () => {
+  const fixture = makeDatabase({ seed: false });
+  const workflows = makeWorkflowCatalog(fixture.dir);
+  try {
+    const db = new DatabaseSync(workflows.dbPath);
+    db.exec('PRAGMA user_version = 2');
+    db.close();
+    assertCode(() => exportColdStartKnowledgeEvidence({
+      dbPath: fixture.dbPath, workflowCatalogPath: workflows.dbPath,
+    }), 'WORKFLOW_SCHEMA_VERSION');
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('cold-start evidence rejects extra workflow columns while allowing only the current v3 column set', () => {
+  const fixture = makeDatabase({ seed: false });
+  const workflows = makeWorkflowCatalog(fixture.dir);
+  try {
+    const db = new DatabaseSync(workflows.dbPath);
+    db.exec('ALTER TABLE workflow_drafts ADD COLUMN unexpected TEXT');
+    db.close();
+    assertCode(() => exportColdStartKnowledgeEvidence({
+      dbPath: fixture.dbPath, workflowCatalogPath: workflows.dbPath,
+    }), 'WORKFLOW_SCHEMA_MISMATCH');
   } finally {
     fixture.cleanup();
   }
@@ -414,7 +838,7 @@ test('rejects incomplete or mismatched Host schemas before exporting Root data',
   const fixture = makeDatabase({ seed: false });
   try {
     const db = new DatabaseSync(fixture.dbPath);
-    db.exec('DROP TABLE decisions; PRAGMA user_version = 8;');
+    db.exec('DROP TABLE decisions; PRAGMA user_version = 13;');
     db.close();
     assertCode(() => exportHostLedgerEvidence({ dbPath: fixture.dbPath, rootId: ROOT_A }), 'SCHEMA_MISMATCH');
   } finally {
@@ -424,7 +848,7 @@ test('rejects incomplete or mismatched Host schemas before exporting Root data',
   const incomplete = databaseDir();
   const dbPath = join(incomplete, 'incomplete.sqlite');
   const db = new DatabaseSync(dbPath);
-  db.exec('CREATE TABLE root_tasks(root_id TEXT PRIMARY KEY); PRAGMA user_version = 8;');
+  db.exec('CREATE TABLE root_tasks(root_id TEXT PRIMARY KEY); PRAGMA user_version = 13;');
   db.close();
   chmodSync(dbPath, 0o600);
   try {
@@ -434,13 +858,83 @@ test('rejects incomplete or mismatched Host schemas before exporting Root data',
   }
 });
 
-test('rejects a pre-scope Host schema without accepting metadata as current evidence', () => {
+test('rejects every Host schema version other than the current version 13', () => {
+  for (const schemaVersion of [0, 5, 8, 9, 12, 14]) {
+    const fixture = makeDatabase();
+    try {
+      const db = new DatabaseSync(fixture.dbPath);
+      db.exec(`PRAGMA user_version = ${schemaVersion};`);
+      db.close();
+      assertCode(() => exportHostLedgerEvidence({ dbPath: fixture.dbPath, rootId: ROOT_A }), 'SCHEMA_VERSION');
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test('accepts schema 13 scope and transition columns without exporting their private JSON', () => {
   const fixture = makeDatabase();
   try {
+    const scopeColumns = {
+      allowed_scope_json: JSON.stringify({ content: 'PRIVATE_GENERIC_SCOPE_SENTINEL' }),
+      allowed_scope_app: 'PRIVATE_SCOPE_APP_SENTINEL',
+      allowed_row_scope_json: JSON.stringify({ path: '/private/PRIVATE_ROW_SCOPE_PATH_SENTINEL', content: 'PRIVATE_ROW_SCOPE_SENTINEL' }),
+      allowed_row_edit_scope_json: JSON.stringify({ path: '/private/PRIVATE_ROW_EDIT_PATH_SENTINEL', content: 'PRIVATE_ROW_EDIT_SCOPE_SENTINEL' }),
+      allowed_modal_scope_json: JSON.stringify({ path: '/private/PRIVATE_MODAL_PATH_SENTINEL', content: 'PRIVATE_MODAL_SCOPE_SENTINEL' }),
+      allowed_owned_document_scope_json: JSON.stringify({ path: '/private/PRIVATE_DOCUMENT_PATH_SENTINEL', content: 'PRIVATE_OWNED_DOCUMENT_SCOPE_SENTINEL' }),
+    };
     const db = new DatabaseSync(fixture.dbPath);
-    db.exec('PRAGMA user_version = 5;');
+    db.prepare(`UPDATE root_tasks SET
+      allowed_scope_json = ?, allowed_scope_app = ?, allowed_row_scope_json = ?,
+      allowed_row_edit_scope_json = ?, allowed_modal_scope_json = ?, allowed_owned_document_scope_json = ?
+      WHERE root_id = ?`).run(
+      scopeColumns.allowed_scope_json, scopeColumns.allowed_scope_app,
+      scopeColumns.allowed_row_scope_json, scopeColumns.allowed_row_edit_scope_json,
+      scopeColumns.allowed_modal_scope_json, scopeColumns.allowed_owned_document_scope_json, ROOT_A,
+    );
+    db.prepare(`INSERT INTO owned_revisit_transitions(
+      transition_id, root_id, save_attempt_id, task_revision, root_epoch, state, challenge_json,
+      completion_json, created_ms, deadline_ms, failure, origin_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      'transition-a', ROOT_A, 'attempt-teacher', 2, 1, 'completed',
+      JSON.stringify({ path: '/private/PRIVATE_CHALLENGE_PATH_SENTINEL' }),
+      JSON.stringify({ content: 'PRIVATE_COMPLETION_JSON_SENTINEL' }), 160, 500,
+      'PRIVATE_TRANSITION_FAILURE_SENTINEL',
+      JSON.stringify({ path: '/private/PRIVATE_REVISIT_ORIGIN_PATH_SENTINEL', content: 'PRIVATE_REVISIT_ORIGIN_SENTINEL' }),
+    );
     db.close();
-    assertCode(() => exportHostLedgerEvidence({ dbPath: fixture.dbPath, rootId: ROOT_A }), 'SCHEMA_VERSION');
+
+    const evidence = exportHostLedgerEvidence({ dbPath: fixture.dbPath, rootId: ROOT_A });
+    const serialized = JSON.stringify(evidence);
+    assert.equal(evidence.schema.user_version, 13);
+    for (const column of Object.keys(scopeColumns)) {
+      assert.ok(evidence.schema.tables.root_tasks.columns.includes(column), `schema reports ${column}`);
+      assert.ok(evidence.excluded_content.includes(`root_tasks.${column}`), `${column} is explicitly excluded`);
+    }
+    assert.ok(evidence.excluded_content.includes('root_tasks.frozen_profile_json'));
+    assert.equal(evidence.schema.tables.owned_revisit_transitions.present, true);
+    assert.ok(evidence.schema.tables.owned_revisit_transitions.columns.includes('origin_json'));
+    for (const column of ['challenge_json', 'completion_json', 'failure', 'origin_json']) {
+      assert.ok(evidence.excluded_content.includes(`owned_revisit_transitions.${column}`),
+        `transition ${column} is explicitly excluded`);
+    }
+    for (const property of [
+      'allowed_scope_json', 'allowed_scope_app', 'frozen_profile_json', 'allowed_row_scope_json',
+      'allowed_row_edit_scope_json', 'allowed_modal_scope_json', 'allowed_owned_document_scope_json',
+    ]) {
+      assert.equal(Object.hasOwn(evidence.root, property), false, `${property} is not copied to Root evidence`);
+    }
+    for (const sentinel of [
+      'PRIVATE_GENERIC_SCOPE_SENTINEL', 'PRIVATE_SCOPE_APP_SENTINEL',
+      'PRIVATE_ROW_SCOPE_PATH_SENTINEL', 'PRIVATE_ROW_SCOPE_SENTINEL', 'PRIVATE_ROW_EDIT_PATH_SENTINEL',
+      'PRIVATE_ROW_EDIT_SCOPE_SENTINEL', 'PRIVATE_MODAL_PATH_SENTINEL', 'PRIVATE_MODAL_SCOPE_SENTINEL',
+      'PRIVATE_DOCUMENT_PATH_SENTINEL', 'PRIVATE_OWNED_DOCUMENT_SCOPE_SENTINEL',
+      'PRIVATE_CHALLENGE_PATH_SENTINEL', 'PRIVATE_COMPLETION_JSON_SENTINEL',
+      'PRIVATE_TRANSITION_FAILURE_SENTINEL', 'PRIVATE_REVISIT_ORIGIN_PATH_SENTINEL',
+      'PRIVATE_REVISIT_ORIGIN_SENTINEL',
+    ]) {
+      assert.equal(serialized.includes(sentinel), false, `${sentinel} stays out of exported evidence`);
+    }
   } finally {
     fixture.cleanup();
   }
@@ -531,7 +1025,7 @@ test('CLI writes a new mode-0600 file for the requested Root and refuses replace
 test('CLI leaves no output behind when schema validation fails', () => {
   const fixture = makeDatabase({ seed: false });
   const db = new DatabaseSync(fixture.dbPath);
-  db.exec('DROP TABLE decisions; PRAGMA user_version = 8;');
+  db.exec('DROP TABLE decisions; PRAGMA user_version = 13;');
   db.close();
   const outputPath = join(fixture.dir, 'must-not-exist.json');
   try {

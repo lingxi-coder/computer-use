@@ -4,6 +4,8 @@ use interaction_contracts::desktop::browser_execution::{
     BrowserAction, BrowserActionIntent, BrowserExecutionObservation,
 };
 use interaction_contracts::desktop::device::{ActionIntent, Observation, PermitRef};
+use interaction_contracts::desktop::owned_first_save::OwnedFirstSaveOneShotGrant;
+use interaction_contracts::desktop::owned_overwrite::OwnedDocumentOverwriteOneShotGrant;
 use interaction_contracts::desktop::primitive::Primitive;
 
 /// The current authority, calculated by the core immediately before a step.
@@ -95,6 +97,30 @@ pub struct SubmitContext<'a> {
     pub authority: SubmissionAuthority,
 }
 
+/// Dedicated authority for one closed TextEdit first-save primitive. It
+/// carries no generic Source observation or binding proof; the grant remains
+/// typed through the backend boundary.
+pub struct OwnedFirstSaveSubmitContext<'a> {
+    pub intent: &'a ActionIntent,
+    pub grant: &'a OwnedFirstSaveOneShotGrant,
+    pub permit: PermitRef,
+    pub stop_seq: u64,
+    pub valid_until_ms: u64,
+    pub command_end_ms: u64,
+}
+
+/// Dedicated authority for one fixed TextEdit 11–20 overwrite stage. It is
+/// kept separate from generic owned-document SetValue/Save so those global
+/// actions cannot authorize this destructive transaction.
+pub struct OwnedDocumentOverwriteSubmitContext<'a> {
+    pub intent: &'a ActionIntent,
+    pub grant: &'a OwnedDocumentOverwriteOneShotGrant,
+    pub permit: PermitRef,
+    pub stop_seq: u64,
+    pub valid_until_ms: u64,
+    pub command_end_ms: u64,
+}
+
 pub struct HitTestRequest<'a> {
     /// The same context will be passed to submit; a diagnostic must never
     /// detach a digest from the authority it was tested under.
@@ -135,6 +161,28 @@ pub trait InputBackend {
         _at_ms: u64,
         _action: &BrowserAction,
         _context: &BrowserSubmitContext<'_>,
+    ) -> SubmitOutcome {
+        SubmitOutcome::Rejected
+    }
+
+    /// Submit one typed first-save stage. This stays separate from generic
+    /// binding and file-backed owned-document submission paths.
+    fn submit_owned_first_save(
+        &mut self,
+        _at_ms: u64,
+        _primitive: &Primitive,
+        _context: &OwnedFirstSaveSubmitContext<'_>,
+    ) -> SubmitOutcome {
+        SubmitOutcome::Rejected
+    }
+
+    /// Submit one exact existing-document overwrite stage through its private
+    /// registration and stage grant. Unsupported backends refuse by default.
+    fn submit_owned_document_overwrite(
+        &mut self,
+        _at_ms: u64,
+        _primitive: &Primitive,
+        _context: &OwnedDocumentOverwriteSubmitContext<'_>,
     ) -> SubmitOutcome {
         SubmitOutcome::Rejected
     }

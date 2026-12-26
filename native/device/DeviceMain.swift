@@ -26,7 +26,7 @@ private struct Control: Decodable, Sendable {
 private let controlAllowedFields: Set<String> = [
     "protocol_version", "session_epoch", "command", "lane", "duration_ms", "hit", "probe", "permit",
     "clock_origin_ms", "surface", "clock_domain", "dependencies", "dependency_validity",
-    "name", "revision", "valid", "owned_value",
+    "name", "revision", "valid", "owned_value", "owned_first_save",
 ]
 
 private func controlFields(_ line: Data) -> [String: Any]? {
@@ -64,10 +64,13 @@ private enum WorkerRequest: Sendable {
     case diagnostic(HitRequest), probe(NativeProbeTicket), probeRejected(String, String)
     case submit(NativeProbeTicket), submitRejected(String, String)
     case ownedValue(NativeOwnedValueTicket), ownedValueRejected(String, String, String)
+    case ownedFirstSave(NativeOwnedFirstSaveTicket)
+    case ownedFirstSaveRejected(String, String, String, String)
 }
 private enum WorkerResponse: Sendable {
     case diagnostic(HitResponse), probe(NativeProbeResponse, NativeProbeTicket?), submit(NativeSubmitResponse)
     case ownedValue(NativeOwnedValueSubmitResponse)
+    case ownedFirstSave(NativeOwnedFirstSaveSubmitResponse)
 }
 
 private final class HitMailbox: Sendable {
@@ -128,6 +131,37 @@ private func ownedValueControlLineSelfTest() throws {
           strictOwnedValueControlFields(duplicateOuter) == nil,
           strictOwnedValueControlFields(duplicateNested) == nil else {
         throw NSError(domain: "OwnedValueControlLineSelfTest", code: 1)
+    }
+}
+
+private func strictOwnedFirstSaveControlFields(_ line: Data) -> [String: Any]? {
+    guard ownedJSONHasNoDuplicateKeys(line),
+          let fields = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+          Set(fields.keys) == ["protocol_version", "session_epoch", "command", "owned_first_save"],
+          fields["protocol_version"] as? Int == 1,
+          fields["command"] as? String == "owned_first_save_submit",
+          let value = fields["owned_first_save"] as? [String: Any],
+          Set(value.keys) == ["grant", "action_intent", "stop_seq", "guard_revision",
+              "clock_domain", "surface", "dependencies"] else { return nil }
+    return fields
+}
+
+private func ownedFirstSaveControlLineSelfTest() throws {
+    let payload: [String: Any] = [
+        "protocol_version": 1, "session_epoch": 9, "command": "owned_first_save_submit",
+        "owned_first_save": [
+            "grant": ["grant_id": "g1"], "action_intent": ["intent_id": "i1"],
+            "stop_seq": 1, "guard_revision": 1, "clock_domain": "macos/9/wall",
+            "surface": ["id": "main", "epoch": 9], "dependencies": ["binding": 1],
+        ],
+    ]
+    let valid = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    let duplicateOuter = Data(#"{"protocol_version":1,"session_epoch":9,"command":"owned_first_save_submit","command":"owned_first_save_submit","owned_first_save":{"grant":{},"action_intent":{},"stop_seq":1,"guard_revision":1,"clock_domain":"macos/9/wall","surface":{"id":"main","epoch":9},"dependencies":{}}}"#.utf8)
+    let duplicateNested = Data(#"{"protocol_version":1,"session_epoch":9,"command":"owned_first_save_submit","owned_first_save":{"grant":{},"action_intent":{},"stop_seq":1,"guard_revision":1,"guard_revision":2,"clock_domain":"macos/9/wall","surface":{"id":"main","epoch":9},"dependencies":{}}}"#.utf8)
+    guard strictOwnedFirstSaveControlFields(valid) != nil,
+          strictOwnedFirstSaveControlFields(duplicateOuter) == nil,
+          strictOwnedFirstSaveControlFields(duplicateNested) == nil else {
+        throw NSError(domain: "OwnedFirstSaveControlLineSelfTest", code: 1)
     }
 }
 
@@ -747,8 +781,11 @@ private func readControl(state: GuardState, mailbox: HitMailbox) {
         for byte in buffer.prefix(count) {
             if byte != 10 {
                 if pending.count >= 8192 {
+                    let ownedFirstSavePrefix = pending.range(
+                        of: Data("\"command\":\"owned_first_save_submit\"".utf8)) != nil
                     guard pending.count < 32 * 1024,
-                          pending.starts(with: Data("{\"command\":\"owned_value_submit\"".utf8)) else {
+                          pending.starts(with: Data("{\"command\":\"owned_value_submit\"".utf8))
+                            || ownedFirstSavePrefix else {
                         state.close(); return
                     }
                 }
@@ -766,13 +803,15 @@ private func readControl(state: GuardState, mailbox: HitMailbox) {
             case "stop": state.stop()
             case "hit_test":
                 let keys: Set<String> = ["request_id", "pid", "bundle_id", "window_id", "x", "y", "frame", "binding", "binding_digest"]
-                guard let fields = fields["hit"] as? [String: Any], Set(fields.keys) == keys,
+                guard !state.ownedFirstSaveExecutionEnabled,
+                      let fields = fields["hit"] as? [String: Any], Set(fields.keys) == keys,
                       let frame = fields["frame"] as? [String: Any], Set(frame.keys) == ["x", "y", "width", "height"],
                       let binding = fields["binding"] as? [String: Any],
                       Set(binding.keys) == NativeBindingFingerprint.keys,
                       let hit = control.hit, hit.valid, mailbox.offer(.diagnostic(hit)) else { state.close(); return }
             case "configure_authority":
-                let expectedKeys: Set<String> = state.ownedInputJournal == nil
+                let usesOwnedAuthority = state.ownedInputJournal != nil || state.ownedFirstSaveExecutionEnabled
+                let expectedKeys: Set<String> = !usesOwnedAuthority
                     ? ["protocol_version", "session_epoch", "command", "clock_origin_ms", "surface", "clock_domain"]
                     : ["protocol_version", "session_epoch", "command", "clock_origin_ms", "surface", "clock_domain", "dependencies", "dependency_validity"]
                 guard Set(fields.keys) == expectedKeys,
@@ -781,7 +820,7 @@ private func readControl(state: GuardState, mailbox: HitMailbox) {
                       state.configureAuthority(origin: origin, surface: surface, domain: domain,
                           dependencies: control.dependencies, dependencyValidity: control.dependency_validity) else { state.close(); return }
             case "dependency_update":
-                guard state.ownedInputJournal != nil,
+                guard state.ownedInputJournal != nil || state.ownedFirstSaveExecutionEnabled,
                       Set(fields.keys) == ["protocol_version", "session_epoch", "command", "name", "revision", "valid"],
                       let name = control.name, let revision = control.revision,
                       state.updateDependency(name: name, revision: revision, valid: control.valid) else { state.close(); return }
@@ -811,6 +850,21 @@ private func readControl(state: GuardState, mailbox: HitMailbox) {
                     guard mailbox.offer(.ownedValue(ticket)) else { state.close(); return }
                 } else {
                     guard mailbox.offer(.ownedValueRejected(request.request_id, outcome, reason)) else { state.close(); return }
+                }
+            case "owned_first_save_submit":
+                guard state.ownedFirstSaveExecutionEnabled,
+                      let ownedFields = strictOwnedFirstSaveControlFields(line),
+                      let raw = ownedFields["owned_first_save"],
+                      let requestData = try? JSONSerialization.data(withJSONObject: raw,
+                          options: [.sortedKeys, .withoutEscapingSlashes]),
+                      let request = state.decodeOwnedFirstSaveRequest(requestData) else { state.close(); return }
+                let (ticket, outcome, reason) = state.admitOwnedFirstSave(request)
+                if let ticket {
+                    guard mailbox.offer(.ownedFirstSave(ticket)) else { state.close(); return }
+                } else {
+                    guard mailbox.offer(.ownedFirstSaveRejected(request.requestID,
+                        request.authorityRequest.intentID, request.authorityRequest.grantID,
+                        outcome + ":" + reason)) else { state.close(); return }
                 }
             case "shutdown": state.close()
             default: state.close()
@@ -843,7 +897,8 @@ private func startHardWatchdog(_ state: GuardState) -> any DispatchSourceTimer {
 
 /// The same default-stack serial worker serves live packets and the bounded
 /// zero-input background regression. AX witnesses never leave this thread.
-private func makeAXWorker(state: GuardState, mailbox: HitMailbox, epoch: UInt64) -> Thread {
+private func makeAXWorker(state: GuardState, mailbox: HitMailbox, epoch: UInt64,
+                          firstSaveLedger: NativeOwnedFirstSaveGrantLedger? = nil) -> Thread {
     Thread {
         let keyWitnesses = KeyFocusWitnessStore()
         while !state.closing {
@@ -919,6 +974,24 @@ private func makeAXWorker(state: GuardState, mailbox: HitMailbox, epoch: UInt64)
                 let response = atomicOwnedValueAction(ticket, state: state)
                 _ = state.endQuery(revision: revision)
                 mailbox.complete(.ownedValue(response))
+            case .ownedFirstSaveRejected(let requestID, let intentID, let grantID, let detail):
+                mailbox.complete(.ownedFirstSave(NativeOwnedFirstSaveSubmitResponse(
+                    sessionEpoch: epoch, requestID: requestID, intentID: intentID,
+                    grantID: grantID, outcome: "rejected", reason: detail)))
+            case .ownedFirstSave(let ticket):
+                let revision = state.beginQuery()
+                let response: NativeOwnedFirstSaveSubmitResponse
+                if let firstSaveLedger {
+                    response = atomicUntitledFirstSave(ticket, state: state, ledger: firstSaveLedger)
+                } else {
+                    response = NativeOwnedFirstSaveSubmitResponse(
+                        sessionEpoch: epoch, requestID: ticket.request.requestID,
+                        intentID: ticket.request.authorityRequest.intentID,
+                        grantID: ticket.request.authorityRequest.grantID,
+                        outcome: "rejected", reason: "first-save ledger is unavailable")
+                }
+                _ = state.endQuery(revision: revision)
+                mailbox.complete(.ownedFirstSave(response))
             }
         }
         keyWitnesses.invalidate()
@@ -975,6 +1048,17 @@ private func readOwnedStartupRegistration() -> NativeOwnedDocumentRegistration? 
     return try? NativeOwnedDocumentRegistration.decode(payload, nowUnixMS: unixMS())
 }
 
+private func readOwnedFirstSaveStartupRegistration() -> NativeOwnedUntitledRegistration? {
+    guard let header = readExactStartupBytes(fd: STDIN_FILENO, length: 4) else { return nil }
+    let length = header.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+    guard length > 0, length <= NativeOwnedUntitledRegistration.maximumBytes,
+          let payload = readExactStartupBytes(fd: STDIN_FILENO, length: Int(length)),
+          ownedJSONHasNoDuplicateKeys(payload),
+          let raw = try? JSONSerialization.jsonObject(with: payload),
+          let registration = NativeOwnedUntitledRegistration(raw: raw, nowUnixMS: unixMS()) else { return nil }
+    return registration
+}
+
 @main
 struct DeviceMain {
     // The entry owns the CFRunLoop. Background legacy callbacks are created by
@@ -991,6 +1075,7 @@ struct DeviceMain {
         if (2...3).contains(CommandLine.arguments.count), CommandLine.arguments[1] == "--self-test" {
             do {
                 try ownedValueControlLineSelfTest()
+                try ownedFirstSaveControlLineSelfTest()
                 try ownedAuthorityBootstrapControlSelfTest()
                 try ownedSaveSelectorSelfTest()
                 try ownedSaveRequestDecoderSelfTest()
@@ -1010,11 +1095,13 @@ struct DeviceMain {
         let ownedMode = (args.count == 10 || args.count == 11)
             && args[9] == "--execute-owned-value"
             && (args.count == 10 || args[10] == "--allow-owned-save")
+        let ownedFirstSaveMode = args.count == 10 && args[9] == "--execute-owned-first-save"
         let ownedSaveMode = ownedMode && args.count == 11
-        guard ([5, 9, 11, 15, 16].contains(args.count) || ownedMode), args[1] == "--epoch", args[3] == "--marker",
+        guard ([5, 9, 11, 15, 16].contains(args.count) || ownedMode || ownedFirstSaveMode), args[1] == "--epoch", args[3] == "--marker",
               let epoch = UInt64(args[2]), epoch > 0, let marker = Int64(args[4]), marker != 0 else { exit(2) }
         var executionScope: NativeExecutionScope?
         var ownedRegistration: NativeOwnedDocumentRegistration?
+        var ownedFirstSaveRegistration: NativeOwnedUntitledRegistration?
         var ownedJournal: NativeOwnedInputJournal?
         if ownedMode {
             guard args[5] == "--execute-pid", args[7] == "--execute-bundle",
@@ -1026,6 +1113,15 @@ struct DeviceMain {
             executionScope = scope
             ownedRegistration = registration
             ownedJournal = journal
+        } else if ownedFirstSaveMode {
+            guard args[5] == "--execute-pid", args[7] == "--execute-bundle",
+                  let pid = Int32(args[6]), args[8] == NativeOwnedDocumentRegistration.textEditBundleID,
+                  let scope = NativeExecutionScope(pid: pid, bundle: args[8]),
+                  let registration = readOwnedFirstSaveStartupRegistration(),
+                  registration.matchesExecutionScope(pid: pid, bundle: args[8], window: nil),
+                  registration.verifyIdentityAndTargetAbsent() else { exit(2) }
+            executionScope = scope
+            ownedFirstSaveRegistration = registration
         } else if args.count >= 9 {
             guard args[5] == "--execute-pid", args[7] == "--execute-bundle", let pid = Int32(args[6]) else { exit(2) }
             let window: String?
@@ -1065,13 +1161,16 @@ struct DeviceMain {
         guard fcntl(STDOUT_FILENO, F_SETFL, O_NONBLOCK) == 0 else { exit(2) }
         let state = GuardState(epoch: epoch, executionScope: executionScope, eventMarker: marker,
             startupMouseButtonsClear: mouseButtonsClear(), startupKeyboardClear: systemKeyboardClear(),
-            ownedRegistration: ownedRegistration, ownedInputJournal: ownedJournal,
+            ownedRegistration: ownedRegistration, ownedFirstSaveRegistration: ownedFirstSaveRegistration,
+            ownedInputJournal: ownedJournal,
             allowOwnedSave: ownedSaveMode), mailbox = HitMailbox()
         state.loopAlive()
         let hardWatchdog = startHardWatchdog(state)
         defer { hardWatchdog.cancel() }
         Thread { readControl(state: state, mailbox: mailbox) }.start()
-        makeAXWorker(state: state, mailbox: mailbox, epoch: epoch).start()
+        let firstSaveLedger = ownedFirstSaveMode ? NativeOwnedFirstSaveGrantLedger() : nil
+        makeAXWorker(state: state, mailbox: mailbox, epoch: epoch,
+            firstSaveLedger: firstSaveLedger).start()
         // Independent of the AX worker and of the run loop that owns the tap.
         let watchdog = startWatchdog(state)
         defer { watchdog.cancel() }
@@ -1111,6 +1210,7 @@ struct DeviceMain {
                         boundedWrite(response, state: state)
                     case .submit(let response): boundedWrite(response, state: state)
                     case .ownedValue(let response): boundedWrite(response, state: state)
+                    case .ownedFirstSave(let response): boundedWrite(response, state: state)
                     }
                 }
                 if !state.inputClosed && monotonicMS() >= nextOutput {

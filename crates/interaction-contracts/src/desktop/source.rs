@@ -7,8 +7,13 @@ use sha2::{Digest, Sha256};
 use super::binding::{InstanceFingerprint, instance_fingerprint};
 use super::device::SurfaceRef;
 use super::ids::{ObjectRef, RequestId};
+use super::modal::{ModalCompletionContext, ModalSourceContext};
+use super::modal_activation::ModalParentActivationContext;
 use super::owned_document::OwnedDocumentReceiverEvidence;
+use super::owned_first_save::{OwnedFirstSaveScope, OwnedFirstSaveStage};
+use super::owned_untitled_document::OwnedUntitledDocumentReceiverEvidence;
 use super::require_nonempty;
+use super::row_revisit::RowRevisitSourceProjection;
 use super::table_scope::TableScopeSearch;
 use super::task::RowTableScope;
 
@@ -1262,6 +1267,17 @@ pub struct StructureSnapshot {
     pub menu_context: Option<MenuContext>,
     pub focus_context: Option<FocusContext>,
     pub window_context: Option<SourceWindowContext>,
+    /// Fixed-profile attached-sheet evidence. This local proof does not make
+    /// the rest of a partial application tree complete or input-authorized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal_context: Option<ModalSourceContext>,
+    /// Typed read-only result evidence; never an input binding or witness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal_completion_context: Option<ModalCompletionContext>,
+    /// Read-only, bounded evidence for a fixed attached sheet while another
+    /// application owns global focus. This never grants input authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal_parent_activation_context: Option<ModalParentActivationContext>,
     /// Row-bounded actual AXVisibleRows context. This local projection never
     /// changes the meaning of `complete` for the whole accessibility tree.
     #[serde(default)]
@@ -1272,10 +1288,18 @@ pub struct StructureSnapshot {
     /// owns proving that a claimed complete census visited every scoped branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_scope_search: Option<TableScopeSearch>,
+    /// Same-read, bounded LIST-01 direct-child navigation evidence. This
+    /// projection does not alter global completeness or generic input scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_revisit: Option<RowRevisitSourceProjection>,
     /// Independent, Host-private owned-document proof. It never upgrades the
     /// generic structure completeness or source-health state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned_document_evidence: Option<Box<OwnedDocumentReceiverEvidence>>,
+    /// Observation-only proof for a Main-owned unsaved TextEdit document.
+    /// It never grants file-backed, editing or saving authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_untitled_document_evidence: Option<Box<OwnedUntitledDocumentReceiverEvidence>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1611,6 +1635,14 @@ pub enum SourceCommand {
         #[schemars(pattern(SOURCE_FRAME_REF_PATTERN))]
         watch_id: String,
     },
+    /// Request a fresh first-save proof for exactly one already-authorized
+    /// lifecycle stage. This read command never restarts the retained watch.
+    ObserveOwnedFirstSaveStage {
+        scope: Box<OwnedFirstSaveScope>,
+        stage: OwnedFirstSaveStage,
+    },
+    /// Request a fresh saved-document proof after the final Completed receipt.
+    ObserveOwnedFirstSaveSavedDocument { scope: Box<OwnedFirstSaveScope> },
 }
 
 impl SourceCommand {
@@ -1645,6 +1677,17 @@ impl SourceCommand {
                 Ok(())
             }
             Self::CancelCapture { watch_id, .. } => validate_menu_id("capture watch id", watch_id),
+            Self::ObserveOwnedFirstSaveStage { scope, .. }
+            | Self::ObserveOwnedFirstSaveSavedDocument { scope } => {
+                scope.validate()?;
+                if scope.task_revision > MAX_SOURCE_SAFE_INTEGER
+                    || scope.root_epoch > MAX_SOURCE_SAFE_INTEGER
+                    || scope.session_epoch > MAX_SOURCE_SAFE_INTEGER
+                {
+                    return Err("owned first-save Source command exceeds safe integer scope".into());
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -2319,6 +2362,26 @@ impl StructureSnapshot {
                 return Err("owned document evidence does not match its Source snapshot".into());
             }
         }
+        if let Some(evidence) = &self.owned_untitled_document_evidence {
+            evidence.validate()?;
+            let provenance = &evidence.provenance;
+            if self.owned_document_evidence.is_some()
+                || self.app.bundle_id != "com.apple.TextEdit"
+                || evidence.process.pid != self.app.pid
+                || self.window_context.as_ref().is_some_and(|context| {
+                    context.process != evidence.process
+                        || context.origin_window_id != evidence.window_id
+                })
+                || provenance.snapshot_id != self.snapshot_id
+                || provenance.source_sequence != self.source_sequence
+                || provenance.clock_domain != self.clock_domain
+                || self.identity_boundary.as_ref() != Some(&provenance.identity_boundary)
+                || provenance.observed_ms > self.observed_ms
+                || self.observed_ms >= provenance.valid_until_ms
+            {
+                return Err("untitled document evidence does not match its Source snapshot".into());
+            }
+        }
         if let Some(identity_boundary) = &self.identity_boundary {
             identity_boundary.validate()?;
         }
@@ -2363,6 +2426,9 @@ impl StructureSnapshot {
         if let Some(search) = &self.table_scope_search {
             search.validate_against_snapshot(self)?;
         }
+        if let Some(projection) = &self.row_revisit {
+            projection.validate_for_embedded_profile(self)?;
+        }
         self.global_focus.validate()?;
         if let (
             ObservationFact::Known { value: focus_app },
@@ -2380,6 +2446,15 @@ impl StructureSnapshot {
         }
         if let Some(target_context) = &self.target_context {
             target_context.validate(self)?;
+        }
+        if let Some(context) = &self.modal_context {
+            context.validate_against_snapshot(self)?;
+        }
+        if let Some(context) = &self.modal_completion_context {
+            context.validate_against_snapshot(self)?;
+        }
+        if let Some(context) = &self.modal_parent_activation_context {
+            context.validate_against_snapshot(self)?;
         }
         self.validate_menus()?;
         self.validate_focus()?;
@@ -2417,7 +2492,12 @@ mod tests {
     fn snapshot() -> StructureSnapshot {
         StructureSnapshot {
             window_context: None,
+            modal_context: None,
+            modal_completion_context: None,
+            modal_parent_activation_context: None,
+            row_revisit: None,
             owned_document_evidence: None,
+            owned_untitled_document_evidence: None,
             focus_context: None,
             menu_anchors: vec![],
             menu_context: None,
@@ -2475,6 +2555,21 @@ mod tests {
             table_viewports: vec![],
             table_scope_search: None,
         }
+    }
+
+    #[test]
+    fn modal_parent_activation_is_validated_as_part_of_its_enclosing_snapshot() {
+        let source = crate::desktop::modal_activation::valid_activation_snapshot();
+        assert!(source.modal_parent_activation_context.is_some());
+        source.validate().unwrap();
+
+        let mut stale = source;
+        stale
+            .modal_parent_activation_context
+            .as_mut()
+            .unwrap()
+            .verified_source_sequence += 1;
+        assert!(stale.validate().is_err());
     }
 
     fn table_test_object(

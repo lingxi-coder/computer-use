@@ -186,7 +186,7 @@ fn planner_timeout_emits_cancellation_for_the_exact_remote_scope() {
     );
     let outputs = engine.handle(
         0,
-        Input::Operator(OperatorCommand::CreateTask { text: TEXT.into() }),
+        Input::operator(OperatorCommand::CreateTask { text: TEXT.into() }),
     );
     let request = outputs
         .into_iter()

@@ -7,10 +7,12 @@ use desktop_ipc::SharedClock;
 use desktop_ipc::browser_control::BrowserControlSession;
 use interaction_contracts::desktop::browser::{BrowserPageProfile, BrowserReadScope};
 use interaction_contracts::desktop::handshake::Configure;
+use interaction_contracts::desktop::owned_first_save::OwnedFirstSaveBootstrap as ContractFirstSaveBootstrap;
 use interaction_contracts::desktop::owned_registration::OwnedDocumentRegistration;
 use interaction_contracts::desktop::source::KernelProcessIdentity;
 
 use crate::owned_document_bootstrap::OwnedDocumentBootstrap;
+use crate::owned_first_save_bootstrap::OwnedFirstSaveBootstrap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceBackendMode {
@@ -24,6 +26,8 @@ pub enum DeviceBackendMode {
     MacosBackgroundAx,
     /// Main-authorized private-registration owned-text actions; Save is separate.
     MacosOwnedValue,
+    /// Main-authorized, attempt-bound TextEdit first-save stages.
+    MacosOwnedFirstSave,
     /// Main-prepared owned browser fixture with a completed private fd3 handshake.
     HeadlessBrowser,
 }
@@ -50,6 +54,9 @@ pub struct DeviceConfig {
     pub owned_document_registration: Option<Box<OwnedDocumentRegistration>>,
     /// Separate Main-issued Save grant. Omitted Configure settings keep Save off.
     pub owned_save_enabled: bool,
+    /// Main-issued private registration and requested text for the dedicated
+    /// typed first-save Device route.
+    pub owned_first_save_bootstrap: Option<Box<ContractFirstSaveBootstrap>>,
     /// Exact Main-prepared browser scope; it configures Core but grants no permit.
     pub(crate) browser_scope: Option<Box<BrowserReadScope>>,
     /// Authenticated private fd3 channel, consumed by the one Device backend.
@@ -65,7 +72,7 @@ fn setting<'a>(settings: &'a BTreeMap<String, String>, key: &str) -> Result<&'a 
 
 impl DeviceConfig {
     pub fn from_configure(configure: &Configure) -> Result<Self, String> {
-        Self::from_configure_with_startup_bootstraps(configure, None, None)
+        Self::from_configure_with_startup_bootstraps(configure, None, None, None)
     }
 
     /// Attach Main's private registration after parsing ordinary Configure
@@ -74,19 +81,32 @@ impl DeviceConfig {
         configure: &Configure,
         bootstrap: Option<OwnedDocumentBootstrap>,
     ) -> Result<Self, String> {
-        Self::from_configure_with_startup_bootstraps(configure, bootstrap, None)
+        Self::from_configure_with_startup_bootstraps(configure, bootstrap, None, None)
+    }
+
+    pub fn from_configure_with_owned_first_save_bootstrap(
+        configure: &Configure,
+        bootstrap: Option<OwnedFirstSaveBootstrap>,
+    ) -> Result<Self, String> {
+        Self::from_configure_with_startup_bootstraps(configure, None, bootstrap, None)
     }
 
     pub fn from_configure_with_browser_control(
         configure: &Configure,
         browser_control_session: BrowserControlSession,
     ) -> Result<Self, String> {
-        Self::from_configure_with_startup_bootstraps(configure, None, Some(browser_control_session))
+        Self::from_configure_with_startup_bootstraps(
+            configure,
+            None,
+            None,
+            Some(browser_control_session),
+        )
     }
 
     fn from_configure_with_startup_bootstraps(
         configure: &Configure,
         bootstrap: Option<OwnedDocumentBootstrap>,
+        first_save_bootstrap: Option<OwnedFirstSaveBootstrap>,
         browser_control_session: Option<BrowserControlSession>,
     ) -> Result<Self, String> {
         configure.validate()?;
@@ -124,8 +144,13 @@ impl DeviceConfig {
         } else if configure.browser_page_profile.is_some() {
             return Err("browser profile requires the private authenticated fd3 channel".into());
         }
-        if bootstrap.is_some() && browser_control_session.is_some() {
+        if (bootstrap.is_some() || first_save_bootstrap.is_some())
+            && browser_control_session.is_some()
+        {
             return Err("owned-document and browser startup scopes are mutually exclusive".into());
+        }
+        if bootstrap.is_some() && first_save_bootstrap.is_some() {
+            return Err("file-backed and first-save startup scopes are mutually exclusive".into());
         }
         let backend = if browser_control_session.is_some() {
             DeviceBackendMode::HeadlessBrowser
@@ -136,6 +161,7 @@ impl DeviceConfig {
                 Some("macos-ax-press") => DeviceBackendMode::MacosAxPress,
                 Some("macos-background-ax") => DeviceBackendMode::MacosBackgroundAx,
                 Some("macos-owned-value") => DeviceBackendMode::MacosOwnedValue,
+                Some("macos-owned-first-save") => DeviceBackendMode::MacosOwnedFirstSave,
                 Some(other) => return Err(format!("unknown device backend {other}")),
             }
         };
@@ -148,6 +174,9 @@ impl DeviceConfig {
             && (backend != DeviceBackendMode::MacosOwnedValue || bootstrap.is_none())
         {
             return Err("owned_save requires the private owned-value startup scope".into());
+        }
+        if settings.contains_key("owned_save") && backend == DeviceBackendMode::MacosOwnedFirstSave {
+            return Err("first-save mode does not accept the file-backed owned_save setting".into());
         }
         let native_target = if matches!(
             backend,
@@ -266,6 +295,7 @@ impl DeviceConfig {
             native_target_process,
             owned_document_registration: None,
             owned_save_enabled: false,
+            owned_first_save_bootstrap: None,
             browser_scope,
             browser_control_session,
         };
@@ -309,8 +339,38 @@ impl DeviceConfig {
         } else if config.backend == DeviceBackendMode::MacosOwnedValue {
             return Err("macos-owned-value requires Main's private startup registration".into());
         }
+        if let Some(bootstrap) = first_save_bootstrap {
+            if config.backend != DeviceBackendMode::MacosOwnedFirstSave
+                || settings.contains_key("native_target_pid")
+                || settings.contains_key("native_target_bundle")
+                || settings.contains_key("native_target_window_id")
+                || settings.contains_key("native_target_process_start_seconds")
+                || settings.contains_key("native_target_process_start_micros")
+                || config.native_guard_path.is_none()
+            {
+                return Err(
+                    "first-save mode accepts only its private startup process scope and native guard".into(),
+                );
+            }
+            let private = bootstrap.into_bootstrap();
+            private.validate()?;
+            let registration = private.registration.as_ref();
+            if registration.executable_path
+                != "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit"
+                || registration.bundle_id != "com.apple.TextEdit"
+            {
+                return Err("first-save process is outside the private TextEdit scope".into());
+            }
+            config.native_target = Some((registration.pid, registration.bundle_id.clone()));
+            config.owned_first_save_bootstrap = Some(private);
+        } else if config.backend == DeviceBackendMode::MacosOwnedFirstSave {
+            return Err("macos-owned-first-save requires Main's private startup bootstrap".into());
+        }
         if config.backend == DeviceBackendMode::HeadlessBrowser
-            && browser_profile != Some(BrowserPageProfile::FixtureBackgroundOption)
+            && !matches!(
+                browser_profile,
+                Some(BrowserPageProfile::FixtureBackgroundOption | BrowserPageProfile::FixtureTextInput)
+            )
         {
             return Err("browser Device backend requires its exact private fixture profile".into());
         }

@@ -7,24 +7,33 @@
 use std::collections::BTreeMap;
 
 use interaction_contracts::desktop::binding::{
-    BindCandidate, BindRequest, BindingContinuityProof, BindingOutcome, BindingProofScope,
-    BindingResult, DeviceContextPoint, DeviceContextWitness, EvidenceRef,
-    derive_background_ax_binding_evidence, derive_binding_evidence,
-    derive_row_selection_binding_evidence, derive_window_root_binding_evidence,
-    instance_fingerprint, normalize_label,
+    BindCandidate, BindRequest, BindingContinuityProof, BindingDerivationEvidence, BindingOutcome,
+    BindingProof, BindingProofScope, BindingResult, DeviceContextPoint, DeviceContextWitness,
+    EvidenceRef, RowPopupBindingScope, derive_background_ax_binding_evidence,
+    derive_binding_evidence, derive_modal_binding_evidence, derive_row_popup_edit_binding_evidence,
+    derive_row_selection_binding_evidence, derive_row_viewport_scroll_binding_evidence,
+    derive_window_root_binding_evidence, instance_fingerprint, normalize_label,
 };
 use interaction_contracts::desktop::error::FailureCode;
 use interaction_contracts::desktop::ids::{BindingRef, ObjectRef, RequestId, SemanticTargetRef};
+use interaction_contracts::desktop::modal::{
+    ModalBindingScope, ModalSourceContext, modal_control_semantic,
+};
+use interaction_contracts::desktop::modal_activation_binding::{
+    ModalParentActivationBindingEvidence, derive_modal_parent_activation_binding_evidence,
+};
 use interaction_contracts::desktop::row::{RowSelectionObservation, RowSelector};
 use interaction_contracts::desktop::source::{
     ObjectIdentityContinuity, Rect, SourceIdentityBoundary, SourceState, StructureSnapshot,
     TargetContext, UiObject,
 };
-use interaction_contracts::desktop::task::{RowTableScope, TargetSpec};
+use interaction_contracts::desktop::task::{
+    AllowedModalScope, RowTableScope, RowTargetSpec, TargetSpec,
+};
 
 use super::read::focused_window_id;
 use super::row::{RowResolutionFailure, resolve_row_target};
-use super::state_core::EnvSnapshot;
+use super::state_core::{EnvSnapshot, EvidenceFreshness};
 
 /// The score gap that lets the reducer bind without asking anyone.
 const DEFAULT_MARGIN_MILLI: u32 = 300;
@@ -303,6 +312,42 @@ pub struct RowBinding {
     pub device_context: Option<DeviceContextWitness>,
 }
 
+/// A single-read, local-census proof for the LIST-03 viewport search action.
+/// It is deliberately separate from `Binding` and `RowBinding`: it permits
+/// only the dedicated vertical-wheel route and never row selection or generic
+/// native input.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowViewportScrollBinding {
+    pub row_semantic_target: SemanticTargetRef,
+    pub scroll_semantic_target: SemanticTargetRef,
+    pub target: RowTargetSpec,
+    pub proof: BindingProof,
+}
+
+/// A fresh, single-read proof for one exact LIST-04 popup stage. This is kept
+/// separate from `Binding` so its RowPopupEditV1 witness can never enter the
+/// generic native-input binding route.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowPopupEditBinding {
+    pub semantic_target: SemanticTargetRef,
+    pub target: RowTargetSpec,
+    pub dynamic_scope: RowPopupBindingScope,
+    pub proof: BindingProof,
+}
+
+/// A current-read MODAL proof kept outside the generic binding registry. The
+/// compact Source context and identity boundary are retained for receipt and
+/// completion correlation; neither contains a live AX handle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModalActionBinding {
+    pub semantic_target: SemanticTargetRef,
+    pub proof: BindingProof,
+    pub source_context: ModalSourceContext,
+    pub identity_boundary: Option<SourceIdentityBoundary>,
+    pub environment_revision: u64,
+    pub layer_revision: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invalidated {
     pub binding: BindingRef,
@@ -392,6 +437,265 @@ impl BindingReducer {
             self.row_bindings.remove(&key);
         }
         result
+    }
+
+    /// Compile one exact Source read into the dedicated LIST-03 row-search
+    /// proof. The frozen row selector and the registered nearest scroll
+    /// container are both required; a complete local census proving the row
+    /// visible is rejected by the contract compiler.
+    pub fn bind_row_viewport_scroll(
+        &mut self,
+        env: &EnvSnapshot,
+        row_target: &TargetSpec,
+        scroll_semantic_target: &SemanticTargetRef,
+        scroll_label: &str,
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> Result<RowViewportScrollBinding, String> {
+        let target = row_target
+            .row
+            .as_ref()
+            .ok_or_else(|| "row viewport scrolling requires the frozen row selector".to_string())?;
+        target.validate()?;
+        let snapshot = &env.snapshot;
+        let search = snapshot
+            .table_scope_search
+            .as_ref()
+            .filter(|search| search.requested_scope == target.table_scope)
+            .ok_or_else(|| {
+                "row viewport scrolling requires the exact frozen table census".to_string()
+            })?;
+        if !matches!(
+            &search.state,
+            interaction_contracts::desktop::table_scope::TableScopeSearchState::Complete
+        ) || search.process_id != snapshot.app.pid
+        {
+            return Err(
+                "row viewport scrolling requires a complete same-process table census".into(),
+            );
+        }
+        let candidate = search.unique_candidate().ok_or_else(|| {
+            "row viewport scrolling requires one exact scoped table candidate".to_string()
+        })?;
+        let nearest =
+            target.table_scope.scroll_path.last().ok_or_else(|| {
+                "the frozen row scope has no nearest scroll container".to_string()
+            })?;
+        if candidate.scroll_path.last().is_none_or(|path| {
+            path.instance_ref != candidate.scroll_container_instance_ref
+                || path.label != scroll_label
+        }) || nearest.label != scroll_label
+            || nearest.role.ax_role() != "AXScrollArea"
+        {
+            return Err(
+                "the current census does not name the registered nearest scroll container".into(),
+            );
+        }
+        let container = snapshot
+            .objects
+            .iter()
+            .find(|object| object.instance_ref == candidate.scroll_container_instance_ref)
+            .ok_or_else(|| {
+                "the registered scroll container is absent from the current Source read".to_string()
+            })?;
+        if container.role != "AXScrollArea"
+            || container.secure
+            || !container.in_view
+            || container.window_id
+                != snapshot
+                    .global_focus
+                    .known_window_for_app(&snapshot.app)
+                    .unwrap_or_default()
+            || container
+                .title
+                .as_deref()
+                .or(container.description.as_deref())
+                != Some(scroll_label)
+        {
+            return Err(
+                "the registered nearest scroll container is not the current active AXScrollArea"
+                    .into(),
+            );
+        }
+        let evidence: BindingDerivationEvidence = derive_row_viewport_scroll_binding_evidence(
+            snapshot,
+            target,
+            &candidate.scroll_container_instance_ref,
+            now_ms,
+            max_age_ms,
+        )?;
+        let binding = BindingRef::new(format!("row-scroll-bind-{}", self.next))
+            .expect("the binding counter produces a valid identifier");
+        self.next = self.next.saturating_add(1);
+        let proof = BindingProof {
+            binding,
+            instance: container.instance_ref.clone(),
+            snapshot_id: snapshot.snapshot_id.clone(),
+            environment_revision: env.revision,
+            layer_revision: env.layer_revision,
+            fingerprint: instance_fingerprint(snapshot, container),
+            display_frame: container.frame,
+            continuity: evidence.continuity,
+            device_context: evidence.device_context,
+            menu_scope: None,
+            focus_scope: None,
+            row_popup_scope: None,
+            modal_scope: None,
+        };
+        if !proof.supports_row_viewport_scroll() {
+            return Err(
+                "the current source does not support the dedicated row viewport scroll".into(),
+            );
+        }
+        Ok(RowViewportScrollBinding {
+            row_semantic_target: row_target.semantic_target.clone(),
+            scroll_semantic_target: scroll_semantic_target.clone(),
+            target: target.clone(),
+            proof,
+        })
+    }
+
+    /// Compile a current LIST-04 opener or choice proof from the complete
+    /// same-read row census and the Source-retained value-only popup context.
+    /// The returned identity is stage-specific and never enters `bindings`.
+    pub fn bind_row_popup_edit(
+        &mut self,
+        env: &EnvSnapshot,
+        semantic_target: &SemanticTargetRef,
+        static_scope: &BindingProofScope,
+        dynamic_scope: &RowPopupBindingScope,
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> Result<RowPopupEditBinding, String> {
+        let BindingProofScope::RowPopupEdit {
+            target,
+            editor_semantic: expected_semantic,
+            ..
+        } = static_scope
+        else {
+            return Err("LIST-04 binding requires the frozen RowPopupEdit scope".into());
+        };
+        static_scope.validate()?;
+        dynamic_scope.validate()?;
+        if semantic_target != expected_semantic
+            || env.snapshot.app.bundle_id != "com.lingxi.computer-user.mvp-fixture"
+        {
+            return Err("LIST-04 binding differs from its fixed editor semantic or app".into());
+        }
+        let evidence = derive_row_popup_edit_binding_evidence(
+            &env.snapshot,
+            static_scope,
+            dynamic_scope,
+            now_ms,
+            max_age_ms,
+        )?;
+        let binding = BindingRef::new(semantic_target.as_str())
+            .map_err(|_| "LIST-04 editor semantic cannot be used as a binding")?;
+        let proof = BindingProof {
+            binding,
+            instance: evidence.instance,
+            snapshot_id: env.snapshot.snapshot_id.clone(),
+            environment_revision: env.revision,
+            layer_revision: env.layer_revision,
+            fingerprint: evidence.fingerprint,
+            display_frame: evidence.display_frame,
+            continuity: evidence.continuity,
+            device_context: evidence.device_context,
+            menu_scope: None,
+            focus_scope: None,
+            row_popup_scope: Some(dynamic_scope.clone()),
+            modal_scope: None,
+        };
+        let stage_matches = match dynamic_scope {
+            RowPopupBindingScope::Opener { .. } => proof.supports_row_popup_edit_open(),
+            RowPopupBindingScope::Item { .. } => proof.supports_row_popup_edit_choice(),
+        };
+        if !stage_matches {
+            return Err("LIST-04 binding proof does not support its dedicated stage".into());
+        }
+        Ok(RowPopupEditBinding {
+            semantic_target: semantic_target.clone(),
+            target: target.clone(),
+            dynamic_scope: dynamic_scope.clone(),
+            proof,
+        })
+    }
+
+    /// Compile a single-use MODAL button or category stage from the current
+    /// typed Source context. It stays outside the generic registry so a
+    /// partial sheet read cannot become an ordinary native binding.
+    pub fn bind_modal_action(
+        &mut self,
+        env: &EnvSnapshot,
+        semantic_target: &SemanticTargetRef,
+        allowed_scope: &AllowedModalScope,
+        dynamic_scope: &ModalBindingScope,
+        pinned_parent_window_id: &str,
+        freshness: EvidenceFreshness,
+    ) -> Result<ModalActionBinding, String> {
+        allowed_scope.validate()?;
+        dynamic_scope.validate()?;
+        let semantic = modal_control_semantic(allowed_scope)?;
+        if semantic_target.as_str() != semantic
+            || env.snapshot.app.bundle_id
+                != interaction_contracts::desktop::modal::MODAL_FIXTURE_BUNDLE_ID
+        {
+            return Err("MODAL binding differs from its fixed control semantic or app".into());
+        }
+        let expected_scope = BindingProofScope::ModalV1 {
+            allowed_scope: allowed_scope.clone(),
+        };
+        expected_scope.validate()?;
+        let evidence = derive_modal_binding_evidence(
+            &env.snapshot,
+            allowed_scope,
+            dynamic_scope,
+            pinned_parent_window_id,
+            freshness.now_ms,
+            freshness.max_age_ms,
+        )?;
+        if evidence.continuity.scope != expected_scope || evidence.modal_scope != *dynamic_scope {
+            return Err("MODAL binding evidence changed its frozen scope or stage".into());
+        }
+        let binding = BindingRef::new(semantic)
+            .map_err(|_| "MODAL semantic cannot be used as its proof binding")?;
+        let proof = BindingProof {
+            binding,
+            instance: evidence.instance,
+            snapshot_id: env.snapshot.snapshot_id.clone(),
+            environment_revision: env.revision,
+            layer_revision: env.layer_revision,
+            fingerprint: evidence.fingerprint,
+            display_frame: evidence.display_frame,
+            continuity: evidence.continuity,
+            device_context: evidence.device_context,
+            menu_scope: None,
+            focus_scope: None,
+            row_popup_scope: None,
+            modal_scope: Some(evidence.modal_scope),
+        };
+        let stage_supported = match dynamic_scope {
+            ModalBindingScope::Button => proof.supports_modal_button(),
+            ModalBindingScope::CategoryOpener { .. } => proof.supports_modal_category_open(),
+            ModalBindingScope::CategoryChoice { .. } => proof.supports_modal_category_choice(),
+        };
+        if !stage_supported || proof.validate().is_err() {
+            return Err("MODAL binding proof does not support its exact current stage".into());
+        }
+        let source_context = env
+            .snapshot
+            .modal_context
+            .as_ref()
+            .ok_or("MODAL binding has no current Source context")?;
+        source_context.validate_against_snapshot(&env.snapshot)?;
+        Ok(ModalActionBinding {
+            semantic_target: semantic_target.clone(),
+            proof,
+            source_context: source_context.clone(),
+            identity_boundary: env.snapshot.identity_boundary.clone(),
+            environment_revision: env.revision,
+            layer_revision: env.layer_revision,
+        })
     }
 
     fn bind_row_current(
@@ -1166,6 +1470,67 @@ impl BindingReducer {
         self.current(&target).cloned()
     }
 
+    /// Bind the exact configured parent of an inactive frozen MODAL target.
+    /// This remains a WindowActivation binding, but its only accepted Source
+    /// proof is the dedicated partial parent/sheet certificate. It never
+    /// falls back to generic complete-tree or focus binding.
+    pub fn bind_modal_parent_activation(
+        &mut self,
+        env: &EnvSnapshot,
+        allowed_scope: &AllowedModalScope,
+        trusted_parent_window_id: &str,
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> Result<Binding, String> {
+        let target = SemanticTargetRef::new("native-window")
+            .map_err(|_| "MODAL parent activation semantic is invalid")?;
+        // A failed scoped rebind cannot leave an earlier window proof available
+        // under the same semantic target.
+        self.bindings.remove(target.as_str());
+        self.row_bindings.remove(target.as_str());
+
+        if env.snapshot.app.bundle_id
+            != interaction_contracts::desktop::modal::MODAL_FIXTURE_BUNDLE_ID
+            || env.snapshot.observer_coverage.state == SourceState::Unavailable
+        {
+            return Err("MODAL parent activation requires the fixed healthy fixture Source".into());
+        }
+        let evidence: ModalParentActivationBindingEvidence =
+            derive_modal_parent_activation_binding_evidence(
+                &env.snapshot,
+                allowed_scope,
+                trusted_parent_window_id,
+                now_ms,
+                max_age_ms.min(2_000),
+            )?;
+        let binding_ref = BindingRef::new(format!("modal-window-activation-{}", self.next))
+            .map_err(|_| "MODAL parent activation binding id is invalid")?;
+        let proof = evidence.to_binding_proof(
+            binding_ref.clone(),
+            env.revision,
+            env.layer_revision,
+        )?;
+        self.next = self.next.saturating_add(1);
+        let binding = Binding {
+            binding_ref: proof.binding.clone(),
+            semantic_target: target.clone(),
+            instance: proof.instance.clone(),
+            fingerprint_digest: proof.fingerprint.digest(),
+            layer_revision: env.layer_revision,
+            env_revision: env.revision,
+            snapshot_id: proof.snapshot_id.clone(),
+            observed_ms: env.snapshot.observed_ms,
+            page: None,
+            rule: "window_activation".into(),
+            continuity: proof.continuity,
+            device_context: proof.device_context,
+            identity_boundary: env.snapshot.identity_boundary.clone(),
+        };
+        self.bindings
+            .insert(target.as_str().to_owned(), binding.clone());
+        Ok(binding)
+    }
+
     pub fn invalidate_target_inputs(&mut self) {
         self.bindings
             .retain(|_, binding| binding.rule == "window_activation");
@@ -1205,7 +1570,43 @@ impl BindingReducer {
                     &binding.continuity.scope,
                     BindingProofScope::WindowRoot { .. }
                 );
-                if (!is_window_root_scope && !env.snapshot.complete)
+                let modal_activation_valid = match &binding.continuity.scope {
+                    BindingProofScope::ModalParentActivationV1 {
+                        allowed_scope,
+                        parent_window_id,
+                    } => derive_modal_parent_activation_binding_evidence(
+                        &env.snapshot,
+                        allowed_scope,
+                        parent_window_id,
+                        env.snapshot.observed_ms.saturating_add(1),
+                        2_000,
+                    )
+                    .is_ok_and(|evidence| {
+                        let expected_scope = BindingProofScope::ModalParentActivationV1 {
+                            allowed_scope: allowed_scope.clone(),
+                            parent_window_id: parent_window_id.clone(),
+                        };
+                        let expected_context = DeviceContextWitness::ModalParentActivationV1 {
+                            context: Box::new(evidence.device_context.clone()),
+                        };
+                        env.snapshot.snapshot_id == binding.snapshot_id
+                            && env.snapshot.observed_ms == binding.observed_ms
+                            && evidence.instance == binding.instance
+                            && evidence.fingerprint.digest() == binding.fingerprint_digest
+                            && evidence.source_sequence == binding.continuity.source_sequence
+                            && evidence.context_digest == binding.continuity.context_digest
+                            && binding.continuity.scope == expected_scope
+                            && binding.device_context == expected_context
+                            && binding.device_context.supports_window_activation()
+                    }),
+                    _ => false,
+                };
+                let is_modal_parent_scope = matches!(
+                    &binding.continuity.scope,
+                    BindingProofScope::ModalParentActivationV1 { .. }
+                );
+                if (!is_window_root_scope && !is_modal_parent_scope && !env.snapshot.complete)
+                    || (is_modal_parent_scope && (env.snapshot.complete || !modal_activation_valid))
                     || env.snapshot.menu_context.is_some()
                     || !env.snapshot.objects.iter().any(|o| {
                         o.instance_ref == binding.instance
@@ -1245,8 +1646,14 @@ impl BindingReducer {
                     .objects
                     .iter()
                     .find(|object| object.instance_ref == binding.instance)
-                    .and_then(
-                        |object| match (&binding.rule[..], &binding.continuity.scope) {
+                    .and_then(|object| {
+                        if matches!(
+                            &binding.continuity.scope,
+                            BindingProofScope::ModalParentActivationV1 { .. }
+                        ) {
+                            return None;
+                        }
+                        match (&binding.rule[..], &binding.continuity.scope) {
                             (
                                 "window_activation",
                                 BindingProofScope::WindowRoot { table_scope },
@@ -1266,8 +1673,8 @@ impl BindingReducer {
                             )
                             .ok(),
                             _ => None,
-                        },
-                    )
+                        }
+                    })
             } else {
                 None
             };

@@ -16,7 +16,13 @@ import {
 import { fixtureTaskIds, summarizeBusinessResults, textEditTaskIds } from './business-results.mjs';
 import { assignTaskVariants, canonicalSha256, projectTaskRequestForModel, sha256 } from './task-profiles.mjs';
 import {
+  canonicalModelDescriptorSha256,
+  modelRevisionUnpinned,
+  validateModelDescriptor,
+} from './model-descriptor.mjs';
+import {
   deriveRunEvidenceValidity, hasAcceptedModelAttribution, summarizeModelAttribution, toBusinessResultRun, validateDriverReceipt, validateEvaluatorResult,
+  modelCallEvidenceMatchesDescriptor,
 } from './business-run-receipt.mjs';
 
 const FORMAT_VERSION = 1;
@@ -34,7 +40,7 @@ const BASE_ENV_KEYS = ['HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'LOGNAME', 'PATH', 
 const TRUTH_ENV_NAME = /(?:TRUTH|EVALUATOR|ORACLE)/i;
 const RESERVED_DRIVER_ARGUMENT = /(?:evaluator-truth|truth-file|oracle-file|task-requests\.json|task-profile-freeze\.json|evaluator\.json)/i;
 const DRIVER_RESERVED_OPTION = /^--(?:suite|task-id|seed|request|launcher-reset-file|output-dir|receipt)(?:=|$)/i;
-const EVALUATOR_RESERVED_OPTION = /^--(?:suite|task-id|seed|truth-file|driver-receipt-file|evaluation-input-file|run-directory|driver-phase-complete-file|result-file)(?:=|$)/i;
+const EVALUATOR_RESERVED_OPTION = /^--(?:suite|task-id|seed|truth-file|driver-receipt-file|evaluation-input-file|run-directory|driver-phase-complete-file|result-file|document-output-directory)(?:=|$)/i;
 
 class SuiteError extends Error {
   constructor(code, message = code) {
@@ -192,11 +198,14 @@ function validateEnvironment(environment) {
     for (const [key, value] of Object.entries(record)) assert.ok(typeof value === 'string' && value.trim(), `${label}.${key} is missing`);
   }
   exactKeys(environment.knowledge, ['release', 'task_workflows_included'], 'knowledge release');
-  assert.ok(typeof environment.knowledge.release === 'string' && environment.knowledge.release.trim(), 'knowledge release is missing');
+  if (environment.knowledge.release === null) {
+    assert.ok(HASH.test(environment.artifact_hashes?.knowledge ?? ''),
+      'an absent knowledge release requires a hash of its cold-start evidence asset');
+  } else {
+    assert.ok(typeof environment.knowledge.release === 'string' && environment.knowledge.release.trim(), 'knowledge release is missing');
+  }
   assert.equal(environment.knowledge.task_workflows_included, false, 'cold-start release includes task workflows');
-  exactKeys(environment.model, ['name', 'version'], 'model release');
-  assert.ok(typeof environment.model.name === 'string' && environment.model.name.trim()
-    && typeof environment.model.version === 'string' && environment.model.version.trim(), 'model release is incomplete');
+  const model = validateModelDescriptor(environment.model);
   for (const key of ['graph', 'preprocess', 'program']) {
     exactKeys(environment[key], ['release'], `${key} release`);
     assert.ok(typeof environment[key].release === 'string' && environment[key].release.trim(), `${key} release is missing`);
@@ -208,14 +217,20 @@ function validateEnvironment(environment) {
     && assetNames.every(name => /^[a-z][a-z0-9_-]{0,63}$/.test(name)), 'artifact hash names are invalid');
   for (const name of requiredAssets) assert.ok(HASH.test(environment.artifact_hashes[name] ?? ''), `frozen ${name} hash is invalid`);
   for (const value of Object.values(environment.artifact_hashes)) assert.ok(HASH.test(value), 'frozen artifact hash is invalid');
+  if (model.descriptor_version === 2) {
+    assert.equal(environment.artifact_hashes.model, canonicalModelDescriptorSha256(model),
+      'frozen remote model descriptor hash differs from its artifact hash');
+  }
   rejectPlaceholderStrings(environment);
 }
 
 function validateFreeze(freeze, requestBytes, truthHash) {
-  exactKeys(freeze, [
+  const freezeKeys = [
     'format_version', 'task_profile_version', 'plan_only', 'execution_started', 'business_results', 'environment',
     'environment_sha256', 'denominators', 'export_hashes', 'freeze_content_sha256',
-  ], 'task-profile freeze');
+  ];
+  const hasRevisionFlag = Object.hasOwn(freeze, 'model_revision_unpinned');
+  exactKeys(freeze, hasRevisionFlag ? [...freezeKeys, 'model_revision_unpinned'] : freezeKeys, 'task-profile freeze');
   assert.equal(freeze.format_version, FORMAT_VERSION, 'freeze version is invalid');
   assert.equal(freeze.task_profile_version, 1, 'task profile version is invalid');
   assert.equal(freeze.plan_only, true, 'source freeze must be a pre-run plan');
@@ -226,6 +241,12 @@ function validateFreeze(freeze, requestBytes, truthHash) {
     fixture_tasks: 20, fixture_seeds_per_task: 5, fixture_runs: 100, textedit_runs: 20, total_records: 120,
   }, 'freeze must contain the exact §26.7 denominator');
   validateEnvironment(freeze.environment);
+  const revisionUnpinned = modelRevisionUnpinned(freeze.environment.model);
+  if (hasRevisionFlag) {
+    assert.equal(freeze.model_revision_unpinned, revisionUnpinned, 'model revision flag differs from the frozen descriptor');
+  } else {
+    assert.equal(revisionUnpinned, null, 'remote model freeze must record whether its revision is unpinned');
+  }
   assert.equal(canonicalSha256(freeze.environment), freeze.environment_sha256, 'frozen environment hash mismatch');
   exactKeys(freeze.export_hashes, ['online_requests_sha256', 'evaluator_truth_sha256'], 'freeze export hashes');
   assert.equal(sha256(requestBytes), freeze.export_hashes.online_requests_sha256, 'request export hash differs from freeze');
@@ -249,7 +270,15 @@ function validateRequestExport(requests, environment) {
     assert.ok(expectedByKey.has(key), `request record is outside the frozen denominator: ${key}`);
     assert.ok(!records.has(key), `duplicate request identity: ${key}`);
     const goal = projectTaskRequestForModel(record);
-    assert.deepEqual(Object.keys(goal).sort(), ['allowed_scope', 'objective'], `model projection for ${key} has extra fields`);
+    const rowTask = identity.suite === 'fixture'
+      && (identity.task_id === 'LIST-01' || identity.task_id === 'LIST-02' || identity.task_id === 'LIST-03');
+    const rowEditTask = identity.suite === 'fixture' && identity.task_id === 'LIST-04';
+    const modalTask = identity.suite === 'fixture' && /^MODAL-0[1-3]$/.test(identity.task_id);
+    assert.deepEqual(Object.keys(goal).sort(), rowTask
+      ? ['allowed_row_scope', 'objective']
+      : rowEditTask ? ['allowed_row_edit_scope', 'objective']
+        : modalTask ? ['allowed_modal_scope', 'objective'] : ['allowed_scope', 'objective'],
+    `model projection for ${key} has extra fields`);
     const initialState = record.task_request.initial_state;
     assert.ok(plainRecord(initialState), `initial state is missing for ${key}`);
     assertNoPrivateTruthKeys(initialState, `initial state for ${key}`);
@@ -257,10 +286,39 @@ function validateRequestExport(requests, environment) {
     if (identity.suite === 'fixture') {
       assert.deepEqual(initialState.application, expectedApplication, `fixture app differs for ${key}`);
       validateVariant(initialState.variant, assignTaskVariants(fixtureTaskIds.indexOf(identity.task_id), identity.seed), `fixture variant for ${key}`);
-      exactKeys(goal.allowed_scope, ['application', 'targets', 'no_unrelated_controls'], `fixture scope for ${key}`);
-      assert.equal(goal.allowed_scope.application, expectedApplication.name, `fixture scope app differs for ${key}`);
-      assert.equal(goal.allowed_scope.no_unrelated_controls, true, `fixture scope permits unrelated controls for ${key}`);
-      assert.ok(Array.isArray(goal.allowed_scope.targets) && goal.allowed_scope.targets.length === 1, `fixture scope must have one target for ${key}`);
+      if (rowTask) {
+        exactKeys(goal.allowed_row_scope, ['application', 'no_unrelated_rows', 'target'], `fixture row scope for ${key}`);
+        assert.equal(goal.allowed_row_scope.application, expectedApplication.name, `fixture row app differs for ${key}`);
+        assert.equal(goal.allowed_row_scope.no_unrelated_rows, true, `fixture row scope permits unrelated rows for ${key}`);
+        exactKeys(goal.allowed_row_scope.target, ['conditions', 'table_scope'], `fixture row target for ${key}`);
+        exactKeys(goal.allowed_row_scope.target.table_scope, ['column_headers', 'scroll_path'], `fixture row table scope for ${key}`);
+        assert.ok(Array.isArray(goal.allowed_row_scope.target.conditions) && goal.allowed_row_scope.target.conditions.length > 0,
+          `fixture row scope must have at least one condition for ${key}`);
+      } else if (rowEditTask) {
+        exactKeys(goal.allowed_row_edit_scope, [
+          'application', 'target', 'editor', 'desired', 'no_unrelated_rows', 'no_unrelated_controls',
+        ], `fixture row-edit scope for ${key}`);
+        assert.equal(goal.allowed_row_edit_scope.application, expectedApplication.name, `fixture row-edit app differs for ${key}`);
+        assert.equal(goal.allowed_row_edit_scope.no_unrelated_rows, true, `fixture row-edit scope permits other rows for ${key}`);
+        assert.equal(goal.allowed_row_edit_scope.no_unrelated_controls, true, `fixture row-edit scope permits other controls for ${key}`);
+        exactKeys(goal.allowed_row_edit_scope.target, ['conditions', 'table_scope'], `fixture row-edit target for ${key}`);
+      } else if (modalTask) {
+        const scope = goal.allowed_modal_scope;
+        assert.ok(plainRecord(scope), `fixture modal scope is missing for ${key}`);
+        assert.equal(scope.application, expectedApplication.name, `fixture modal application differs for ${key}`);
+        assert.equal(scope.no_unrelated_controls, true, `fixture modal scope permits unrelated controls for ${key}`);
+        assert.ok(['dismiss_notice', 'set_reminder_category', 'keep_preferences'].includes(scope.kind),
+          `fixture modal action is not typed for ${key}`);
+        assert.equal(typeof scope.modal, 'string', `fixture modal label is missing for ${key}`);
+        assert.equal(typeof scope.control, 'string', `fixture modal action/control is missing for ${key}`);
+        if (scope.kind === 'set_reminder_category') assert.equal(typeof scope.desired, 'string',
+          `fixture modal desired choice is missing for ${key}`);
+      } else {
+        exactKeys(goal.allowed_scope, ['application', 'targets', 'no_unrelated_controls'], `fixture scope for ${key}`);
+        assert.equal(goal.allowed_scope.application, expectedApplication.name, `fixture scope app differs for ${key}`);
+        assert.equal(goal.allowed_scope.no_unrelated_controls, true, `fixture scope permits unrelated controls for ${key}`);
+        assert.ok(Array.isArray(goal.allowed_scope.targets) && goal.allowed_scope.targets.length === 1, `fixture scope must have one target for ${key}`);
+      }
     } else {
       assert.deepEqual(initialState.application, expectedApplication, `TextEdit app differs for ${key}`);
       validateVariant(initialState.variant, null, `TextEdit variant for ${key}`);
@@ -678,7 +736,7 @@ function noTruthArgs(args, truthFile) {
   }
 }
 
-function makeStandardArgs(kind, identity, inputPaths, runDirectory, receiptPath, phaseCompletePath) {
+function makeStandardArgs(kind, identity, inputPaths, runDirectory, receiptPath, phaseCompletePath, documentOutputDirectory = null) {
   if (kind === 'driver') return [
     '--suite', identity.suite,
     '--task-id', identity.task_id,
@@ -688,7 +746,7 @@ function makeStandardArgs(kind, identity, inputPaths, runDirectory, receiptPath,
     '--output-dir', runDirectory,
     '--receipt', receiptPath,
   ];
-  return [
+  const args = [
     '--suite', identity.suite,
     '--task-id', identity.task_id,
     '--seed', String(identity.seed),
@@ -699,9 +757,16 @@ function makeStandardArgs(kind, identity, inputPaths, runDirectory, receiptPath,
     '--driver-phase-complete-file', phaseCompletePath,
     '--result-file', inputPaths.resultPath,
   ];
+  if (identity.suite === 'textedit') {
+    assertAbsolutePath(documentOutputDirectory, 'TextEdit document output directory');
+    args.push('--document-output-directory', documentOutputDirectory);
+  } else {
+    assert.equal(documentOutputDirectory, null, 'fixture evaluator cannot receive a TextEdit output directory');
+  }
+  return args;
 }
 
-async function executeDriverEntry({ entry, rootDirectory, driver, driverArgs, driverEnv, driverCommandClosure, timeoutMs, graceMs, killWaitMs, runsDirectory }) {
+async function executeDriverEntry({ entry, rootDirectory, driver, driverArgs, driverEnv, driverCommandClosure, timeoutMs, graceMs, killWaitMs, runsDirectory, modelDescriptor }) {
   const runDirectory = resolve(runsDirectory, safeRunName(entry.identity));
   makePrivateDirectory(runDirectory);
   const inputPaths = writeDriverInputs(runDirectory, entry);
@@ -771,7 +836,10 @@ async function executeDriverEntry({ entry, rootDirectory, driver, driverArgs, dr
       const accepted = readDriverReceipt(receiptPath, entry.identity, runDirectory);
       record.receipt = accepted.receipt;
       record.evidence_files_verified = accepted.evidenceFilesVerified;
-      if (result.code !== 0) {
+      if (!modelCallEvidenceMatchesDescriptor(accepted.receipt, modelDescriptor)) {
+        record.failure_code = 'MODEL_CALL_PROFILE_MISMATCH';
+        record.business_run = fallbackBusinessRun(entry.identity, 'validated Host call rows differ from the frozen remote model profile', { started: true });
+      } else if (result.code !== 0) {
         record.failure_code = 'DRIVER_NONZERO_EXIT';
         record.business_run = fallbackBusinessRun(entry.identity, 'driver_nonzero_exit', { started: true });
       } else {
@@ -802,7 +870,7 @@ async function executeDriverEntry({ entry, rootDirectory, driver, driverArgs, dr
   return record;
 }
 
-async function evaluateDriverEntry({ entry, record, truthRecords, evaluator, evaluatorArgs, evaluatorEnv, evaluatorCommandClosure, timeoutMs, graceMs, killWaitMs, evaluationDirectory, phaseCompletePath, scope }) {
+async function evaluateDriverEntry({ entry, record, truthRecords, evaluator, evaluatorArgs, evaluatorEnv, evaluatorCommandClosure, timeoutMs, graceMs, killWaitMs, evaluationDirectory, phaseCompletePath, scope, modelDescriptor, modelRevisionUnpinned }) {
   if (record.failure_code || !record.receipt || !record.receipt.admission.accepted || !record.evidence_files_verified) {
     record.evaluator = { status: 'not_run', verdict: 'unknown', evidence_validity: 'unknown', failure_code: record.failure_code ?? 'NO_ACCEPTED_EVIDENCE' };
     record.business_run = toBusinessResultRun({ receipt: record.receipt, evaluatorResult: null, identity: entry.identity,
@@ -831,6 +899,16 @@ async function evaluateDriverEntry({ entry, record, truthRecords, evaluator, eva
     driver_receipt_file: record.receipt_path,
     evidence_refs: record.receipt.evidence_refs,
     evidence_files_verified: record.evidence_files_verified,
+    model_baseline: {
+      descriptor: modelDescriptor,
+      model_revision_unpinned: modelRevisionUnpinned,
+    },
+    model_call_evidence: {
+      calls: record.receipt.model_call_attribution.calls.map(call => ({
+        scope: call.scope, provider: call.provider, model: call.model, outcome: call.outcome,
+      })),
+      actual_network_requests: record.receipt.model_call_attribution.actual_network_requests,
+    },
   };
   writeJsonExclusive(evaluatorInputPath, evaluatorInput);
   const args = [
@@ -841,7 +919,8 @@ async function evaluateDriverEntry({ entry, record, truthRecords, evaluator, eva
       evaluationInputPath: evaluatorInputPath,
       runDirectory: record.run_directory,
       resultPath,
-    }, record.run_directory, record.receipt_path, phaseCompletePath),
+    }, record.run_directory, record.receipt_path, phaseCompletePath,
+    entry.identity.suite === 'textedit' ? entry.goal.allowed_scope.output_directory : null),
   ];
   const processResult = await runChild({
     executable: evaluator.path,
@@ -1046,6 +1125,8 @@ export async function runBusinessSuite(options) {
   noTruthArgs(driverArgs, options.truthFile);
   validateExtraArgs(driverArgs, 'driverArgs', [DRIVER_RESERVED_OPTION, /--(?:truth|evaluator|oracle|requests-file|freeze-file)(?:=|$)/i]);
   validateExtraArgs(evaluatorArgs, 'evaluatorArgs', [EVALUATOR_RESERVED_OPTION, /--(?:requests-file|freeze-file)(?:=|$)/i]);
+  const modelDescriptor = validateModelDescriptor(validated.freeze.environment.model);
+  const revisionUnpinned = modelRevisionUnpinned(modelDescriptor);
   const frozenProductDecisionProgramSha256 = validated.freeze.environment.artifact_hashes.program;
   const driverCommandClosure = validateCommandArtifactClosure({
     manifestFile: options.driverCommandManifest,
@@ -1078,6 +1159,8 @@ export async function runBusinessSuite(options) {
     started_at: new Date().toISOString(),
     source_freeze_content_sha256: validated.freeze.freeze_content_sha256,
     source_environment_sha256: validated.freeze.environment_sha256,
+    model_descriptor: modelDescriptor,
+    model_revision_unpinned: revisionUnpinned,
     source_request_sha256: validated.request_sha256,
     source_truth_sha256: validated.truth_sha256,
     denominator: { fixture_runs: 100, textedit_runs: 20, total_records: 120 },
@@ -1121,6 +1204,7 @@ export async function runBusinessSuite(options) {
     const entry = validated.records.get(identityKey(identity));
     const record = await executeDriverEntry({
       entry, rootDirectory: options.outDirectory, driver, driverArgs, driverEnv, driverCommandClosure, timeoutMs, graceMs, killWaitMs, runsDirectory,
+      modelDescriptor,
     });
     driverRecords.push(record);
     const cleanupReportedClean = driverSelfReportedCleanupClean(record);
@@ -1136,6 +1220,10 @@ export async function runBusinessSuite(options) {
     }
     if (record.driver_process.owned_resource_probe?.status !== 'passed') {
       suiteStoppedReason = 'driver process-group or private temp cleanup probe failed or is unknown';
+      break;
+    }
+    if (record.failure_code === 'MODEL_CALL_PROFILE_MISMATCH') {
+      suiteStoppedReason = 'validated Host model-call rows differ from the frozen remote provider profile or model ID';
       break;
     }
     if (record.driver_process.timed_out || !record.receipt || !cleanupReportedClean) {
@@ -1221,6 +1309,8 @@ export async function runBusinessSuite(options) {
       await evaluateDriverEntry({
         entry, record, truthRecords, evaluator, evaluatorArgs, evaluatorEnv, timeoutMs, graceMs, killWaitMs,
         evaluatorCommandClosure, evaluationDirectory, phaseCompletePath, scope,
+        modelDescriptor,
+        modelRevisionUnpinned: revisionUnpinned,
       });
       if (['EVALUATOR_COMMAND_ARTIFACT_SET_CHANGED', 'EVALUATOR_OWNED_RESOURCE_CLEANUP_PROBE_NOT_PASSED'].includes(record.evaluator?.failure_code)) {
         evaluatorPhaseStoppedReason = record.evaluator.failure_code === 'EVALUATOR_COMMAND_ARTIFACT_SET_CHANGED'
@@ -1293,6 +1383,20 @@ export async function runBusinessSuite(options) {
     business_gate_eligible: scope === 'm5-full',
     business_gate_passed: businessGatePassed,
     denominator: { fixture_runs: 100, textedit_runs: 20, total_records: 120 },
+    model_provenance: {
+      descriptor: modelDescriptor,
+      model_revision_unpinned: revisionUnpinned,
+      call_model_evidence: driverRecords.map(record => ({
+        identity: record.identity,
+        source: record.receipt ? 'validated_host_receipt' : 'no_validated_receipt',
+        model_calls: record.receipt
+          ? record.receipt.model_call_attribution.calls.map(call => ({
+            scope: call.scope, provider: call.provider, model: call.model, outcome: call.outcome,
+          }))
+          : null,
+        actual_network_requests: record.receipt?.model_call_attribution.actual_network_requests ?? null,
+      })),
+    },
     planned_identity_count: validated.expected.length,
     selected_identity_count: selected.length,
     executed_driver_count: driverRecords.length,

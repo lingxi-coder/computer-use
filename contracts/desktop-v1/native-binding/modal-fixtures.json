@@ -1,0 +1,2250 @@
+[
+  {
+    "deadline_ms": null,
+    "profile": {
+      "locale": "en",
+      "seed": 2,
+      "task_id": "MODAL-01"
+    },
+    "proof": {
+      "binding": "modal-session-notice-continue-en",
+      "continuity": {
+        "context_digest": "bc1:1733210a39a9be6d833d1b6149753d5120ca05506a56eb20f6afc510b2a3179f",
+        "kind": "read_scoped",
+        "scope": {
+          "allowed_scope": {
+            "application": "Interaction Fixture",
+            "background": "unchanged",
+            "control": "Continue",
+            "kind": "dismiss_notice",
+            "modal": "Session notice",
+            "no_unrelated_controls": true
+          },
+          "kind": "modal_v1"
+        },
+        "source_sequence": 10
+      },
+      "device_context": {
+        "context": {
+          "app": {
+            "bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "pid": 42
+          },
+          "controls": [
+            {
+              "actions": [
+                "press"
+              ],
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  250,
+                  260,
+                  220,
+                  32
+                ],
+                "group": null,
+                "label": "continue",
+                "role": "AXButton",
+                "sibling_index": 0,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 32.0,
+                "width": 220.0,
+                "x": 250.0,
+                "y": 260.0
+              },
+              "in_view": true,
+              "secure": false,
+              "value": null
+            }
+          ],
+          "controls_complete": true,
+          "focused_window_id": "window-102",
+          "parent": {
+            "frame": {
+              "height": 700.0,
+              "width": 1000.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "kind": "window",
+            "modal": false,
+            "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "title": null,
+            "window_id": "window-101"
+          },
+          "sheet": {
+            "ax_modal": "absent",
+            "focused": true,
+            "parent_window_id": "window-101",
+            "window": {
+              "frame": {
+                "height": 300.0,
+                "width": 500.0,
+                "x": 100.0,
+                "y": 120.0
+              },
+              "kind": "sheet",
+              "modal": true,
+              "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+              "title": "session notice",
+              "window_id": "window-102"
+            }
+          },
+          "stage": {
+            "kind": "button",
+            "target": {
+              "ancestor_roles": [
+                "AXWindow",
+                "AXSheet"
+              ],
+              "app": "com.lingxi.computer-user.mvp-fixture",
+              "app_pid": 42,
+              "frame": [
+                250,
+                260,
+                220,
+                32
+              ],
+              "group": null,
+              "label": "continue",
+              "role": "AXButton",
+              "sibling_index": 0,
+              "subrole": null,
+              "window_id": "window-102"
+            }
+          },
+          "verified_observed_ms": 100,
+          "verified_source_sequence": 10
+        },
+        "scope": "modal_sheet_v1"
+      },
+      "display_frame": {
+        "height": 32.0,
+        "width": 220.0,
+        "x": 250.0,
+        "y": 260.0
+      },
+      "environment_revision": 1,
+      "fingerprint": {
+        "ancestor_roles": [
+          "AXWindow",
+          "AXSheet"
+        ],
+        "app": "com.lingxi.computer-user.mvp-fixture",
+        "app_pid": 42,
+        "frame": [
+          250,
+          260,
+          220,
+          32
+        ],
+        "group": null,
+        "label": "continue",
+        "role": "AXButton",
+        "scroll_container": null,
+        "sibling_index": 0,
+        "subrole": null,
+        "window_id": "window-102"
+      },
+      "focus_scope": null,
+      "instance": "control-ref",
+      "layer_revision": 1,
+      "menu_scope": null,
+      "modal_scope": {
+        "kind": "button"
+      },
+      "snapshot_id": "modal-snapshot-1"
+    },
+    "purpose": "modal_button",
+    "source_observed_ms": 100,
+    "source_sequence": 10,
+    "stage": "button",
+    "target_ref": "modal-session-notice-continue-en"
+  },
+  {
+    "deadline_ms": null,
+    "profile": {
+      "locale": "zh",
+      "seed": 1,
+      "task_id": "MODAL-01"
+    },
+    "proof": {
+      "binding": "modal-session-notice-continue-zh",
+      "continuity": {
+        "context_digest": "bc1:265b8f3a4e5c7b55487bf7a98ddb9356f81af59a2989f20be7a44e1ae63ae909",
+        "kind": "read_scoped",
+        "scope": {
+          "allowed_scope": {
+            "application": "Interaction Fixture",
+            "background": "unchanged",
+            "control": "继续",
+            "kind": "dismiss_notice",
+            "modal": "会话提示",
+            "no_unrelated_controls": true
+          },
+          "kind": "modal_v1"
+        },
+        "source_sequence": 10
+      },
+      "device_context": {
+        "context": {
+          "app": {
+            "bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "pid": 42
+          },
+          "controls": [
+            {
+              "actions": [
+                "press"
+              ],
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  250,
+                  260,
+                  220,
+                  32
+                ],
+                "group": null,
+                "label": "继续",
+                "role": "AXButton",
+                "sibling_index": 0,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 32.0,
+                "width": 220.0,
+                "x": 250.0,
+                "y": 260.0
+              },
+              "in_view": true,
+              "secure": false,
+              "value": null
+            }
+          ],
+          "controls_complete": true,
+          "focused_window_id": "window-102",
+          "parent": {
+            "frame": {
+              "height": 700.0,
+              "width": 1000.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "kind": "window",
+            "modal": false,
+            "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "title": null,
+            "window_id": "window-101"
+          },
+          "sheet": {
+            "ax_modal": "absent",
+            "focused": true,
+            "parent_window_id": "window-101",
+            "window": {
+              "frame": {
+                "height": 300.0,
+                "width": 500.0,
+                "x": 100.0,
+                "y": 120.0
+              },
+              "kind": "sheet",
+              "modal": true,
+              "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+              "title": "会话提示",
+              "window_id": "window-102"
+            }
+          },
+          "stage": {
+            "kind": "button",
+            "target": {
+              "ancestor_roles": [
+                "AXWindow",
+                "AXSheet"
+              ],
+              "app": "com.lingxi.computer-user.mvp-fixture",
+              "app_pid": 42,
+              "frame": [
+                250,
+                260,
+                220,
+                32
+              ],
+              "group": null,
+              "label": "继续",
+              "role": "AXButton",
+              "sibling_index": 0,
+              "subrole": null,
+              "window_id": "window-102"
+            }
+          },
+          "verified_observed_ms": 100,
+          "verified_source_sequence": 10
+        },
+        "scope": "modal_sheet_v1"
+      },
+      "display_frame": {
+        "height": 32.0,
+        "width": 220.0,
+        "x": 250.0,
+        "y": 260.0
+      },
+      "environment_revision": 1,
+      "fingerprint": {
+        "ancestor_roles": [
+          "AXWindow",
+          "AXSheet"
+        ],
+        "app": "com.lingxi.computer-user.mvp-fixture",
+        "app_pid": 42,
+        "frame": [
+          250,
+          260,
+          220,
+          32
+        ],
+        "group": null,
+        "label": "继续",
+        "role": "AXButton",
+        "scroll_container": null,
+        "sibling_index": 0,
+        "subrole": null,
+        "window_id": "window-102"
+      },
+      "focus_scope": null,
+      "instance": "control-ref",
+      "layer_revision": 1,
+      "menu_scope": null,
+      "modal_scope": {
+        "kind": "button"
+      },
+      "snapshot_id": "modal-snapshot-1"
+    },
+    "purpose": "modal_button",
+    "source_observed_ms": 100,
+    "source_sequence": 10,
+    "stage": "button",
+    "target_ref": "modal-session-notice-continue-zh"
+  },
+  {
+    "deadline_ms": 2000,
+    "profile": {
+      "locale": "en",
+      "seed": 1,
+      "task_id": "MODAL-02"
+    },
+    "proof": {
+      "binding": "modal-reminder-category-en",
+      "continuity": {
+        "context_digest": "bc1:0fdfce56e6bda219adfedde1f5c2c8ca0a87cd0dec87597df079cf5cd4586788",
+        "kind": "read_scoped",
+        "scope": {
+          "allowed_scope": {
+            "application": "Interaction Fixture",
+            "control": "Reminder category",
+            "desired": "Personal",
+            "kind": "set_reminder_category",
+            "modal": "Create reminder",
+            "no_unrelated_controls": true
+          },
+          "kind": "modal_v1"
+        },
+        "source_sequence": 10
+      },
+      "device_context": {
+        "context": {
+          "app": {
+            "bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "pid": 42
+          },
+          "controls": [
+            {
+              "actions": [
+                "show_menu"
+              ],
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  250,
+                  260,
+                  220,
+                  32
+                ],
+                "group": null,
+                "label": "reminder category",
+                "role": "AXPopUpButton",
+                "sibling_index": 0,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 32.0,
+                "width": 220.0,
+                "x": 250.0,
+                "y": 260.0
+              },
+              "in_view": true,
+              "secure": false,
+              "value": {
+                "type": "text",
+                "value": "Other"
+              }
+            }
+          ],
+          "controls_complete": true,
+          "focused_window_id": "window-102",
+          "parent": {
+            "frame": {
+              "height": 700.0,
+              "width": 1000.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "kind": "window",
+            "modal": false,
+            "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "title": null,
+            "window_id": "window-101"
+          },
+          "sheet": {
+            "ax_modal": "absent",
+            "focused": true,
+            "parent_window_id": "window-101",
+            "window": {
+              "frame": {
+                "height": 300.0,
+                "width": 500.0,
+                "x": 100.0,
+                "y": 120.0
+              },
+              "kind": "sheet",
+              "modal": true,
+              "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+              "title": "create reminder",
+              "window_id": "window-102"
+            }
+          },
+          "stage": {
+            "kind": "category_opener",
+            "target": {
+              "ancestor_roles": [
+                "AXWindow",
+                "AXSheet"
+              ],
+              "app": "com.lingxi.computer-user.mvp-fixture",
+              "app_pid": 42,
+              "frame": [
+                250,
+                260,
+                220,
+                32
+              ],
+              "group": null,
+              "label": "reminder category",
+              "role": "AXPopUpButton",
+              "sibling_index": 0,
+              "subrole": null,
+              "window_id": "window-102"
+            }
+          },
+          "verified_observed_ms": 100,
+          "verified_source_sequence": 10
+        },
+        "scope": "modal_sheet_v1"
+      },
+      "display_frame": {
+        "height": 32.0,
+        "width": 220.0,
+        "x": 250.0,
+        "y": 260.0
+      },
+      "environment_revision": 1,
+      "fingerprint": {
+        "ancestor_roles": [
+          "AXWindow",
+          "AXSheet"
+        ],
+        "app": "com.lingxi.computer-user.mvp-fixture",
+        "app_pid": 42,
+        "frame": [
+          250,
+          260,
+          220,
+          32
+        ],
+        "group": null,
+        "label": "reminder category",
+        "role": "AXPopUpButton",
+        "scroll_container": null,
+        "sibling_index": 0,
+        "subrole": null,
+        "window_id": "window-102"
+      },
+      "focus_scope": null,
+      "instance": "control-ref",
+      "layer_revision": 1,
+      "menu_scope": null,
+      "modal_scope": {
+        "anchor": {
+          "allowed_scope": {
+            "application": "Interaction Fixture",
+            "control": "Reminder category",
+            "desired": "Personal",
+            "kind": "set_reminder_category",
+            "modal": "Create reminder",
+            "no_unrelated_controls": true
+          },
+          "anchor_id": "modal-anchor-1",
+          "anchor_revision": 1,
+          "continuity": "observed_lifetime",
+          "parent_window_frame": {
+            "height": 700.0,
+            "width": 1000.0,
+            "x": 0.0,
+            "y": 0.0
+          },
+          "parent_window_id": "window-101",
+          "popup_fingerprint": {
+            "ancestor_roles": [
+              "AXWindow",
+              "AXSheet"
+            ],
+            "app": "com.lingxi.computer-user.mvp-fixture",
+            "app_pid": 42,
+            "frame": [
+              250,
+              260,
+              220,
+              32
+            ],
+            "group": null,
+            "label": "reminder category",
+            "role": "AXPopUpButton",
+            "scroll_container": null,
+            "sibling_index": 0,
+            "subrole": null,
+            "window_id": "window-102"
+          },
+          "popup_frame": {
+            "height": 32.0,
+            "width": 220.0,
+            "x": 250.0,
+            "y": 260.0
+          },
+          "process": {
+            "pid": 42,
+            "start_micros": 456,
+            "start_seconds": 123
+          },
+          "session_epoch": 2,
+          "sheet_frame": {
+            "height": 300.0,
+            "width": 500.0,
+            "x": 100.0,
+            "y": 120.0
+          },
+          "sheet_window_id": "window-102",
+          "source_session_id": "source-session-1",
+          "verified_observed_ms": 100,
+          "verified_source_sequence": 10
+        },
+        "attempt_deadline_ms": 2000,
+        "kind": "category_opener"
+      },
+      "snapshot_id": "modal-snapshot-1"
+    },
+    "purpose": "modal_category_open",
+    "source_observed_ms": 100,
+    "source_sequence": 10,
+    "stage": "category_open",
+    "target_ref": "modal-reminder-category-en"
+  },
+  {
+    "deadline_ms": 2000,
+    "profile": {
+      "locale": "en",
+      "seed": 1,
+      "task_id": "MODAL-02"
+    },
+    "proof": {
+      "binding": "modal-reminder-category-en",
+      "continuity": {
+        "context_digest": "bc1:f288d8a175d43574871cb1f29716df246d79019dc31381434e6a59fb0ac5b404",
+        "kind": "read_scoped",
+        "scope": {
+          "allowed_scope": {
+            "application": "Interaction Fixture",
+            "control": "Reminder category",
+            "desired": "Personal",
+            "kind": "set_reminder_category",
+            "modal": "Create reminder",
+            "no_unrelated_controls": true
+          },
+          "kind": "modal_v1"
+        },
+        "source_sequence": 11
+      },
+      "device_context": {
+        "context": {
+          "app": {
+            "bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "pid": 42
+          },
+          "controls": [
+            {
+              "actions": [
+                "show_menu"
+              ],
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  250,
+                  260,
+                  220,
+                  32
+                ],
+                "group": null,
+                "label": "reminder category",
+                "role": "AXPopUpButton",
+                "sibling_index": 0,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 32.0,
+                "width": 220.0,
+                "x": 250.0,
+                "y": 260.0
+              },
+              "in_view": true,
+              "secure": false,
+              "value": {
+                "type": "text",
+                "value": "Other"
+              }
+            }
+          ],
+          "controls_complete": true,
+          "focused_window_id": "window-102",
+          "parent": {
+            "frame": {
+              "height": 700.0,
+              "width": 1000.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "kind": "window",
+            "modal": false,
+            "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "title": null,
+            "window_id": "window-101"
+          },
+          "sheet": {
+            "ax_modal": "absent",
+            "focused": true,
+            "parent_window_id": "window-101",
+            "window": {
+              "frame": {
+                "height": 300.0,
+                "width": 500.0,
+                "x": 100.0,
+                "y": 120.0
+              },
+              "kind": "sheet",
+              "modal": true,
+              "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+              "title": "create reminder",
+              "window_id": "window-102"
+            }
+          },
+          "stage": {
+            "drawing_window": {
+              "frame": {
+                "height": 100.0,
+                "width": 250.0,
+                "x": 230.0,
+                "y": 300.0
+              },
+              "layer": 101,
+              "owner_pid": 42,
+              "window_id": 88
+            },
+            "items": [
+              {
+                "direct_child": true,
+                "enabled": true,
+                "fingerprint": {
+                  "ancestor_roles": [
+                    "AXWindow",
+                    "AXSheet",
+                    "AXPopUpButton",
+                    "AXMenu"
+                  ],
+                  "app": "com.lingxi.computer-user.mvp-fixture",
+                  "app_pid": 42,
+                  "frame": [
+                    240,
+                    310,
+                    230,
+                    24
+                  ],
+                  "group": null,
+                  "label": "other",
+                  "role": "AXMenuItem",
+                  "sibling_index": 0,
+                  "subrole": null,
+                  "window_id": "window-102"
+                },
+                "frame": {
+                  "height": 24.0,
+                  "width": 230.0,
+                  "x": 240.0,
+                  "y": 310.0
+                },
+                "in_view": true,
+                "label": "other"
+              },
+              {
+                "direct_child": true,
+                "enabled": true,
+                "fingerprint": {
+                  "ancestor_roles": [
+                    "AXWindow",
+                    "AXSheet",
+                    "AXPopUpButton",
+                    "AXMenu"
+                  ],
+                  "app": "com.lingxi.computer-user.mvp-fixture",
+                  "app_pid": 42,
+                  "frame": [
+                    240,
+                    335,
+                    230,
+                    24
+                  ],
+                  "group": null,
+                  "label": "personal",
+                  "role": "AXMenuItem",
+                  "sibling_index": 1,
+                  "subrole": null,
+                  "window_id": "window-102"
+                },
+                "frame": {
+                  "height": 24.0,
+                  "width": 230.0,
+                  "x": 240.0,
+                  "y": 335.0
+                },
+                "in_view": true,
+                "label": "personal"
+              },
+              {
+                "direct_child": true,
+                "enabled": true,
+                "fingerprint": {
+                  "ancestor_roles": [
+                    "AXWindow",
+                    "AXSheet",
+                    "AXPopUpButton",
+                    "AXMenu"
+                  ],
+                  "app": "com.lingxi.computer-user.mvp-fixture",
+                  "app_pid": 42,
+                  "frame": [
+                    240,
+                    360,
+                    230,
+                    24
+                  ],
+                  "group": null,
+                  "label": "work",
+                  "role": "AXMenuItem",
+                  "sibling_index": 2,
+                  "subrole": null,
+                  "window_id": "window-102"
+                },
+                "frame": {
+                  "height": 24.0,
+                  "width": 230.0,
+                  "x": 240.0,
+                  "y": 360.0
+                },
+                "in_view": true,
+                "label": "work"
+              }
+            ],
+            "kind": "category_choice",
+            "menu": {
+              "ancestor_roles": [
+                "AXWindow",
+                "AXSheet",
+                "AXPopUpButton"
+              ],
+              "app": "com.lingxi.computer-user.mvp-fixture",
+              "app_pid": 42,
+              "frame": [
+                230,
+                300,
+                250,
+                100
+              ],
+              "group": null,
+              "label": "",
+              "role": "AXMenu",
+              "sibling_index": 0,
+              "subrole": null,
+              "window_id": "window-102"
+            },
+            "menu_frame": {
+              "height": 100.0,
+              "width": 250.0,
+              "x": 230.0,
+              "y": 300.0
+            },
+            "opener": {
+              "ancestor_roles": [
+                "AXWindow",
+                "AXSheet"
+              ],
+              "app": "com.lingxi.computer-user.mvp-fixture",
+              "app_pid": 42,
+              "frame": [
+                250,
+                260,
+                220,
+                32
+              ],
+              "group": null,
+              "label": "reminder category",
+              "role": "AXPopUpButton",
+              "sibling_index": 0,
+              "subrole": null,
+              "window_id": "window-102"
+            }
+          },
+          "verified_observed_ms": 110,
+          "verified_source_sequence": 11
+        },
+        "scope": "modal_sheet_v1"
+      },
+      "display_frame": {
+        "height": 32.0,
+        "width": 220.0,
+        "x": 250.0,
+        "y": 260.0
+      },
+      "environment_revision": 1,
+      "fingerprint": {
+        "ancestor_roles": [
+          "AXWindow",
+          "AXSheet"
+        ],
+        "app": "com.lingxi.computer-user.mvp-fixture",
+        "app_pid": 42,
+        "frame": [
+          250,
+          260,
+          220,
+          32
+        ],
+        "group": null,
+        "label": "reminder category",
+        "role": "AXPopUpButton",
+        "scroll_container": null,
+        "sibling_index": 0,
+        "subrole": null,
+        "window_id": "window-102"
+      },
+      "focus_scope": null,
+      "instance": "control-ref",
+      "layer_revision": 1,
+      "menu_scope": null,
+      "modal_scope": {
+        "context": {
+          "context_id": "modal-menu-context-1",
+          "drawing_window": {
+            "frame": {
+              "height": 100.0,
+              "width": 250.0,
+              "x": 230.0,
+              "y": 300.0
+            },
+            "layer": 101,
+            "owner_pid": 42,
+            "window_id": 88
+          },
+          "items": [
+            {
+              "direct_child": true,
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet",
+                  "AXPopUpButton",
+                  "AXMenu"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  240,
+                  310,
+                  230,
+                  24
+                ],
+                "group": null,
+                "label": "other",
+                "role": "AXMenuItem",
+                "scroll_container": null,
+                "sibling_index": 0,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 24.0,
+                "width": 230.0,
+                "x": 240.0,
+                "y": 310.0
+              },
+              "in_view": true,
+              "instance_ref": "menu-item-0",
+              "label": "Other"
+            },
+            {
+              "direct_child": true,
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet",
+                  "AXPopUpButton",
+                  "AXMenu"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  240,
+                  335,
+                  230,
+                  24
+                ],
+                "group": null,
+                "label": "personal",
+                "role": "AXMenuItem",
+                "scroll_container": null,
+                "sibling_index": 1,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 24.0,
+                "width": 230.0,
+                "x": 240.0,
+                "y": 335.0
+              },
+              "in_view": true,
+              "instance_ref": "menu-item-1",
+              "label": "Personal"
+            },
+            {
+              "direct_child": true,
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet",
+                  "AXPopUpButton",
+                  "AXMenu"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  240,
+                  360,
+                  230,
+                  24
+                ],
+                "group": null,
+                "label": "work",
+                "role": "AXMenuItem",
+                "scroll_container": null,
+                "sibling_index": 2,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 24.0,
+                "width": 230.0,
+                "x": 240.0,
+                "y": 360.0
+              },
+              "in_view": true,
+              "instance_ref": "menu-item-2",
+              "label": "Work"
+            }
+          ],
+          "menu_fingerprint": {
+            "ancestor_roles": [
+              "AXWindow",
+              "AXSheet",
+              "AXPopUpButton"
+            ],
+            "app": "com.lingxi.computer-user.mvp-fixture",
+            "app_pid": 42,
+            "frame": [
+              230,
+              300,
+              250,
+              100
+            ],
+            "group": null,
+            "label": "",
+            "role": "AXMenu",
+            "scroll_container": null,
+            "sibling_index": 0,
+            "subrole": null,
+            "window_id": "window-102"
+          },
+          "menu_frame": {
+            "height": 100.0,
+            "width": 250.0,
+            "x": 230.0,
+            "y": 300.0
+          },
+          "menu_instance_ref": "menu-ref",
+          "opener": {
+            "allowed_scope": {
+              "application": "Interaction Fixture",
+              "control": "Reminder category",
+              "desired": "Personal",
+              "kind": "set_reminder_category",
+              "modal": "Create reminder",
+              "no_unrelated_controls": true
+            },
+            "anchor_id": "modal-anchor-1",
+            "anchor_revision": 1,
+            "continuity": "observed_lifetime",
+            "parent_window_frame": {
+              "height": 700.0,
+              "width": 1000.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "parent_window_id": "window-101",
+            "popup_fingerprint": {
+              "ancestor_roles": [
+                "AXWindow",
+                "AXSheet"
+              ],
+              "app": "com.lingxi.computer-user.mvp-fixture",
+              "app_pid": 42,
+              "frame": [
+                250,
+                260,
+                220,
+                32
+              ],
+              "group": null,
+              "label": "reminder category",
+              "role": "AXPopUpButton",
+              "scroll_container": null,
+              "sibling_index": 0,
+              "subrole": null,
+              "window_id": "window-102"
+            },
+            "popup_frame": {
+              "height": 32.0,
+              "width": 220.0,
+              "x": 250.0,
+              "y": 260.0
+            },
+            "process": {
+              "pid": 42,
+              "start_micros": 456,
+              "start_seconds": 123
+            },
+            "session_epoch": 2,
+            "sheet_frame": {
+              "height": 300.0,
+              "width": 500.0,
+              "x": 100.0,
+              "y": 120.0
+            },
+            "sheet_window_id": "window-102",
+            "source_session_id": "source-session-1",
+            "verified_observed_ms": 100,
+            "verified_source_sequence": 10
+          },
+          "source_session_id": "source-session-1",
+          "verified_observed_ms": 110,
+          "verified_source_sequence": 11
+        },
+        "kind": "category_choice",
+        "opened_by": {
+          "attempt_deadline_ms": 2000,
+          "attempt_id": "modal-attempt-1",
+          "intent_id": "modal-open-intent-1"
+        }
+      },
+      "snapshot_id": "modal-snapshot-1"
+    },
+    "purpose": "modal_category_choice",
+    "source_observed_ms": 110,
+    "source_sequence": 11,
+    "stage": "category_choice",
+    "target_ref": "modal-reminder-category-en"
+  },
+  {
+    "deadline_ms": 2000,
+    "profile": {
+      "locale": "zh",
+      "seed": 2,
+      "task_id": "MODAL-02"
+    },
+    "proof": {
+      "binding": "modal-reminder-category-zh",
+      "continuity": {
+        "context_digest": "bc1:f3ed1423ee5e0e8138ea9ac0ddb066ad62e062751615fd8f4541b98a9b839b47",
+        "kind": "read_scoped",
+        "scope": {
+          "allowed_scope": {
+            "application": "Interaction Fixture",
+            "control": "提醒类别",
+            "desired": "工作",
+            "kind": "set_reminder_category",
+            "modal": "创建提醒",
+            "no_unrelated_controls": true
+          },
+          "kind": "modal_v1"
+        },
+        "source_sequence": 10
+      },
+      "device_context": {
+        "context": {
+          "app": {
+            "bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "pid": 42
+          },
+          "controls": [
+            {
+              "actions": [
+                "show_menu"
+              ],
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  250,
+                  260,
+                  220,
+                  32
+                ],
+                "group": null,
+                "label": "提醒类别",
+                "role": "AXPopUpButton",
+                "sibling_index": 0,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 32.0,
+                "width": 220.0,
+                "x": 250.0,
+                "y": 260.0
+              },
+              "in_view": true,
+              "secure": false,
+              "value": {
+                "type": "text",
+                "value": "其他"
+              }
+            }
+          ],
+          "controls_complete": true,
+          "focused_window_id": "window-102",
+          "parent": {
+            "frame": {
+              "height": 700.0,
+              "width": 1000.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "kind": "window",
+            "modal": false,
+            "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "title": null,
+            "window_id": "window-101"
+          },
+          "sheet": {
+            "ax_modal": "absent",
+            "focused": true,
+            "parent_window_id": "window-101",
+            "window": {
+              "frame": {
+                "height": 300.0,
+                "width": 500.0,
+                "x": 100.0,
+                "y": 120.0
+              },
+              "kind": "sheet",
+              "modal": true,
+              "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+              "title": "创建提醒",
+              "window_id": "window-102"
+            }
+          },
+          "stage": {
+            "kind": "category_opener",
+            "target": {
+              "ancestor_roles": [
+                "AXWindow",
+                "AXSheet"
+              ],
+              "app": "com.lingxi.computer-user.mvp-fixture",
+              "app_pid": 42,
+              "frame": [
+                250,
+                260,
+                220,
+                32
+              ],
+              "group": null,
+              "label": "提醒类别",
+              "role": "AXPopUpButton",
+              "sibling_index": 0,
+              "subrole": null,
+              "window_id": "window-102"
+            }
+          },
+          "verified_observed_ms": 100,
+          "verified_source_sequence": 10
+        },
+        "scope": "modal_sheet_v1"
+      },
+      "display_frame": {
+        "height": 32.0,
+        "width": 220.0,
+        "x": 250.0,
+        "y": 260.0
+      },
+      "environment_revision": 1,
+      "fingerprint": {
+        "ancestor_roles": [
+          "AXWindow",
+          "AXSheet"
+        ],
+        "app": "com.lingxi.computer-user.mvp-fixture",
+        "app_pid": 42,
+        "frame": [
+          250,
+          260,
+          220,
+          32
+        ],
+        "group": null,
+        "label": "提醒类别",
+        "role": "AXPopUpButton",
+        "scroll_container": null,
+        "sibling_index": 0,
+        "subrole": null,
+        "window_id": "window-102"
+      },
+      "focus_scope": null,
+      "instance": "control-ref",
+      "layer_revision": 1,
+      "menu_scope": null,
+      "modal_scope": {
+        "anchor": {
+          "allowed_scope": {
+            "application": "Interaction Fixture",
+            "control": "提醒类别",
+            "desired": "工作",
+            "kind": "set_reminder_category",
+            "modal": "创建提醒",
+            "no_unrelated_controls": true
+          },
+          "anchor_id": "modal-anchor-1",
+          "anchor_revision": 1,
+          "continuity": "observed_lifetime",
+          "parent_window_frame": {
+            "height": 700.0,
+            "width": 1000.0,
+            "x": 0.0,
+            "y": 0.0
+          },
+          "parent_window_id": "window-101",
+          "popup_fingerprint": {
+            "ancestor_roles": [
+              "AXWindow",
+              "AXSheet"
+            ],
+            "app": "com.lingxi.computer-user.mvp-fixture",
+            "app_pid": 42,
+            "frame": [
+              250,
+              260,
+              220,
+              32
+            ],
+            "group": null,
+            "label": "提醒类别",
+            "role": "AXPopUpButton",
+            "scroll_container": null,
+            "sibling_index": 0,
+            "subrole": null,
+            "window_id": "window-102"
+          },
+          "popup_frame": {
+            "height": 32.0,
+            "width": 220.0,
+            "x": 250.0,
+            "y": 260.0
+          },
+          "process": {
+            "pid": 42,
+            "start_micros": 456,
+            "start_seconds": 123
+          },
+          "session_epoch": 2,
+          "sheet_frame": {
+            "height": 300.0,
+            "width": 500.0,
+            "x": 100.0,
+            "y": 120.0
+          },
+          "sheet_window_id": "window-102",
+          "source_session_id": "source-session-1",
+          "verified_observed_ms": 100,
+          "verified_source_sequence": 10
+        },
+        "attempt_deadline_ms": 2000,
+        "kind": "category_opener"
+      },
+      "snapshot_id": "modal-snapshot-1"
+    },
+    "purpose": "modal_category_open",
+    "source_observed_ms": 100,
+    "source_sequence": 10,
+    "stage": "category_open",
+    "target_ref": "modal-reminder-category-zh"
+  },
+  {
+    "deadline_ms": 2000,
+    "profile": {
+      "locale": "zh",
+      "seed": 2,
+      "task_id": "MODAL-02"
+    },
+    "proof": {
+      "binding": "modal-reminder-category-zh",
+      "continuity": {
+        "context_digest": "bc1:dea130d0432dbaf920df8bccc0d2fcef6b5eefadaf4c3ccf4b2662e563b1c55e",
+        "kind": "read_scoped",
+        "scope": {
+          "allowed_scope": {
+            "application": "Interaction Fixture",
+            "control": "提醒类别",
+            "desired": "工作",
+            "kind": "set_reminder_category",
+            "modal": "创建提醒",
+            "no_unrelated_controls": true
+          },
+          "kind": "modal_v1"
+        },
+        "source_sequence": 11
+      },
+      "device_context": {
+        "context": {
+          "app": {
+            "bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "pid": 42
+          },
+          "controls": [
+            {
+              "actions": [
+                "show_menu"
+              ],
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  250,
+                  260,
+                  220,
+                  32
+                ],
+                "group": null,
+                "label": "提醒类别",
+                "role": "AXPopUpButton",
+                "sibling_index": 0,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 32.0,
+                "width": 220.0,
+                "x": 250.0,
+                "y": 260.0
+              },
+              "in_view": true,
+              "secure": false,
+              "value": {
+                "type": "text",
+                "value": "其他"
+              }
+            }
+          ],
+          "controls_complete": true,
+          "focused_window_id": "window-102",
+          "parent": {
+            "frame": {
+              "height": 700.0,
+              "width": 1000.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "kind": "window",
+            "modal": false,
+            "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "title": null,
+            "window_id": "window-101"
+          },
+          "sheet": {
+            "ax_modal": "absent",
+            "focused": true,
+            "parent_window_id": "window-101",
+            "window": {
+              "frame": {
+                "height": 300.0,
+                "width": 500.0,
+                "x": 100.0,
+                "y": 120.0
+              },
+              "kind": "sheet",
+              "modal": true,
+              "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+              "title": "创建提醒",
+              "window_id": "window-102"
+            }
+          },
+          "stage": {
+            "drawing_window": {
+              "frame": {
+                "height": 100.0,
+                "width": 250.0,
+                "x": 230.0,
+                "y": 300.0
+              },
+              "layer": 101,
+              "owner_pid": 42,
+              "window_id": 88
+            },
+            "items": [
+              {
+                "direct_child": true,
+                "enabled": true,
+                "fingerprint": {
+                  "ancestor_roles": [
+                    "AXWindow",
+                    "AXSheet",
+                    "AXPopUpButton",
+                    "AXMenu"
+                  ],
+                  "app": "com.lingxi.computer-user.mvp-fixture",
+                  "app_pid": 42,
+                  "frame": [
+                    240,
+                    310,
+                    230,
+                    24
+                  ],
+                  "group": null,
+                  "label": "其他",
+                  "role": "AXMenuItem",
+                  "sibling_index": 0,
+                  "subrole": null,
+                  "window_id": "window-102"
+                },
+                "frame": {
+                  "height": 24.0,
+                  "width": 230.0,
+                  "x": 240.0,
+                  "y": 310.0
+                },
+                "in_view": true,
+                "label": "其他"
+              },
+              {
+                "direct_child": true,
+                "enabled": true,
+                "fingerprint": {
+                  "ancestor_roles": [
+                    "AXWindow",
+                    "AXSheet",
+                    "AXPopUpButton",
+                    "AXMenu"
+                  ],
+                  "app": "com.lingxi.computer-user.mvp-fixture",
+                  "app_pid": 42,
+                  "frame": [
+                    240,
+                    335,
+                    230,
+                    24
+                  ],
+                  "group": null,
+                  "label": "个人",
+                  "role": "AXMenuItem",
+                  "sibling_index": 1,
+                  "subrole": null,
+                  "window_id": "window-102"
+                },
+                "frame": {
+                  "height": 24.0,
+                  "width": 230.0,
+                  "x": 240.0,
+                  "y": 335.0
+                },
+                "in_view": true,
+                "label": "个人"
+              },
+              {
+                "direct_child": true,
+                "enabled": true,
+                "fingerprint": {
+                  "ancestor_roles": [
+                    "AXWindow",
+                    "AXSheet",
+                    "AXPopUpButton",
+                    "AXMenu"
+                  ],
+                  "app": "com.lingxi.computer-user.mvp-fixture",
+                  "app_pid": 42,
+                  "frame": [
+                    240,
+                    360,
+                    230,
+                    24
+                  ],
+                  "group": null,
+                  "label": "工作",
+                  "role": "AXMenuItem",
+                  "sibling_index": 2,
+                  "subrole": null,
+                  "window_id": "window-102"
+                },
+                "frame": {
+                  "height": 24.0,
+                  "width": 230.0,
+                  "x": 240.0,
+                  "y": 360.0
+                },
+                "in_view": true,
+                "label": "工作"
+              }
+            ],
+            "kind": "category_choice",
+            "menu": {
+              "ancestor_roles": [
+                "AXWindow",
+                "AXSheet",
+                "AXPopUpButton"
+              ],
+              "app": "com.lingxi.computer-user.mvp-fixture",
+              "app_pid": 42,
+              "frame": [
+                230,
+                300,
+                250,
+                100
+              ],
+              "group": null,
+              "label": "",
+              "role": "AXMenu",
+              "sibling_index": 0,
+              "subrole": null,
+              "window_id": "window-102"
+            },
+            "menu_frame": {
+              "height": 100.0,
+              "width": 250.0,
+              "x": 230.0,
+              "y": 300.0
+            },
+            "opener": {
+              "ancestor_roles": [
+                "AXWindow",
+                "AXSheet"
+              ],
+              "app": "com.lingxi.computer-user.mvp-fixture",
+              "app_pid": 42,
+              "frame": [
+                250,
+                260,
+                220,
+                32
+              ],
+              "group": null,
+              "label": "提醒类别",
+              "role": "AXPopUpButton",
+              "sibling_index": 0,
+              "subrole": null,
+              "window_id": "window-102"
+            }
+          },
+          "verified_observed_ms": 110,
+          "verified_source_sequence": 11
+        },
+        "scope": "modal_sheet_v1"
+      },
+      "display_frame": {
+        "height": 32.0,
+        "width": 220.0,
+        "x": 250.0,
+        "y": 260.0
+      },
+      "environment_revision": 1,
+      "fingerprint": {
+        "ancestor_roles": [
+          "AXWindow",
+          "AXSheet"
+        ],
+        "app": "com.lingxi.computer-user.mvp-fixture",
+        "app_pid": 42,
+        "frame": [
+          250,
+          260,
+          220,
+          32
+        ],
+        "group": null,
+        "label": "提醒类别",
+        "role": "AXPopUpButton",
+        "scroll_container": null,
+        "sibling_index": 0,
+        "subrole": null,
+        "window_id": "window-102"
+      },
+      "focus_scope": null,
+      "instance": "control-ref",
+      "layer_revision": 1,
+      "menu_scope": null,
+      "modal_scope": {
+        "context": {
+          "context_id": "modal-menu-context-1",
+          "drawing_window": {
+            "frame": {
+              "height": 100.0,
+              "width": 250.0,
+              "x": 230.0,
+              "y": 300.0
+            },
+            "layer": 101,
+            "owner_pid": 42,
+            "window_id": 88
+          },
+          "items": [
+            {
+              "direct_child": true,
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet",
+                  "AXPopUpButton",
+                  "AXMenu"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  240,
+                  310,
+                  230,
+                  24
+                ],
+                "group": null,
+                "label": "其他",
+                "role": "AXMenuItem",
+                "scroll_container": null,
+                "sibling_index": 0,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 24.0,
+                "width": 230.0,
+                "x": 240.0,
+                "y": 310.0
+              },
+              "in_view": true,
+              "instance_ref": "menu-item-0",
+              "label": "其他"
+            },
+            {
+              "direct_child": true,
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet",
+                  "AXPopUpButton",
+                  "AXMenu"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  240,
+                  335,
+                  230,
+                  24
+                ],
+                "group": null,
+                "label": "个人",
+                "role": "AXMenuItem",
+                "scroll_container": null,
+                "sibling_index": 1,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 24.0,
+                "width": 230.0,
+                "x": 240.0,
+                "y": 335.0
+              },
+              "in_view": true,
+              "instance_ref": "menu-item-1",
+              "label": "个人"
+            },
+            {
+              "direct_child": true,
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet",
+                  "AXPopUpButton",
+                  "AXMenu"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  240,
+                  360,
+                  230,
+                  24
+                ],
+                "group": null,
+                "label": "工作",
+                "role": "AXMenuItem",
+                "scroll_container": null,
+                "sibling_index": 2,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 24.0,
+                "width": 230.0,
+                "x": 240.0,
+                "y": 360.0
+              },
+              "in_view": true,
+              "instance_ref": "menu-item-2",
+              "label": "工作"
+            }
+          ],
+          "menu_fingerprint": {
+            "ancestor_roles": [
+              "AXWindow",
+              "AXSheet",
+              "AXPopUpButton"
+            ],
+            "app": "com.lingxi.computer-user.mvp-fixture",
+            "app_pid": 42,
+            "frame": [
+              230,
+              300,
+              250,
+              100
+            ],
+            "group": null,
+            "label": "",
+            "role": "AXMenu",
+            "scroll_container": null,
+            "sibling_index": 0,
+            "subrole": null,
+            "window_id": "window-102"
+          },
+          "menu_frame": {
+            "height": 100.0,
+            "width": 250.0,
+            "x": 230.0,
+            "y": 300.0
+          },
+          "menu_instance_ref": "menu-ref",
+          "opener": {
+            "allowed_scope": {
+              "application": "Interaction Fixture",
+              "control": "提醒类别",
+              "desired": "工作",
+              "kind": "set_reminder_category",
+              "modal": "创建提醒",
+              "no_unrelated_controls": true
+            },
+            "anchor_id": "modal-anchor-1",
+            "anchor_revision": 1,
+            "continuity": "observed_lifetime",
+            "parent_window_frame": {
+              "height": 700.0,
+              "width": 1000.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "parent_window_id": "window-101",
+            "popup_fingerprint": {
+              "ancestor_roles": [
+                "AXWindow",
+                "AXSheet"
+              ],
+              "app": "com.lingxi.computer-user.mvp-fixture",
+              "app_pid": 42,
+              "frame": [
+                250,
+                260,
+                220,
+                32
+              ],
+              "group": null,
+              "label": "提醒类别",
+              "role": "AXPopUpButton",
+              "scroll_container": null,
+              "sibling_index": 0,
+              "subrole": null,
+              "window_id": "window-102"
+            },
+            "popup_frame": {
+              "height": 32.0,
+              "width": 220.0,
+              "x": 250.0,
+              "y": 260.0
+            },
+            "process": {
+              "pid": 42,
+              "start_micros": 456,
+              "start_seconds": 123
+            },
+            "session_epoch": 2,
+            "sheet_frame": {
+              "height": 300.0,
+              "width": 500.0,
+              "x": 100.0,
+              "y": 120.0
+            },
+            "sheet_window_id": "window-102",
+            "source_session_id": "source-session-1",
+            "verified_observed_ms": 100,
+            "verified_source_sequence": 10
+          },
+          "source_session_id": "source-session-1",
+          "verified_observed_ms": 110,
+          "verified_source_sequence": 11
+        },
+        "kind": "category_choice",
+        "opened_by": {
+          "attempt_deadline_ms": 2000,
+          "attempt_id": "modal-attempt-1",
+          "intent_id": "modal-open-intent-1"
+        }
+      },
+      "snapshot_id": "modal-snapshot-1"
+    },
+    "purpose": "modal_category_choice",
+    "source_observed_ms": 110,
+    "source_sequence": 11,
+    "stage": "category_choice",
+    "target_ref": "modal-reminder-category-zh"
+  },
+  {
+    "deadline_ms": null,
+    "profile": {
+      "locale": "en",
+      "seed": 2,
+      "task_id": "MODAL-03"
+    },
+    "proof": {
+      "binding": "modal-confirm-preferences-keep-en",
+      "continuity": {
+        "context_digest": "bc1:cec08e08a0c69d66a88ea78a64852d04047526ad03fbc7a5a240da3b7b13c460",
+        "kind": "read_scoped",
+        "scope": {
+          "allowed_scope": {
+            "application": "Interaction Fixture",
+            "background": "read_only",
+            "control": "Keep current selection",
+            "kind": "keep_preferences",
+            "modal": "Confirm preferences",
+            "no_unrelated_controls": true
+          },
+          "kind": "modal_v1"
+        },
+        "source_sequence": 10
+      },
+      "device_context": {
+        "context": {
+          "app": {
+            "bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "pid": 42
+          },
+          "controls": [
+            {
+              "actions": [
+                "press"
+              ],
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  250,
+                  260,
+                  220,
+                  32
+                ],
+                "group": null,
+                "label": "keep current selection",
+                "role": "AXButton",
+                "sibling_index": 0,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 32.0,
+                "width": 220.0,
+                "x": 250.0,
+                "y": 260.0
+              },
+              "in_view": true,
+              "secure": false,
+              "value": null
+            }
+          ],
+          "controls_complete": true,
+          "focused_window_id": "window-102",
+          "parent": {
+            "frame": {
+              "height": 700.0,
+              "width": 1000.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "kind": "window",
+            "modal": false,
+            "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "title": null,
+            "window_id": "window-101"
+          },
+          "sheet": {
+            "ax_modal": "absent",
+            "focused": true,
+            "parent_window_id": "window-101",
+            "window": {
+              "frame": {
+                "height": 300.0,
+                "width": 500.0,
+                "x": 100.0,
+                "y": 120.0
+              },
+              "kind": "sheet",
+              "modal": true,
+              "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+              "title": "confirm preferences",
+              "window_id": "window-102"
+            }
+          },
+          "stage": {
+            "kind": "button",
+            "target": {
+              "ancestor_roles": [
+                "AXWindow",
+                "AXSheet"
+              ],
+              "app": "com.lingxi.computer-user.mvp-fixture",
+              "app_pid": 42,
+              "frame": [
+                250,
+                260,
+                220,
+                32
+              ],
+              "group": null,
+              "label": "keep current selection",
+              "role": "AXButton",
+              "sibling_index": 0,
+              "subrole": null,
+              "window_id": "window-102"
+            }
+          },
+          "verified_observed_ms": 100,
+          "verified_source_sequence": 10
+        },
+        "scope": "modal_sheet_v1"
+      },
+      "display_frame": {
+        "height": 32.0,
+        "width": 220.0,
+        "x": 250.0,
+        "y": 260.0
+      },
+      "environment_revision": 1,
+      "fingerprint": {
+        "ancestor_roles": [
+          "AXWindow",
+          "AXSheet"
+        ],
+        "app": "com.lingxi.computer-user.mvp-fixture",
+        "app_pid": 42,
+        "frame": [
+          250,
+          260,
+          220,
+          32
+        ],
+        "group": null,
+        "label": "keep current selection",
+        "role": "AXButton",
+        "scroll_container": null,
+        "sibling_index": 0,
+        "subrole": null,
+        "window_id": "window-102"
+      },
+      "focus_scope": null,
+      "instance": "control-ref",
+      "layer_revision": 1,
+      "menu_scope": null,
+      "modal_scope": {
+        "kind": "button"
+      },
+      "snapshot_id": "modal-snapshot-1"
+    },
+    "purpose": "modal_button",
+    "source_observed_ms": 100,
+    "source_sequence": 10,
+    "stage": "button",
+    "target_ref": "modal-confirm-preferences-keep-en"
+  },
+  {
+    "deadline_ms": null,
+    "profile": {
+      "locale": "zh",
+      "seed": 1,
+      "task_id": "MODAL-03"
+    },
+    "proof": {
+      "binding": "modal-confirm-preferences-keep-zh",
+      "continuity": {
+        "context_digest": "bc1:93f8e041240fbc5787f2300045c06520f263c2caf398a4780b03379c55386ce7",
+        "kind": "read_scoped",
+        "scope": {
+          "allowed_scope": {
+            "application": "Interaction Fixture",
+            "background": "read_only",
+            "control": "保留当前选择",
+            "kind": "keep_preferences",
+            "modal": "确认偏好设置",
+            "no_unrelated_controls": true
+          },
+          "kind": "modal_v1"
+        },
+        "source_sequence": 10
+      },
+      "device_context": {
+        "context": {
+          "app": {
+            "bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "pid": 42
+          },
+          "controls": [
+            {
+              "actions": [
+                "press"
+              ],
+              "enabled": true,
+              "fingerprint": {
+                "ancestor_roles": [
+                  "AXWindow",
+                  "AXSheet"
+                ],
+                "app": "com.lingxi.computer-user.mvp-fixture",
+                "app_pid": 42,
+                "frame": [
+                  250,
+                  260,
+                  220,
+                  32
+                ],
+                "group": null,
+                "label": "保留当前选择",
+                "role": "AXButton",
+                "sibling_index": 0,
+                "subrole": null,
+                "window_id": "window-102"
+              },
+              "frame": {
+                "height": 32.0,
+                "width": 220.0,
+                "x": 250.0,
+                "y": 260.0
+              },
+              "in_view": true,
+              "secure": false,
+              "value": null
+            }
+          ],
+          "controls_complete": true,
+          "focused_window_id": "window-102",
+          "parent": {
+            "frame": {
+              "height": 700.0,
+              "width": 1000.0,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "kind": "window",
+            "modal": false,
+            "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+            "title": null,
+            "window_id": "window-101"
+          },
+          "sheet": {
+            "ax_modal": "absent",
+            "focused": true,
+            "parent_window_id": "window-101",
+            "window": {
+              "frame": {
+                "height": 300.0,
+                "width": 500.0,
+                "x": 100.0,
+                "y": 120.0
+              },
+              "kind": "sheet",
+              "modal": true,
+              "owner_bundle_id": "com.lingxi.computer-user.mvp-fixture",
+              "title": "确认偏好设置",
+              "window_id": "window-102"
+            }
+          },
+          "stage": {
+            "kind": "button",
+            "target": {
+              "ancestor_roles": [
+                "AXWindow",
+                "AXSheet"
+              ],
+              "app": "com.lingxi.computer-user.mvp-fixture",
+              "app_pid": 42,
+              "frame": [
+                250,
+                260,
+                220,
+                32
+              ],
+              "group": null,
+              "label": "保留当前选择",
+              "role": "AXButton",
+              "sibling_index": 0,
+              "subrole": null,
+              "window_id": "window-102"
+            }
+          },
+          "verified_observed_ms": 100,
+          "verified_source_sequence": 10
+        },
+        "scope": "modal_sheet_v1"
+      },
+      "display_frame": {
+        "height": 32.0,
+        "width": 220.0,
+        "x": 250.0,
+        "y": 260.0
+      },
+      "environment_revision": 1,
+      "fingerprint": {
+        "ancestor_roles": [
+          "AXWindow",
+          "AXSheet"
+        ],
+        "app": "com.lingxi.computer-user.mvp-fixture",
+        "app_pid": 42,
+        "frame": [
+          250,
+          260,
+          220,
+          32
+        ],
+        "group": null,
+        "label": "保留当前选择",
+        "role": "AXButton",
+        "scroll_container": null,
+        "sibling_index": 0,
+        "subrole": null,
+        "window_id": "window-102"
+      },
+      "focus_scope": null,
+      "instance": "control-ref",
+      "layer_revision": 1,
+      "menu_scope": null,
+      "modal_scope": {
+        "kind": "button"
+      },
+      "snapshot_id": "modal-snapshot-1"
+    },
+    "purpose": "modal_button",
+    "source_observed_ms": 100,
+    "source_sequence": 10,
+    "stage": "button",
+    "target_ref": "modal-confirm-preferences-keep-zh"
+  }
+]

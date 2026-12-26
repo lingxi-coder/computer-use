@@ -269,8 +269,9 @@ pub(super) fn shell(hold_first: bool) -> (Shell<Vec<u8>>, Arc<Provider>) {
             teacher_observation_terminal: false,
             computer: None,
             pending_supervisor_decisions: Default::default(),
-            queue: VecDeque::new(),
+            queue: ShellQueue::default(),
             owned_revisit: None,
+            first_save: None,
             suppress_model_results: Default::default(),
             owned_diagnostic_last: None,
             owned_diagnostic_count: 0,
@@ -353,8 +354,9 @@ fn teacher_shell(hold_first: bool) -> (Shell<Vec<u8>>, Arc<Provider>) {
             teacher_observation_terminal: false,
             computer: None,
             pending_supervisor_decisions: Default::default(),
-            queue: VecDeque::new(),
+            queue: ShellQueue::default(),
             owned_revisit: None,
+            first_save: None,
             suppress_model_results: Default::default(),
             owned_diagnostic_last: None,
             owned_diagnostic_count: 0,
@@ -424,7 +426,7 @@ fn until_teacher(shell: &mut Shell<Vec<u8>>, done: impl Fn(&Shell<Vec<u8>>) -> b
     }
 }
 fn send(shell: &mut Shell<Vec<u8>>, command: OperatorCommand) {
-    shell.queue.push_back(Input::Operator(command));
+    shell.queue.push_back(Input::operator(command));
     shell.drain();
     shell.poll_model();
 }
@@ -738,4 +740,207 @@ fn shutdown_revokes_teacher_and_late_completion_cannot_be_installed() {
         })
         .unwrap();
     assert_eq!(outcome, "cancelled");
+}
+
+#[test]
+fn task_admission_replies_with_correlated_exact_root_and_keeps_ui_stream() {
+    use interaction_contracts::desktop::PROTOCOL_VERSION;
+    use interaction_contracts::desktop::frame::FrameDecoder;
+    use interaction_contracts::desktop::ids::{MessageId, ProducerId};
+    use interaction_contracts::desktop::message::{Envelope, Message};
+
+    fn envelope(id: &str, sequence: u64, command: OperatorCommand) -> Envelope {
+        Envelope {
+            protocol_version: PROTOCOL_VERSION,
+            message_id: MessageId::new(id).unwrap(),
+            in_reply_to: None,
+            producer: ProducerId::new("main-test").unwrap(),
+            producer_sequence: sequence,
+            emitted_ms: sequence,
+            trace_id: format!("trace-{id}"),
+            message: Message::OperatorCommand(command),
+        }
+    }
+
+    let (mut shell, _) = shell(false);
+    let rejected_id = MessageId::new("main-invalid-task").unwrap();
+    shell.on_event(Event::Supervisor(Inbound::Frame(Box::new(envelope(
+        rejected_id.as_str(),
+        1,
+        OperatorCommand::CreateTask {
+            text: String::new(),
+        },
+    )))));
+    shell.drain();
+
+    let accepted_id = MessageId::new("main-valid-task").unwrap();
+    shell.on_event(Event::Supervisor(Inbound::Frame(Box::new(envelope(
+        accepted_id.as_str(),
+        2,
+        OperatorCommand::CreateTask {
+            text: "inspect the settings".into(),
+        },
+    )))));
+    shell.drain();
+
+    let mut decoder = FrameDecoder::default();
+    decoder.push(shell.supervisor.get_ref());
+    let mut replies = Vec::new();
+    while let Some(envelope) = decoder.next_envelope().unwrap() {
+        replies.push(envelope);
+    }
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[0].in_reply_to, Some(rejected_id));
+    let Message::CommandAck(ack) = &replies[0].message else {
+        panic!("invalid task text must receive a correlated rejection");
+    };
+    assert!(!ack.accepted);
+    assert_eq!(ack.code, None);
+    assert_eq!(ack.reason.as_deref(), Some("task_admission_rejected"));
+
+    assert_eq!(replies[1].in_reply_to, Some(accepted_id));
+    let Message::UiProjection(accepted_projection) = &replies[1].message else {
+        panic!("accepted task must reply with its projection");
+    };
+    let root = accepted_projection
+        .root
+        .as_ref()
+        .unwrap()
+        .root_task_id
+        .clone();
+    assert_eq!(root.as_str(), "root-1");
+
+    assert_eq!(replies[2].in_reply_to, None);
+    let Message::UiProjection(ordinary_projection) = &replies[2].message else {
+        panic!("ordinary UI updates must remain on the supervisor stream");
+    };
+    assert_eq!(
+        ordinary_projection.root.as_ref().unwrap().root_task_id,
+        root
+    );
+}
+
+#[test]
+fn stop_priority_cancels_queued_task_admissions_before_they_reach_engine() {
+    use interaction_contracts::desktop::PROTOCOL_VERSION;
+    use interaction_contracts::desktop::frame::FrameDecoder;
+    use interaction_contracts::desktop::ids::{MessageId, ProducerId};
+    use interaction_contracts::desktop::message::{Envelope, Message};
+
+    fn envelope(id: &str, sequence: u64, command: OperatorCommand) -> Envelope {
+        Envelope {
+            protocol_version: PROTOCOL_VERSION,
+            message_id: MessageId::new(id).unwrap(),
+            in_reply_to: None,
+            producer: ProducerId::new("main-test").unwrap(),
+            producer_sequence: sequence,
+            emitted_ms: sequence,
+            trace_id: format!("trace-{id}"),
+            message: Message::OperatorCommand(command),
+        }
+    }
+
+    let (mut shell, _) = shell(false);
+    let first_id = MessageId::new("main-before-stop").unwrap();
+    shell.on_event(Event::Supervisor(Inbound::Frame(Box::new(envelope(
+        first_id.as_str(),
+        1,
+        OperatorCommand::CreateTask {
+            text: "must be cancelled".into(),
+        },
+    )))));
+    shell.on_event(Event::Supervisor(Inbound::Frame(Box::new(envelope(
+        "main-stop",
+        2,
+        OperatorCommand::StopTask { root_task_id: None },
+    )))));
+    let after_stop_id = MessageId::new("main-after-stop").unwrap();
+    shell.on_event(Event::Supervisor(Inbound::Frame(Box::new(envelope(
+        after_stop_id.as_str(),
+        3,
+        OperatorCommand::CreateTask {
+            text: "also must be cancelled".into(),
+        },
+    )))));
+    shell.drain();
+
+    assert!(shell.engine.root_state().is_none());
+    assert!(shell.queue.is_empty());
+    let roots: i64 = shell
+        .engine
+        .storage()
+        .read()
+        .query_row("SELECT COUNT(*) FROM root_tasks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        roots, 0,
+        "Stop must prevent queued submissions from creating roots"
+    );
+    let mut decoder = FrameDecoder::default();
+    decoder.push(shell.supervisor.get_ref());
+    let mut envelopes = Vec::new();
+    while let Some(envelope) = decoder.next_envelope().unwrap() {
+        envelopes.push(envelope);
+    }
+    for request_id in [first_id, after_stop_id] {
+        let response = envelopes
+            .iter()
+            .find(|envelope| envelope.in_reply_to.as_ref() == Some(&request_id))
+            .expect("each canceled submission must receive an explicit rejection");
+        let Message::CommandAck(ack) = &response.message else {
+            panic!("a canceled submission must not receive an accepted projection");
+        };
+        assert!(!ack.accepted);
+        assert_eq!(ack.reason.as_deref(), Some("task_admission_rejected"));
+    }
+}
+
+#[test]
+fn task_admission_storage_failure_closes_channel_without_false_rejection() {
+    use interaction_contracts::desktop::PROTOCOL_VERSION;
+    use interaction_contracts::desktop::ids::{MessageId, ProducerId};
+    use interaction_contracts::desktop::message::{Envelope, Message};
+
+    let (mut shell, _) = shell(false);
+    shell
+        .engine
+        .storage()
+        .read()
+        .execute_batch(
+            "CREATE TRIGGER reject_root_insert BEFORE INSERT ON root_tasks
+             BEGIN SELECT RAISE(ABORT, 'fixture admission failure'); END;",
+        )
+        .unwrap();
+    let request_id = MessageId::new("main-unknown-task").unwrap();
+    let envelope = Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        message_id: request_id,
+        in_reply_to: None,
+        producer: ProducerId::new("main-test").unwrap(),
+        producer_sequence: 1,
+        emitted_ms: 1,
+        trace_id: "trace-main-unknown-task".into(),
+        message: Message::OperatorCommand(OperatorCommand::CreateTask {
+            text: "commit failure must remain unknown".into(),
+        }),
+    };
+    shell.on_event(Event::Supervisor(Inbound::Frame(Box::new(envelope))));
+    shell.drain();
+
+    assert!(
+        shell.exit,
+        "unknown commit status must close the supervisor session"
+    );
+    assert!(shell.engine.faulted().is_some());
+    assert!(
+        shell.supervisor.get_ref().is_empty(),
+        "unknown admission must not send either a negative Ack or a stale projection"
+    );
+    let roots: i64 = shell
+        .engine
+        .storage()
+        .read()
+        .query_row("SELECT COUNT(*) FROM root_tasks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(roots, 0);
 }

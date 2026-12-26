@@ -105,10 +105,15 @@ fn reject_refresh(host: &mut Option<HostConn>, owner: u64, request: &MessageId, 
 
 fn watch_config_with_scope(
     base: &crate::config::NativeConfig,
-    table_scope: &Option<RowTableScope>,
+    table_scope_override: &Option<RowTableScope>,
 ) -> crate::config::NativeConfig {
     let mut config = base.clone();
-    config.table_scope = table_scope.clone();
+    // Main's configured scope is the immutable read policy for this Source
+    // session. RefreshNow(None) clears only the transient row-task override;
+    // it must never widen a scoped watch to the full window tree.
+    config.table_scope = table_scope_override
+        .clone()
+        .or_else(|| base.table_scope.clone());
     config
 }
 
@@ -177,9 +182,7 @@ where
         _ => None,
     };
     let mut watcher: Option<NativeWatch> = None;
-    let mut active_table_scope = watch_config
-        .as_ref()
-        .and_then(|native| native.table_scope.clone());
+    let mut active_table_scope_override: Option<RowTableScope> = None;
     let mut watcher_owner: Option<u64> = None;
     let mut logged_manifest = None;
     let notes = if watch_config.is_some() {
@@ -231,9 +234,7 @@ where
             }
             drop(watcher.take());
             watcher_owner = None;
-            active_table_scope = watch_config
-                .as_ref()
-                .and_then(|native| native.table_scope.clone());
+            active_table_scope_override = None;
             last_watch_record = None;
             logged_manifest = None;
             if let Some(images) = &images {
@@ -334,6 +335,12 @@ where
                         sent &= conn
                             .link
                             .send(Message::StructureSnapshot(Box::new(snapshot)))
+                            .is_ok();
+                    }
+                    if let Some(event) = report.owned_first_save_source_event {
+                        sent &= conn
+                            .link
+                            .send(Message::OwnedFirstSaveSourceEvent(Box::new(event)))
                             .is_ok();
                     }
                     if !sent {
@@ -459,7 +466,7 @@ where
             logged_manifest = None;
             if sent {
                 watcher = Some(NativeWatch::new(
-                    watch_config_with_scope(native, &active_table_scope),
+                    watch_config_with_scope(native, &active_table_scope_override),
                     config.session_epoch,
                     config.clock_domain.clone(),
                     config.clock,
@@ -545,9 +552,7 @@ where
                 }
                 drop(watcher.take());
                 watcher_owner = None;
-                active_table_scope = watch_config
-                    .as_ref()
-                    .and_then(|native| native.table_scope.clone());
+                active_table_scope_override = None;
                 last_watch_record = None;
                 logged_manifest = None;
                 if let Some(images) = &images {
@@ -564,7 +569,7 @@ where
                     && let Some(native) = watch_config.as_ref()
                 {
                     watcher = Some(NativeWatch::new(
-                        watch_config_with_scope(native, &active_table_scope),
+                        watch_config_with_scope(native, &active_table_scope_override),
                         config.session_epoch,
                         config.clock_domain.clone(),
                         config.clock,
@@ -586,6 +591,14 @@ where
                             };
                             let rejection = if command.validate().is_err() {
                                 Some("invalid_table_scope")
+                            } else if watch_config
+                                .as_ref()
+                                .is_some_and(|native| native.owned_first_save_scope.is_some())
+                                || watcher
+                                    .as_ref()
+                                    .is_some_and(NativeWatch::has_admitted_owned_first_save_scope)
+                            {
+                                Some("owned_first_save_watch_is_fixed")
                             } else {
                                 validate_refresh_table_scope(&config, scope).err()
                             };
@@ -595,7 +608,7 @@ where
                                 let SourceCommand::RefreshNow { table_scope } = command else {
                                     unreachable!()
                                 };
-                                active_table_scope = table_scope;
+                                active_table_scope_override = table_scope;
                                 refresh = true;
                                 refresh_requested_at = Some(Instant::now());
                                 refresh_reply = Some((id, envelope.message_id));
@@ -639,6 +652,30 @@ where
                                 }
                             } else {
                                 reject_capture(&mut host, ticket, "capture_unavailable");
+                            }
+                        }
+                        Message::SourceCommand(
+                            command @ SourceCommand::ObserveOwnedFirstSaveStage { .. },
+                        )
+                        | Message::SourceCommand(
+                            command @ SourceCommand::ObserveOwnedFirstSaveSavedDocument { .. },
+                        ) => {
+                            let accepted = !refresh
+                                && watcher.as_ref().is_some_and(|watch| {
+                                    watch.request_owned_first_save(command).is_ok()
+                                });
+                            let reply = if accepted {
+                                Message::CommandAck(CommandAck::ok())
+                            } else {
+                                Message::CommandAck(CommandAck::rejected(
+                                    None,
+                                    "owned_first_save_unavailable",
+                                ))
+                            };
+                            if let Some(conn) = host.as_mut()
+                                && conn.link.reply(&envelope.message_id, reply).is_err()
+                            {
+                                host = None;
                             }
                         }
                         Message::SourceCommand(SourceCommand::CancelCapture {

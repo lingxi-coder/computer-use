@@ -233,6 +233,12 @@ func projectOwnedDocumentURLAttribute(errorCode: Int32?, rawValue: CFTypeRef?,
 
 /// Trusted Host registration is an in-process value, deliberately not Decodable
 /// from NativeRequest or model output.
+enum OwnedDocumentDirectoryPolicy: Sendable, Equatable {
+    case privateTemporary
+    case frozenCatalogOutput
+    case frozenExistingTextEditOutput
+}
+
 struct OwnedDocumentReceiverRegistration: Sendable, Equatable {
     let registrationID: String
     let pid: UInt32
@@ -241,7 +247,7 @@ struct OwnedDocumentReceiverRegistration: Sendable, Equatable {
     let bundleID: String
     let documentCanonicalPath: String
     let documentSHA256: String
-    let privateTemporaryDocument: Bool
+    let directoryPolicy: OwnedDocumentDirectoryPolicy
     let plainTextDocument: Bool
     let targetWasNotPreexisting: Bool
     let processStartedWithinLaunchInterval: Bool
@@ -573,6 +579,17 @@ struct OwnedDocumentAXReader {
         return projectOwnedDocumentURLAttribute(errorCode: raw.errorCode,
             rawValue: raw.value, attempted: raw.attempted, returnedLate: raw.returnedLate,
             timeoutSetupErrorCode: raw.setupErrorCode)
+    }
+
+    /// Reads only the AXDocument status for an untitled document. A successful
+    /// read is deliberately represented as an undecoded failure so no URL/path
+    /// value is interpreted or retained by this observation-only profile.
+    func documentAttributeAbsenceOnly(_ element: AXUIElement) -> OwnedDocumentAXRead<Bool> {
+        let raw = copy(element, attribute: kAXDocumentAttribute)
+        return projectOwnedDocumentAttribute(errorCode: raw.errorCode,
+            actualCFTypeID: raw.value.map(CFGetTypeID), expectedCFTypeID: CFURLGetTypeID(),
+            decodedValue: Optional<Bool>.none, attempted: raw.attempted,
+            returnedLate: raw.returnedLate, timeoutSetupErrorCode: raw.setupErrorCode)
     }
 }
 
@@ -1056,6 +1073,16 @@ private func validOwnedDocumentRegistration(_ registration: OwnedDocumentReceive
         }
         && !path.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
     let digest = registration.documentSHA256
+    let documentName = URL(fileURLWithPath: path).lastPathComponent
+    let firstSaveCatalogName = documentName.range(of: "^cu-mvp-textedit-(0[1-9]|10)\\.txt$", options: .regularExpression) != nil
+    let existingTextEditCatalogName = documentName.range(of: "^cu-mvp-textedit-(1[1-9]|20)\\.txt$", options: .regularExpression) != nil
+    let targetOriginMatchesPolicy: Bool
+    switch registration.directoryPolicy {
+    case .privateTemporary, .frozenCatalogOutput:
+        targetOriginMatchesPolicy = registration.targetWasNotPreexisting
+    case .frozenExistingTextEditOutput:
+        targetOriginMatchesPolicy = !registration.targetWasNotPreexisting
+    }
     return UUID(uuidString: registration.registrationID) != nil
         && registration.pid > 0 && registration.pid <= UInt32(Int32.max)
         && registration.process.seconds > 0
@@ -1066,9 +1093,13 @@ private func validOwnedDocumentRegistration(_ registration: OwnedDocumentReceive
         && URL(fileURLWithPath: path).pathExtension.lowercased() == "txt"
         && digest.utf8.count == 64
         && digest.allSatisfy { $0.isHexDigit }
-        && registration.privateTemporaryDocument
+        && ((registration.directoryPolicy == .privateTemporary && registration.targetWasNotPreexisting)
+            || (registration.directoryPolicy == .frozenCatalogOutput && firstSaveCatalogName
+                && registration.targetWasNotPreexisting)
+            || (registration.directoryPolicy == .frozenExistingTextEditOutput
+                && existingTextEditCatalogName))
+        && targetOriginMatchesPolicy
         && registration.plainTextDocument
-        && registration.targetWasNotPreexisting
         && registration.processStartedWithinLaunchInterval
 }
 

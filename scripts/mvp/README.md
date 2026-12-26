@@ -9,6 +9,45 @@ run still needs a verified environment and release freeze; diagnostic exports
 with placeholder release metadata cannot supply that freeze.
 This module neither supplies navigation workflows nor proves that tasks ran.
 
+## Approved OpenAI remote model baseline
+
+The accepted MVP model profile is remote OpenAI ChatGPT (`provider_profile`:
+`openai-chatgpt`, `model_id`: `gpt-6-luna`) with the original 100 fixture plus
+20 TextEdit identities. This is a baseline choice, not evidence that the MVP
+business run passed. The environment uses a version-2 remote model descriptor;
+sealed version-1 local descriptors remain valid inputs for existing local
+fixtures.
+
+The approved environment records no provider-reported model revision, so
+`provider_revision` is `null` and the freeze derives
+`model_revision_unpinned: true`. A non-null revision is allowed only when the
+provider actually reports it. `null` is not replaced with a model release
+string, request ID, or locally invented weights hash. For remote descriptors,
+`artifact_assets.model` must be canonical JSON for the exact descriptor and is
+bounded to 16 KiB; `artifact_hashes.model` identifies those public descriptor
+bytes, not model weights. The freeze's `model_revision_unpinned` is derived,
+not caller-controlled: it is `null` for local descriptor v1, `true` for remote
+with no reported revision, and `false` for remote with a reported revision.
+That `false` value does not claim that local weights are pinned or that remote
+execution is reproducible beyond the reported model ID/revision.
+
+`knowledge.release` records the actual Host default/published memory release. It
+may be `null` only when the bounded canonical `artifact_assets.knowledge` file
+proves the real pre-root baseline has no default or published release, members,
+pins, quarantine, roots, or published executable task workflows. The frozen
+environment hash binds that exact evidence asset. Unpublished editor drafts are
+preserved and their count must remain unchanged across root admission; they are
+not relabeled as runtime workflows or deleted to claim cold start. Post-root
+evidence must still show a null pin and empty knowledge refs.
+
+The coordinator checks each validated Host receipt's provider/model call rows
+against the frozen remote provider profile and model ID before evaluation. The
+independent evaluator receives the frozen descriptor plus those receipt rows
+and performs the same consistency check. Missing rows and `actual_network_requests`
+remain unknown; a missing row never becomes evidence of zero network traffic.
+The driver continues to receive only the projected user goal and separate
+launcher reset, without the freeze or evaluator truth.
+
 `fixture-reset.mjs` selects one fixture from the frozen 120-record export after
 checking identities, assignments and hashes. It separates the app's startup
 reset from the model's goal. Build the owned application with
@@ -176,12 +215,12 @@ metadata only, and `createFrozenTask({catalog_id, selector})` resolves the exact
 request in Main; it accepts no caller-supplied objective, scope, path or reset.
 
 `scope_compatible` means that the entire request scope can be expressed by the
-current single-control operator contract. A form record must retain both its
-primary control and form context. Compatibility is not application registration,
-execution-domain support, model readiness or business acceptance. LIST, MODAL
-and TextEdit requests remain explicit unsupported entries. FORM and SET requests
-still face Host trusted-pack, domain and Goal checks; only registered targets
-are admitted. No scope is narrowed to make a frozen request executable.
+corresponding operator contract. A form record must retain both its primary
+control and form context. Compatibility is not application registration,
+model readiness or business acceptance. TextEdit first-save identities 01–10
+use their dedicated contract; 11–20 remain unsupported until the overwrite
+confirmation path is implemented. All entries still face their Host trusted-pack,
+domain and Goal checks. No scope is narrowed to make a frozen request executable.
 
 Host schema 7 stores the admitted profile's catalog/selector/source hashes and
 identity in immutable `root_tasks.frozen_profile_json`. Queueing and recovery
@@ -192,12 +231,13 @@ Reserve/Activate and execution gates remain responsible for authority.
 ## Independent Host facts and TextEdit file condition
 
 `host-ledger-evidence.mjs` reads one exact Root from a normal Host database in a
-read-only SQLite transaction against current Host schema 7. Earlier schemas
+read-only SQLite transaction against current Host schema 13. Earlier schemas
 are rejected. It exports raw decision sources and
 decision/attempt/map/outbox references, plus separate S2/Teacher and Computer
 call metadata and the selected Root’s bounded frozen admission identities.
-It does not read task text, Goal/Plan payloads, effect JSON,
-outbox payloads, provider request/response bodies, or event details. Missing
+Bounded Goal/Plan and typed effect fields are projected without raw task text,
+document contents or paths. Outbox payloads, provider request/response bodies,
+and arbitrary event details are not exported. Missing
 S2-to-plan links, local model revisions and actual network request counts remain
 explicitly unknown; admission rows cannot invent those facts.
 
@@ -223,6 +263,27 @@ writes files nor exposes contents to online components. A matching file conditio
 does not prove UI close/reopen, actual overwrite confirmation, scope side
 effects or business completion; those states remain unchecked/unknown until
 the product trace and independent UI auditor establish them.
+
+For TextEdit 01–10, `product-driver.mts` dispatches the ordinary compiled Main
+through `frozenTextEditMainSmoke.cjs`, using only the opaque catalog selection.
+The dedicated `owned-first-save-audit.mjs` checks the five save stages,
+registration handoff, close/reopen, and final Source/EffectResult linkage. The
+generic single-intent audit remains strict: its `intent_mismatch` is not changed
+to accept the dedicated multi-intent chain.
+
+`textedit-evaluator.mjs` accepts the coordinator's standard evaluator arguments
+plus `--document-output-directory`. The coordinator supplies that directory
+from the frozen request; callers cannot override it. After the driver phase
+ends, the evaluator verifies the hashed Host and first-save evidence, rereads
+the exact saved file independently, reruns the dedicated audit, and checks the
+Main, current Source, Stop and scoped cleanup artifacts. Unknown or incomplete
+evidence cannot produce a satisfied verdict. Coordinator process-group cleanup
+does not establish global product resource coverage.
+
+The [local integration record](../../docs/validation/textedit-first-save-audit-local.md)
+distinguishes deterministic Engine/Core evidence from simulated Main and native
+input. It does not establish real TextEdit or full MVP acceptance. The frozen
+100 fixture +20 TextEdit denominator is unchanged.
 
 Aggregate a separately produced report with:
 

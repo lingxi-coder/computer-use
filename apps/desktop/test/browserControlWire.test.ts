@@ -68,6 +68,22 @@ test('Main encoders match Rust-generated browser-control DTO field order and fra
   assert.equal(bodyOf(reply, BROWSER_CONTROL_REPLY_MAGIC), JSON.stringify(goldens.reply));
 });
 
+test('private bootstrap preserves the separately authorized text-input profile through encoding and decoding', async () => {
+  const bootstrap = { ...goldens.bootstrap, browser_page_profile: { kind: 'fixture_text_input' as const } };
+  const encoded = encodeBrowserControlBootstrap(bootstrap);
+  assert.deepEqual(JSON.parse(bodyOf(encoded, BROWSER_CONTROL_BOOTSTRAP_MAGIC)), bootstrap);
+
+  const hello = { ...goldens.hello, browser_page_profile: bootstrap.browser_page_profile };
+  const decoder = new BrowserControlFrameDecoder(bootstrap);
+  const received: { value: BrowserControlHello | null } = { value: null };
+  await decoder.push(jsonFrame(BROWSER_CONTROL_HELLO_MAGIC, hello), async (message) => {
+    assert.equal(message.kind, 'hello');
+    if (message.kind === 'hello') received.value = message.value;
+  });
+  assert.deepEqual(received.value?.browser_page_profile, { kind: 'fixture_text_input' });
+  decoder.dispose();
+});
+
 test('FD3 decoder accepts only authenticated Hello then one correlated increasing Submit at a time', async () => {
   const decoder = new BrowserControlFrameDecoder(goldens.bootstrap);
   const delivered: string[] = [];

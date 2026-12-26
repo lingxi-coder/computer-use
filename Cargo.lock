@@ -416,6 +416,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sim-world",
+ "socket2",
  "tempfile",
  "zeroize",
 ]

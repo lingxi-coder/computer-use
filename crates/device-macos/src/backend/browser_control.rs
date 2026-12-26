@@ -61,7 +61,10 @@ pub struct BrowserControlBackend {
 impl BrowserControlBackend {
     pub fn new(session: BrowserControlSession) -> Result<Self, String> {
         let (stream, profile, scope, channel_generation, next_sequence) = session.into_parts();
-        if profile != BrowserPageProfile::FixtureBackgroundOption
+        if !matches!(
+            profile,
+            BrowserPageProfile::FixtureBackgroundOption | BrowserPageProfile::FixtureTextInput
+        )
             || scope.validate().is_err()
             || next_sequence != 1
         {
@@ -102,11 +105,14 @@ impl BrowserControlBackend {
     fn supported(&self, action: &BrowserAction, context: &BrowserSubmitContext<'_>) -> bool {
         self.ready()
             && self.pending.is_none()
-            && self.profile == BrowserPageProfile::FixtureBackgroundOption
+            && interaction_contracts::desktop::browser::BrowserTargetBinding::profile_binding(
+                self.profile,
+                &context.intent.evidence.binding,
+            )
             && self.scope.as_ref() == context.intent.evidence.scope.as_ref()
             && self.scope.as_ref() == context.authority.evidence.scope.as_ref()
             && context.intent.session_epoch == self.scope.context.session_epoch
-            && context.intent.action == *action
+            && &context.intent.action == action
             && context.intent.validate().is_ok()
             && context.authority.evidence.validate().is_ok()
     }
@@ -509,7 +515,7 @@ mod tests {
         intent: &'a interaction_contracts::desktop::browser_execution::BrowserActionIntent,
         evidence: interaction_contracts::desktop::browser_execution::BrowserExecutionObservation,
     ) -> (BrowserAction, BrowserSubmitContext<'a>) {
-        let action = intent.action;
+        let action = intent.action.clone();
         let command_end_ms = intent.latest_start_ms + intent.duration_ms;
         let context = BrowserSubmitContext {
             intent,

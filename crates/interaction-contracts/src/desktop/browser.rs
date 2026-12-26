@@ -30,6 +30,7 @@ const MAX_FIXTURE_URL_BYTES: usize = 4_096;
 const MAX_ROLE_BYTES: usize = 128;
 const MAX_NAME_BYTES: usize = 512;
 const CHECKBOX_ROLE: &str = "checkbox";
+const TEXTBOX_ROLE: &str = "textbox";
 
 /// The only browser page profile admitted by this protocol revision. It names
 /// a local static fixture, not a model-selected origin or arbitrary website.
@@ -37,6 +38,7 @@ const CHECKBOX_ROLE: &str = "checkbox";
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrowserPageProfile {
     FixtureBackgroundOption,
+    FixtureTextInput,
 }
 
 impl BrowserPageProfile {
@@ -45,15 +47,28 @@ impl BrowserPageProfile {
     }
 
     pub const fn semantic_target(self) -> &'static str {
-        "browser.fixture.background_option"
+        match self {
+            Self::FixtureBackgroundOption => "browser.fixture.background_option",
+            Self::FixtureTextInput => "browser.fixture.text_input",
+        }
     }
 
     pub const fn label(self) -> &'static str {
-        "Background option"
+        match self {
+            Self::FixtureBackgroundOption => "Background option",
+            Self::FixtureTextInput => "Text entry",
+        }
     }
 
     pub const fn role(self) -> &'static str {
-        CHECKBOX_ROLE
+        match self {
+            Self::FixtureBackgroundOption => CHECKBOX_ROLE,
+            Self::FixtureTextInput => TEXTBOX_ROLE,
+        }
+    }
+
+    pub const fn is_text_input(self) -> bool {
+        matches!(self, Self::FixtureTextInput)
     }
 }
 
@@ -279,6 +294,34 @@ pub enum BrowserObservedBool {
     True,
 }
 
+/// The only native text control kinds exposed by the fixed browser fixture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserTextInputKind {
+    InputText,
+    Textarea,
+}
+
+/// DOM-backed text input evidence copied only for an actual top-document
+/// native text input or textarea. Arbitrary page text is never projected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserObservedTextInput {
+    pub kind: BrowserTextInputKind,
+    #[schemars(length(max = 2048))]
+    pub value: String,
+    pub read_only: bool,
+}
+
+impl BrowserObservedTextInput {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.value.len() > 2048 || self.value.contains('\0') {
+            return Err("browser text input value is invalid or exceeds 2048 UTF-8 bytes".into());
+        }
+        Ok(())
+    }
+}
+
 impl BrowserObservedBool {
     const fn known(self) -> Option<bool> {
         match self {
@@ -292,7 +335,8 @@ impl BrowserObservedBool {
 /// One bounded node in the real CDP accessibility tree.
 ///
 /// `role` and `name` are copied only when Chrome returned the corresponding
-/// values. No value/text/action support is projected into this DTO.
+/// values. A bounded value appears only in `text_input` when Main separately
+/// validated the exact DOM node as a supported native text control.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserPageNode {
@@ -311,6 +355,8 @@ pub struct BrowserPageNode {
     pub name: Option<String>,
     pub disabled: BrowserObservedBool,
     pub checked: BrowserObservedBool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_input: Option<BrowserObservedTextInput>,
 }
 
 /// One complete, bounded read of the owned local fixture's page tree.
@@ -408,6 +454,17 @@ impl BrowserPageSnapshot {
                 .is_some_and(|name| !valid_observed_text(name, MAX_NAME_BYTES))
             {
                 return Err("browser page name is empty or unbounded".into());
+            }
+            if let Some(text_input) = &node.text_input {
+                text_input.validate()?;
+                if node.role.as_deref() != Some(TEXTBOX_ROLE)
+                    || node.backend_dom_node_id.is_none_or(|id| id <= 0)
+                {
+                    return Err(
+                        "browser text input evidence requires a textbox with a backend DOM id"
+                            .into(),
+                    );
+                }
             }
             let mut child_ids = HashMap::with_capacity(node.child_ax_node_ids.len());
             for child_id in &node.child_ax_node_ids {
@@ -673,6 +730,321 @@ impl BrowserCheckboxWitness {
     }
 }
 
+/// Read-only semantic binding derived from exactly one unique, enabled,
+/// editable native text input in the fixed fixture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserTextInputBinding {
+    #[schemars(length(min = 1, max = 256))]
+    pub snapshot_id: String,
+    #[schemars(range(min = 1, max = 9_007_199_254_740_991u64))]
+    pub source_sequence: u64,
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub observed_ms: u64,
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub read_finished_ms: u64,
+    #[schemars(length(min = 1, max = 128))]
+    pub clock_domain: String,
+    pub context: BrowserTargetContext,
+    #[schemars(length(min = 68, max = 68))]
+    pub target_context_hash: String,
+    #[schemars(length(min = 1, max = 256))]
+    pub ax_node_id: String,
+    #[schemars(range(min = 1))]
+    pub backend_dom_node_id: i32,
+    pub role: String,
+    #[schemars(length(min = 1, max = 512))]
+    pub name: String,
+    pub disabled: BrowserObservedBool,
+    pub text_input: BrowserObservedTextInput,
+}
+
+impl BrowserTextInputBinding {
+    pub fn validate(&self) -> Result<(), String> {
+        if !valid_identifier(&self.snapshot_id, 256)
+            || self.source_sequence == 0
+            || self.source_sequence > MAX_BROWSER_SAFE_INTEGER
+            || self.observed_ms > MAX_BROWSER_SAFE_INTEGER
+            || self.read_finished_ms > MAX_BROWSER_SAFE_INTEGER
+            || self.read_finished_ms < self.observed_ms
+            || !valid_text(&self.clock_domain, 128)
+            || !valid_identifier(&self.ax_node_id, MAX_CDP_IDENTIFIER_BYTES)
+            || self.backend_dom_node_id <= 0
+            || self.role != TEXTBOX_ROLE
+            || !valid_text(&self.name, MAX_NAME_BYTES)
+            || self.disabled != BrowserObservedBool::False
+            || self.text_input.read_only
+        {
+            return Err(
+                "browser text input binding is invalid or lacks enabled editable state".into(),
+            );
+        }
+        self.context.validate()?;
+        self.text_input.validate()?;
+        if browser_target_context_hash(&self.context)? != self.target_context_hash {
+            return Err("browser text input binding context hash does not match".into());
+        }
+        Ok(())
+    }
+}
+
+/// Read-only proof that a strictly later page read observes the same native
+/// text input in the same browser document and DOM node context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserTextInputWitness {
+    pub binding: BrowserTextInputBinding,
+    #[schemars(length(min = 1, max = 256))]
+    pub snapshot_id: String,
+    #[schemars(range(min = 1, max = 9_007_199_254_740_991u64))]
+    pub source_sequence: u64,
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub observed_ms: u64,
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub read_finished_ms: u64,
+    #[schemars(length(min = 1, max = 128))]
+    pub clock_domain: String,
+    #[schemars(length(min = 68, max = 68))]
+    pub target_context_hash: String,
+    #[schemars(length(min = 1, max = 256))]
+    pub ax_node_id: String,
+    #[schemars(range(min = 1))]
+    pub backend_dom_node_id: i32,
+    pub role: String,
+    #[schemars(length(min = 1, max = 512))]
+    pub name: String,
+    pub ignored: bool,
+    pub disabled: BrowserObservedBool,
+    pub text_input: BrowserObservedTextInput,
+}
+
+impl BrowserTextInputWitness {
+    pub fn validate(&self) -> Result<(), String> {
+        self.binding.validate()?;
+        self.text_input.validate()?;
+        if !valid_identifier(&self.snapshot_id, 256)
+            || self.snapshot_id == self.binding.snapshot_id
+            || self.source_sequence <= self.binding.source_sequence
+            || self.source_sequence > MAX_BROWSER_SAFE_INTEGER
+            || self.observed_ms > MAX_BROWSER_SAFE_INTEGER
+            || self.read_finished_ms > MAX_BROWSER_SAFE_INTEGER
+            || self.read_finished_ms < self.observed_ms
+            || self.observed_ms < self.binding.read_finished_ms
+            || self.clock_domain != self.binding.clock_domain
+            || self.target_context_hash != self.binding.target_context_hash
+            || !valid_identifier(&self.ax_node_id, MAX_CDP_IDENTIFIER_BYTES)
+            || self.ax_node_id != self.binding.ax_node_id
+            || self.backend_dom_node_id <= 0
+            || self.backend_dom_node_id != self.binding.backend_dom_node_id
+            || self.role != TEXTBOX_ROLE
+            || !valid_text(&self.name, MAX_NAME_BYTES)
+            || self.name != self.binding.name
+            || self.ignored
+            || self.disabled != BrowserObservedBool::False
+            || self.text_input.kind != self.binding.text_input.kind
+            || self.text_input.read_only
+        {
+            return Err(
+                "browser text input witness does not preserve its fresh bound target".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The bound target carried by one browser execution observation. The tagged
+/// representation keeps checkbox authority disjoint from text input authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    content = "proof",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum BrowserTargetBinding {
+    Checkbox(BrowserCheckboxBinding),
+    TextInput(BrowserTextInputBinding),
+}
+
+impl From<BrowserCheckboxBinding> for BrowserTargetBinding {
+    fn from(binding: BrowserCheckboxBinding) -> Self {
+        Self::Checkbox(binding)
+    }
+}
+
+impl From<BrowserTextInputBinding> for BrowserTargetBinding {
+    fn from(binding: BrowserTextInputBinding) -> Self {
+        Self::TextInput(binding)
+    }
+}
+
+impl BrowserTargetBinding {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Checkbox(binding) => binding.validate(),
+            Self::TextInput(binding) => binding.validate(),
+        }
+    }
+
+    pub fn snapshot_id(&self) -> &str {
+        match self {
+            Self::Checkbox(binding) => &binding.snapshot_id,
+            Self::TextInput(binding) => &binding.snapshot_id,
+        }
+    }
+
+    pub const fn source_sequence(&self) -> u64 {
+        match self {
+            Self::Checkbox(binding) => binding.source_sequence,
+            Self::TextInput(binding) => binding.source_sequence,
+        }
+    }
+
+    pub const fn observed_ms(&self) -> u64 {
+        match self {
+            Self::Checkbox(binding) => binding.observed_ms,
+            Self::TextInput(binding) => binding.observed_ms,
+        }
+    }
+
+    pub const fn read_finished_ms(&self) -> u64 {
+        match self {
+            Self::Checkbox(binding) => binding.read_finished_ms,
+            Self::TextInput(binding) => binding.read_finished_ms,
+        }
+    }
+
+    pub fn clock_domain(&self) -> &str {
+        match self {
+            Self::Checkbox(binding) => &binding.clock_domain,
+            Self::TextInput(binding) => &binding.clock_domain,
+        }
+    }
+
+    pub fn context(&self) -> &BrowserTargetContext {
+        match self {
+            Self::Checkbox(binding) => &binding.context,
+            Self::TextInput(binding) => &binding.context,
+        }
+    }
+
+    pub fn target_context_hash(&self) -> &str {
+        match self {
+            Self::Checkbox(binding) => &binding.target_context_hash,
+            Self::TextInput(binding) => &binding.target_context_hash,
+        }
+    }
+
+    pub fn ax_node_id(&self) -> &str {
+        match self {
+            Self::Checkbox(binding) => &binding.ax_node_id,
+            Self::TextInput(binding) => &binding.ax_node_id,
+        }
+    }
+
+    pub const fn backend_dom_node_id(&self) -> i32 {
+        match self {
+            Self::Checkbox(binding) => binding.backend_dom_node_id,
+            Self::TextInput(binding) => binding.backend_dom_node_id,
+        }
+    }
+
+    pub fn role(&self) -> &str {
+        match self {
+            Self::Checkbox(binding) => &binding.role,
+            Self::TextInput(binding) => &binding.role,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Checkbox(binding) => &binding.name,
+            Self::TextInput(binding) => &binding.name,
+        }
+    }
+
+    pub const fn disabled(&self) -> BrowserObservedBool {
+        match self {
+            Self::Checkbox(binding) => binding.disabled,
+            Self::TextInput(binding) => binding.disabled,
+        }
+    }
+
+    pub fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Checkbox(left), Self::Checkbox(right)) => {
+                left.context == right.context
+                    && left.target_context_hash == right.target_context_hash
+                    && left.ax_node_id == right.ax_node_id
+                    && left.backend_dom_node_id == right.backend_dom_node_id
+                    && left.role == right.role
+                    && left.name == right.name
+            }
+            (Self::TextInput(left), Self::TextInput(right)) => {
+                left.context == right.context
+                    && left.target_context_hash == right.target_context_hash
+                    && left.ax_node_id == right.ax_node_id
+                    && left.backend_dom_node_id == right.backend_dom_node_id
+                    && left.role == right.role
+                    && left.name == right.name
+                    && left.text_input.kind == right.text_input.kind
+            }
+            _ => false,
+        }
+    }
+
+    pub fn same_observed_value(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Checkbox(left), Self::Checkbox(right)) => {
+                self.same_target(other) && left.checked == right.checked
+            }
+            (Self::TextInput(left), Self::TextInput(right)) => {
+                self.same_target(other)
+                    && left.text_input == right.text_input
+                    && left.disabled == right.disabled
+            }
+            _ => false,
+        }
+    }
+
+    pub fn profile_binding(profile: BrowserPageProfile, binding: &Self) -> bool {
+        matches!(
+            (profile, binding),
+            (
+                BrowserPageProfile::FixtureBackgroundOption,
+                Self::Checkbox(_)
+            ) | (BrowserPageProfile::FixtureTextInput, Self::TextInput(_))
+        )
+    }
+
+    pub fn target_key(&self) -> String {
+        let kind = match self {
+            Self::Checkbox(_) => "checkbox",
+            Self::TextInput(_) => "text_input",
+        };
+        format!("{kind}:{}", self.name())
+    }
+}
+
+/// Derive the fixed-profile browser target from one complete page read.
+pub fn derive_browser_target_binding(
+    snapshot: &BrowserPageSnapshot,
+    profile: BrowserPageProfile,
+) -> Result<BrowserTargetBinding, String> {
+    match profile {
+        BrowserPageProfile::FixtureBackgroundOption => derive_browser_checkbox_binding(
+            snapshot,
+            BrowserPageProfile::FixtureBackgroundOption.label(),
+        )
+        .map(BrowserTargetBinding::Checkbox),
+        BrowserPageProfile::FixtureTextInput => derive_browser_text_input_binding(
+            snapshot,
+            BrowserPageProfile::FixtureTextInput.label(),
+        )
+        .map(BrowserTargetBinding::TextInput),
+    }
+}
+
 /// Derive a source-only checkbox binding from exactly one matching observed
 /// role/name. Unknown disabled or checked state never qualifies.
 pub fn derive_browser_checkbox_binding(
@@ -791,6 +1163,125 @@ pub fn derive_browser_checkbox_witness(
     Ok(witness)
 }
 
+/// Derive a source-only binding from exactly one observed native text box.
+/// Presence of the DOM-backed `text_input` payload certifies that the trusted
+/// Main source inspected a top-document `<input type=text>` or `<textarea>`;
+/// password and contenteditable controls never populate it.
+pub fn derive_browser_text_input_binding(
+    snapshot: &BrowserPageSnapshot,
+    expected_name: &str,
+) -> Result<BrowserTextInputBinding, String> {
+    snapshot.validate()?;
+    if !valid_text(expected_name, MAX_NAME_BYTES) {
+        return Err("browser text input name selector is empty or unbounded".into());
+    }
+    let mut candidates = snapshot.nodes.iter().filter(|node| {
+        node.role.as_deref() == Some(TEXTBOX_ROLE) && node.name.as_deref() == Some(expected_name)
+    });
+    let Some(node) = candidates.next() else {
+        return Err("browser text input role/name selector has no observed match".into());
+    };
+    if candidates.next().is_some() {
+        return Err("browser text input role/name selector is ambiguous".into());
+    }
+    let Some(backend_dom_node_id) = node.backend_dom_node_id.filter(|id| *id > 0) else {
+        return Err("browser text input has no actual backend DOM node id".into());
+    };
+    let Some(text_input) = node.text_input.as_ref() else {
+        return Err("browser textbox is not an observed supported native text input".into());
+    };
+    if node.ignored || node.disabled != BrowserObservedBool::False || text_input.read_only {
+        return Err("browser text input is ignored, disabled or read-only".into());
+    }
+    let binding = BrowserTextInputBinding {
+        snapshot_id: snapshot.snapshot_id.clone(),
+        source_sequence: snapshot.source_sequence,
+        observed_ms: snapshot.observed_ms,
+        read_finished_ms: snapshot.read_finished_ms,
+        clock_domain: snapshot.clock_domain.clone(),
+        context: snapshot.context.clone(),
+        target_context_hash: snapshot.target_context_hash.clone(),
+        ax_node_id: node.ax_node_id.clone(),
+        backend_dom_node_id,
+        role: TEXTBOX_ROLE.into(),
+        name: expected_name.into(),
+        disabled: node.disabled,
+        text_input: text_input.clone(),
+    };
+    binding.validate()?;
+    Ok(binding)
+}
+
+/// Derive a fresh, read-only witness for the same exact native text input.
+/// The later read may contain a different value, which the caller compares to
+/// the fixed goal independently of the action receipt.
+pub fn derive_browser_text_input_witness(
+    binding: &BrowserTextInputBinding,
+    snapshot: &BrowserPageSnapshot,
+) -> Result<BrowserTextInputWitness, String> {
+    binding.validate()?;
+    snapshot.validate()?;
+    if snapshot.source_sequence <= binding.source_sequence
+        || snapshot.observed_ms < binding.read_finished_ms
+        || snapshot.clock_domain != binding.clock_domain
+        || snapshot.snapshot_id == binding.snapshot_id
+        || snapshot.context != binding.context
+        || snapshot.target_context_hash != binding.target_context_hash
+    {
+        return Err(
+            "browser text input witness requires a fresh read in the same target context".into(),
+        );
+    }
+    if snapshot
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.role.as_deref() == Some(TEXTBOX_ROLE)
+                && node.name.as_deref() == Some(binding.name.as_str())
+        })
+        .count()
+        != 1
+    {
+        return Err("browser text input witness role/name selector is not unique".into());
+    }
+    let mut matches = snapshot.nodes.iter().filter(|node| {
+        node.ax_node_id == binding.ax_node_id
+            && node.backend_dom_node_id == Some(binding.backend_dom_node_id)
+    });
+    let Some(node) = matches.next() else {
+        return Err(
+            "browser text input witness cannot find the exact bound AX and DOM nodes".into(),
+        );
+    };
+    if matches.next().is_some()
+        || node.role.as_deref() != Some(TEXTBOX_ROLE)
+        || node.name.as_deref() != Some(binding.name.as_str())
+    {
+        return Err("browser text input witness target node changed or became ambiguous".into());
+    }
+    let Some(text_input) = node.text_input.as_ref() else {
+        return Err("browser text input witness lacks native control state".into());
+    };
+    let witness = BrowserTextInputWitness {
+        binding: binding.clone(),
+        snapshot_id: snapshot.snapshot_id.clone(),
+        source_sequence: snapshot.source_sequence,
+        observed_ms: snapshot.observed_ms,
+        read_finished_ms: snapshot.read_finished_ms,
+        clock_domain: snapshot.clock_domain.clone(),
+        target_context_hash: snapshot.target_context_hash.clone(),
+        ax_node_id: node.ax_node_id.clone(),
+        backend_dom_node_id: binding.backend_dom_node_id,
+        role: TEXTBOX_ROLE.into(),
+        name: binding.name.clone(),
+        ignored: node.ignored,
+        disabled: node.disabled,
+        text_input: text_input.clone(),
+    };
+    witness.validate()?;
+    Ok(witness)
+}
+
 /// Small native-free page snapshots for the private browser contract exporter.
 /// They cover fixed ASCII identity, UTF-8 identity text, and an escaped local
 /// file URL while keeping the page content limited to this public fixture.
@@ -831,7 +1322,7 @@ pub fn browser_contract_golden_snapshots() -> Result<Vec<BrowserPageSnapshot>, S
         },
     ];
 
-    contexts
+    let mut snapshots = contexts
         .into_iter()
         .enumerate()
         .map(|(index, context)| {
@@ -856,6 +1347,7 @@ pub fn browser_contract_golden_snapshots() -> Result<Vec<BrowserPageSnapshot>, S
                         name: Some("Owned Headless Source Fixture".into()),
                         disabled: BrowserObservedBool::Unknown,
                         checked: BrowserObservedBool::Unknown,
+                        text_input: None,
                     },
                     BrowserPageNode {
                         ax_node_id: "checkbox-ax".into(),
@@ -867,13 +1359,44 @@ pub fn browser_contract_golden_snapshots() -> Result<Vec<BrowserPageSnapshot>, S
                         name: Some("Background option".into()),
                         disabled: BrowserObservedBool::Unknown,
                         checked: BrowserObservedBool::False,
+                        text_input: None,
                     },
                 ],
             };
             snapshot.validate()?;
             Ok(snapshot)
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+
+    // Preserve the historical checkbox snapshots byte-for-byte and append
+    // one separate native text-input golden for cross-language validation.
+    let mut text_input_snapshot = snapshots[0].clone();
+    text_input_snapshot.snapshot_id = "text-input-golden".into();
+    text_input_snapshot.source_sequence = 4;
+    text_input_snapshot.observed_ms = 140;
+    text_input_snapshot.read_finished_ms = 145;
+    text_input_snapshot.nodes[0]
+        .child_ax_node_ids
+        .push("text-input-ax".into());
+    text_input_snapshot.nodes.push(BrowserPageNode {
+        ax_node_id: "text-input-ax".into(),
+        backend_dom_node_id: Some(23),
+        parent_ax_node_id: Some("root-ax".into()),
+        child_ax_node_ids: Vec::new(),
+        ignored: false,
+        role: Some(TEXTBOX_ROLE.into()),
+        name: Some("Text entry".into()),
+        disabled: BrowserObservedBool::False,
+        checked: BrowserObservedBool::Unknown,
+        text_input: Some(BrowserObservedTextInput {
+            kind: BrowserTextInputKind::InputText,
+            value: String::new(),
+            read_only: false,
+        }),
+    });
+    text_input_snapshot.validate()?;
+    snapshots.push(text_input_snapshot);
+    Ok(snapshots)
 }
 
 fn valid_identifier(value: &str, max_bytes: usize) -> bool {
@@ -1006,6 +1529,7 @@ mod tests {
                     name: None,
                     disabled: BrowserObservedBool::Unknown,
                     checked: BrowserObservedBool::Unknown,
+                    text_input: None,
                 },
                 BrowserPageNode {
                     ax_node_id: "ax-checkbox".into(),
@@ -1017,9 +1541,38 @@ mod tests {
                     name: Some("Background option".into()),
                     disabled: BrowserObservedBool::False,
                     checked: BrowserObservedBool::False,
+                    text_input: None,
                 },
             ],
         }
+    }
+
+    fn snapshot_with_text_input(
+        sequence: u64,
+        context: BrowserTargetContext,
+        value: &str,
+    ) -> BrowserPageSnapshot {
+        let mut snapshot = snapshot(sequence, context);
+        snapshot.nodes[0]
+            .child_ax_node_ids
+            .push("ax-text-input".into());
+        snapshot.nodes.push(BrowserPageNode {
+            ax_node_id: "ax-text-input".into(),
+            backend_dom_node_id: Some(23),
+            parent_ax_node_id: Some("ax-root".into()),
+            child_ax_node_ids: Vec::new(),
+            ignored: false,
+            role: Some(TEXTBOX_ROLE.into()),
+            name: Some("Text entry".into()),
+            disabled: BrowserObservedBool::False,
+            checked: BrowserObservedBool::Unknown,
+            text_input: Some(BrowserObservedTextInput {
+                kind: BrowserTextInputKind::InputText,
+                value: value.into(),
+                read_only: false,
+            }),
+        });
+        snapshot
     }
 
     #[test]
@@ -1143,7 +1696,7 @@ mod tests {
     #[test]
     fn exported_golden_snapshots_cover_ascii_unicode_and_escaped_file_url_without_native_fields() {
         let snapshots = browser_contract_golden_snapshots().unwrap();
-        assert_eq!(snapshots.len(), 3);
+        assert_eq!(snapshots.len(), 4);
         assert_eq!(
             snapshots[0].target_context_hash,
             "tc1:450a130de5f22e3324cecd731df368361f9752d80c456bd869becba691ab3b72"
@@ -1163,6 +1716,15 @@ mod tests {
                 .fixture_file_url
                 .contains("%20space%20%23%25")
         );
+        assert_eq!(snapshots[3].snapshot_id, "text-input-golden");
+        assert!(matches!(
+            snapshots[3].nodes[2].text_input.as_ref(),
+            Some(BrowserObservedTextInput {
+                kind: BrowserTextInputKind::InputText,
+                value,
+                read_only: false,
+            }) if value.is_empty()
+        ));
         for snapshot in snapshots {
             snapshot.validate().unwrap();
             let json = serde_json::to_value(snapshot).unwrap();
@@ -1227,6 +1789,7 @@ mod tests {
             name: None,
             disabled: BrowserObservedBool::Unknown,
             checked: BrowserObservedBool::Unknown,
+            text_input: None,
         });
         cycle.nodes.push(BrowserPageNode {
             ax_node_id: "ax-cycle-b".into(),
@@ -1238,6 +1801,7 @@ mod tests {
             name: None,
             disabled: BrowserObservedBool::Unknown,
             checked: BrowserObservedBool::Unknown,
+            text_input: None,
         });
         assert!(cycle.validate().is_err());
     }
@@ -1291,6 +1855,77 @@ mod tests {
         duplicate.parent_ax_node_id = Some("ax-root".into());
         ambiguous.nodes.push(duplicate);
         assert!(derive_browser_checkbox_binding(&ambiguous, "Background option").is_err());
+    }
+
+    #[test]
+    fn text_input_binding_is_limited_to_one_enabled_editable_native_textbox_and_fresh_witness() {
+        let original = snapshot_with_text_input(1, context(), "");
+        original.validate().unwrap();
+        let binding =
+            derive_browser_target_binding(&original, BrowserPageProfile::FixtureTextInput).unwrap();
+        let BrowserTargetBinding::TextInput(binding) = binding else {
+            panic!("text input profile must produce the tagged text input proof")
+        };
+        assert_eq!(binding.name, "Text entry");
+        assert_eq!(binding.role, "textbox");
+        assert_eq!(binding.backend_dom_node_id, 23);
+        assert_eq!(binding.text_input.value, "");
+
+        let later = snapshot_with_text_input(2, context(), "Hello");
+        later.validate().unwrap();
+        let witness = derive_browser_text_input_witness(&binding, &later).unwrap();
+        assert_eq!(witness.source_sequence, 2);
+        assert_eq!(witness.backend_dom_node_id, binding.backend_dom_node_id);
+        assert_eq!(witness.text_input.value, "Hello");
+
+        let mut read_only = original.clone();
+        read_only.nodes[2].text_input.as_mut().unwrap().read_only = true;
+        assert!(read_only.validate().is_ok());
+        assert!(derive_browser_text_input_binding(&read_only, "Text entry").is_err());
+
+        let mut disabled = original.clone();
+        disabled.nodes[2].disabled = BrowserObservedBool::True;
+        assert!(derive_browser_text_input_binding(&disabled, "Text entry").is_err());
+
+        // Password and other unsupported/native non-text controls carry no
+        // text value payload, so a textbox role alone never authorizes input.
+        let mut unsupported_native_type = original.clone();
+        unsupported_native_type.nodes[2].text_input = None;
+        assert!(derive_browser_text_input_binding(&unsupported_native_type, "Text entry").is_err());
+        assert!(
+            serde_json::from_value::<BrowserTextInputKind>(serde_json::json!("password")).is_err()
+        );
+
+        let mut duplicate = original.clone();
+        let mut duplicate_node = duplicate.nodes[2].clone();
+        duplicate_node.ax_node_id = "ax-text-input-duplicate".into();
+        duplicate_node.backend_dom_node_id = Some(24);
+        duplicate_node.parent_ax_node_id = Some("ax-root".into());
+        duplicate.nodes[0]
+            .child_ax_node_ids
+            .push(duplicate_node.ax_node_id.clone());
+        duplicate.nodes.push(duplicate_node);
+        assert!(derive_browser_text_input_binding(&duplicate, "Text entry").is_err());
+    }
+
+    #[test]
+    fn text_input_values_use_utf8_byte_bounds_and_allow_empty_clearing() {
+        let mut boundary = snapshot_with_text_input(1, context(), "");
+        let exact = format!("{}ab", "界".repeat(682));
+        assert_eq!(exact.len(), 2_048);
+        boundary.nodes[2].text_input.as_mut().unwrap().value = exact.clone();
+        boundary.validate().unwrap();
+        let binding = derive_browser_text_input_binding(&boundary, "Text entry").unwrap();
+        assert_eq!(binding.text_input.value, exact);
+
+        let mut too_long = boundary;
+        too_long.nodes[2].text_input.as_mut().unwrap().value = "界".repeat(683);
+        assert!(too_long.validate().is_err());
+
+        let empty = snapshot_with_text_input(2, context(), "");
+        empty.validate().unwrap();
+        let empty_binding = derive_browser_text_input_binding(&empty, "Text entry").unwrap();
+        assert_eq!(empty_binding.text_input.value, "");
     }
 
     #[test]
@@ -1360,6 +1995,7 @@ mod tests {
                     name: None,
                     disabled: BrowserObservedBool::Unknown,
                     checked: BrowserObservedBool::Unknown,
+                    text_input: None,
                 });
             }
         }
@@ -1382,6 +2018,7 @@ mod tests {
                 name: Some("n".repeat(MAX_NAME_BYTES)),
                 disabled: BrowserObservedBool::Unknown,
                 checked: BrowserObservedBool::Unknown,
+                text_input: None,
             });
         }
         too_large.nodes.insert(
@@ -1396,6 +2033,7 @@ mod tests {
                 name: None,
                 disabled: BrowserObservedBool::Unknown,
                 checked: BrowserObservedBool::Unknown,
+                text_input: None,
             },
         );
         assert!(too_large.validate().is_err());

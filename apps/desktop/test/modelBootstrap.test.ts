@@ -108,3 +108,11 @@ test('child environment strips provider secrets, overrides and proxy variables',
     ANTHROPIC_API_KEY: 'other-key', ANTHROPIC_BASE_URL: 'https://other.invalid', HOME: '/another-product', HTTPS_PROXY: 'https://proxy.invalid', CU_MODEL: 'other-model' };
   assert.deepEqual(hostEnvironment(parent), { PATH: '/usr/bin', TMPDIR: '/tmp', LANG: 'en_US.UTF-8' });
 });
+
+test('child row diagnostics require the exact content-free opt-in', () => {
+  assert.deepEqual(hostEnvironment({ CU_ROW_EVIDENCE_DIAGNOSTICS: '1', OPENAI_API_KEY: 'secret' }),
+    { CU_ROW_EVIDENCE_DIAGNOSTICS: '1' });
+  for (const value of ['', '0', 'true', '1\n']) {
+    assert.deepEqual(hostEnvironment({ CU_ROW_EVIDENCE_DIAGNOSTICS: value }), {});
+  }
+});

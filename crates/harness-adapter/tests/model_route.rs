@@ -54,6 +54,8 @@ fn request() -> PlanningRequest {
         context: PlanningContext {
             user_text: "inspect this task".into(),
             allowed_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
             unknown_items: vec![],
             allowed_skills: vec!["ui.revisit".into()],
             recent_failures: vec![],

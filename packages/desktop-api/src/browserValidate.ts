@@ -6,6 +6,9 @@ import type {
   BrowserExecutionObservation,
 } from './generated/envelope.js';
 import type {
+  BrowserTargetBinding,
+  BrowserTextInputBinding,
+  BrowserObservedTextInput,
   BrowserCheckboxBinding,
   BrowserPageSnapshot,
   BrowserReadScope,
@@ -25,6 +28,7 @@ const MAX_BROWSER_OBSERVATION_TTL_MS = 2_000;
 const MAX_BROWSER_DEPENDENCIES = 16;
 const MAX_BROWSER_DEPENDENCY_NAME_BYTES = 64;
 const MAX_BROWSER_TEXT_BYTES = 256;
+const MAX_BROWSER_TEXT_VALUE_BYTES = 2_048;
 const MAX_NODES = 2_048;
 const MAX_CHILDREN_PER_NODE = 2_048;
 const MAX_EDGES = 8_192;
@@ -267,6 +271,34 @@ function canonicalCheckboxBinding(binding: BrowserCheckboxBinding): BrowserCheck
   };
 }
 
+function canonicalTextInputState(state: BrowserObservedTextInput): BrowserObservedTextInput {
+  return { kind: state.kind, value: state.value, read_only: state.read_only };
+}
+
+function canonicalTextInputBinding(binding: BrowserTextInputBinding): BrowserTextInputBinding {
+  return {
+    snapshot_id: binding.snapshot_id,
+    source_sequence: binding.source_sequence,
+    observed_ms: binding.observed_ms,
+    read_finished_ms: binding.read_finished_ms,
+    clock_domain: binding.clock_domain,
+    context: canonicalTargetContext(binding.context),
+    target_context_hash: binding.target_context_hash,
+    ax_node_id: binding.ax_node_id,
+    backend_dom_node_id: binding.backend_dom_node_id,
+    role: binding.role,
+    name: binding.name,
+    disabled: binding.disabled,
+    text_input: canonicalTextInputState(binding.text_input),
+  };
+}
+
+function canonicalTargetBinding(binding: BrowserTargetBinding): BrowserTargetBinding {
+  return binding.kind === 'checkbox'
+    ? { kind: 'checkbox', proof: canonicalCheckboxBinding(binding.proof) }
+    : { kind: 'text_input', proof: canonicalTextInputBinding(binding.proof) };
+}
+
 function canonicalReadScopeJson(scope: BrowserReadScope): string {
   return JSON.stringify(canonicalReadScope(scope))!;
 }
@@ -289,7 +321,7 @@ function canonicalDependenciesJson(dependencies: Readonly<Record<string, number 
 }
 
 function canonicalExecutionObservationJson(observation: BrowserExecutionObservation): string {
-  const binding = canonicalCheckboxBinding(observation.binding);
+  const binding = canonicalTargetBinding(observation.binding);
   const surface = { id: observation.surface.id, epoch: observation.surface.epoch };
   const bindingJson = JSON.stringify(binding)!;
   return `{"observation_id":${JSON.stringify(observation.observation_id)}`
@@ -305,7 +337,9 @@ function canonicalExecutionObservationJson(observation: BrowserExecutionObservat
 
 function canonicalActionIntentJson(intent: BrowserActionIntent): string {
   const permit = { id: intent.permit.id, generation: intent.permit.generation };
-  const action = { type: intent.action.type, checked: intent.action.checked };
+  const action = intent.action.type === 'set_checkbox'
+    ? { type: intent.action.type, checked: intent.action.checked }
+    : { type: intent.action.type, value: intent.action.value };
   return `{"intent_id":${JSON.stringify(intent.intent_id)}`
     + `,"attempt_id":${JSON.stringify(intent.attempt_id)}`
     + `,"task_id":${JSON.stringify(intent.task_id)}`
@@ -319,7 +353,7 @@ function canonicalActionIntentJson(intent: BrowserActionIntent): string {
     + `,"action":${JSON.stringify(action)}}`;
 }
 
-function validCheckboxBindingScalars(binding: BrowserCheckboxBinding): string | undefined {
+function validBindingIdentityScalars(binding: BrowserCheckboxBinding | BrowserTextInputBinding): string | undefined {
   if (!validIdentifier(binding.snapshot_id, 256)
     || !Number.isSafeInteger(binding.source_sequence)
     || binding.source_sequence <= 0
@@ -335,15 +369,52 @@ function validCheckboxBindingScalars(binding: BrowserCheckboxBinding): string | 
     || !Number.isInteger(binding.backend_dom_node_id)
     || binding.backend_dom_node_id <= 0
     || binding.backend_dom_node_id > 2_147_483_647
-    || binding.role !== 'checkbox'
+    || (binding.role !== 'checkbox' && binding.role !== 'textbox')
     || !validText(binding.name, 512)
-    || binding.disabled !== 'false'
-    || typeof binding.checked !== 'boolean') {
-    return 'browser checkbox binding is invalid or lacks observed enabled state';
+    || binding.disabled !== 'false') {
+    return 'browser target binding is invalid or lacks observed enabled state';
   }
   const contextError = validContext(binding.context);
   if (contextError) return contextError;
   return undefined;
+}
+
+function validTextInputState(state: BrowserObservedTextInput, editable: boolean): boolean {
+  return (state.kind === 'input_text' || state.kind === 'textarea')
+    && typeof state.value === 'string'
+    && byteLength(state.value) <= MAX_BROWSER_TEXT_VALUE_BYTES
+    && !hasUnpairedSurrogate(state.value)
+    && !state.value.includes('\0')
+    && typeof state.read_only === 'boolean'
+    && (!editable || !state.read_only);
+}
+
+function validTargetBinding(binding: BrowserTargetBinding): string | undefined {
+  if (binding.kind === 'checkbox') {
+    const error = validBindingIdentityScalars(binding.proof);
+    if (error) return error;
+    if (binding.proof.role !== 'checkbox'
+      || binding.proof.name !== 'Background option'
+      || typeof binding.proof.checked !== 'boolean') {
+      return 'browser checkbox binding is invalid or lacks the fixed observed checkbox state';
+    }
+    return undefined;
+  }
+  const error = validBindingIdentityScalars(binding.proof);
+  if (error) return error;
+  if (binding.proof.role !== 'textbox'
+    || binding.proof.name !== 'Text entry'
+    || !validTextInputState(binding.proof.text_input, true)) {
+    return 'browser text input binding is invalid or lacks the fixed editable native text input state';
+  }
+  return undefined;
+}
+
+function browserTextValue(value: unknown): value is string {
+  return typeof value === 'string'
+    && byteLength(value) <= MAX_BROWSER_TEXT_VALUE_BYTES
+    && !hasUnpairedSurrogate(value)
+    && !value.includes('\0');
 }
 
 function contextsEqual(left: BrowserTargetContext, right: BrowserTargetContext): boolean {
@@ -370,8 +441,9 @@ export async function validateBrowserExecutionObservation(
   const observation = value as BrowserExecutionObservation;
   const scopeValidation = validateBrowserReadScope(observation.scope);
   if (!scopeValidation.ok) return { ok: false, errors: scopeValidation.errors };
-  const bindingError = validCheckboxBindingScalars(observation.binding);
+  const bindingError = validTargetBinding(observation.binding);
   if (bindingError) return { ok: false, errors: [bindingError] };
+  const proof = observation.binding.proof;
   if (!validIdentifier(observation.observation_id, MAX_BROWSER_TEXT_BYTES)
     || !Number.isSafeInteger(observation.environment_revision)
     || observation.environment_revision <= 0
@@ -379,20 +451,15 @@ export async function validateBrowserExecutionObservation(
     || !validIdentifier(observation.binding_ref, 256)
     || observation.surface.id !== observation.scope.context.page_target_id
     || observation.surface.epoch !== observation.scope.context.session_epoch
-    || observation.observation_id !== observation.binding.snapshot_id
-    || !contextsEqual(observation.binding.context, observation.scope.context)
-    || observation.binding.clock_domain !== observation.scope.clock_domain
-    || observation.binding.observed_ms < observation.scope.issued_ms) {
+    || observation.observation_id !== proof.snapshot_id
+    || !contextsEqual(proof.context, observation.scope.context)
+    || proof.clock_domain !== observation.scope.clock_domain
+    || proof.observed_ms < observation.scope.issued_ms) {
     return { ok: false, errors: ['browser execution observation differs from its installed scope or binding'] };
   }
-  if (observation.binding.role !== 'checkbox'
-    || observation.binding.name !== 'Background option'
-    || observation.binding.disabled !== 'false') {
-    return { ok: false, errors: ['browser execution observation requires the fixed enabled checkbox'] };
-  }
-  const maximumValidUntil = observation.binding.observed_ms + MAX_BROWSER_OBSERVATION_TTL_MS;
+  const maximumValidUntil = proof.observed_ms + MAX_BROWSER_OBSERVATION_TTL_MS;
   if (!Number.isSafeInteger(observation.valid_until_ms)
-    || observation.valid_until_ms < observation.binding.read_finished_ms
+    || observation.valid_until_ms < proof.read_finished_ms
     || observation.valid_until_ms > maximumValidUntil) {
     return { ok: false, errors: ['browser observation validity exceeds its read interval or two-second bound'] };
   }
@@ -415,7 +482,7 @@ export async function validateBrowserExecutionObservation(
   } catch (error) {
     return { ok: false, errors: [error instanceof Error ? error.message : 'browser target context hash could not be computed'] };
   }
-  if (observation.binding.target_context_hash !== expectedHash) {
+  if (proof.target_context_hash !== expectedHash) {
     return { ok: false, errors: ['browser execution binding context hash does not match its installed scope'] };
   }
   if (byteLength(canonicalExecutionObservationJson(observation)) > MAX_BROWSER_OBSERVATION_BYTES) {
@@ -424,7 +491,7 @@ export async function validateBrowserExecutionObservation(
   return { ok: true, value: observation };
 }
 
-/** Validates a bounded checkbox action against its exact live browser evidence. */
+/** Validates a bounded browser control action against its exact live evidence. */
 export async function validateBrowserActionIntent(value: unknown): Promise<Validation<BrowserActionIntent>> {
   if (!validateActionIntentSchema(value)) {
     return { ok: false, errors: schemaErrors(validateActionIntentSchema) };
@@ -451,12 +518,27 @@ export async function validateBrowserActionIntent(value: unknown): Promise<Valid
     return { ok: false, errors: ['browser intent end exceeds the JS-safe time range'] };
   }
   const actionEnd = intent.latest_start_ms + intent.duration_ms;
-  if (intent.latest_start_ms < intent.evidence.binding.read_finished_ms
+  if (intent.latest_start_ms < intent.evidence.binding.proof.read_finished_ms
     || actionEnd > intent.evidence.valid_until_ms) {
     return { ok: false, errors: ['browser action window must fit after its evidence read and before expiry'] };
   }
-  if (intent.action.checked === intent.evidence.binding.checked) {
-    return { ok: false, errors: ['browser checkbox action must change the observed value'] };
+  if (intent.action.type === 'set_checkbox') {
+    if (intent.evidence.binding.kind !== 'checkbox') {
+      return { ok: false, errors: ['browser checkbox action requires its exact checkbox binding'] };
+    }
+    if (intent.action.checked === intent.evidence.binding.proof.checked) {
+      return { ok: false, errors: ['browser checkbox action must change the observed value'] };
+    }
+  } else {
+    if (intent.evidence.binding.kind !== 'text_input') {
+      return { ok: false, errors: ['browser text action requires its exact text input binding'] };
+    }
+    if (!browserTextValue(intent.action.value)) {
+      return { ok: false, errors: ['browser text action is invalid or exceeds 2048 UTF-8 bytes'] };
+    }
+    if (intent.action.value === intent.evidence.binding.proof.text_input.value) {
+      return { ok: false, errors: ['browser text action must change the observed value'] };
+    }
   }
   if (byteLength(canonicalActionIntentJson(intent)) > MAX_BROWSER_INTENT_BYTES) {
     return { ok: false, errors: ['browser action intent exceeds 32 KiB'] };
@@ -478,6 +560,7 @@ function canonicalSnapshotJson(value: BrowserPageSnapshot): string {
     name: node.name ?? null,
     disabled: node.disabled,
     checked: node.checked,
+    ...(node.text_input == null ? {} : { text_input: canonicalTextInputState(node.text_input) }),
   }));
   return JSON.stringify({
     snapshot_id: value.snapshot_id,
@@ -538,6 +621,12 @@ function validateSnapshotSemantics(snapshot: BrowserPageSnapshot): string | unde
     if (edgeCount > MAX_EDGES) return 'browser page aggregate edge count exceeds its bound';
     if (node.role != null && !boundedString(node.role, 128, true)) return 'browser page role is unbounded or contains control characters';
     if (node.name != null && !boundedString(node.name, 512, true)) return 'browser page name is unbounded or contains control characters';
+    if (node.text_input != null
+      && (node.role !== 'textbox'
+        || node.backend_dom_node_id == null
+        || !validTextInputState(node.text_input, false))) {
+      return 'browser text input evidence requires a native textbox with a valid bounded value';
+    }
 
     const childIds = new Set<string>();
     for (const childId of node.child_ax_node_ids) {

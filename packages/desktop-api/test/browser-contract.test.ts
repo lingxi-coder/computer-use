@@ -56,19 +56,22 @@ async function executionObservation(): Promise<BrowserExecutionObservation> {
     environment_revision: 4,
     binding_ref: 'binding-background-option',
     binding: {
-      snapshot_id: 'browser-snapshot-2',
-      source_sequence: 2,
-      observed_ms: 120,
-      read_finished_ms: 125,
-      clock_domain: scope.clock_domain,
-      context: targetContext,
-      target_context_hash: targetContextHash,
-      ax_node_id: 'checkbox-ax-17',
-      backend_dom_node_id: 17,
-      role: 'checkbox',
-      name: 'Background option',
-      disabled: 'false',
-      checked: false,
+      kind: 'checkbox',
+      proof: {
+        snapshot_id: 'browser-snapshot-2',
+        source_sequence: 2,
+        observed_ms: 120,
+        read_finished_ms: 125,
+        clock_domain: scope.clock_domain,
+        context: targetContext,
+        target_context_hash: targetContextHash,
+        ax_node_id: 'checkbox-ax-17',
+        backend_dom_node_id: 17,
+        role: 'checkbox',
+        name: 'Background option',
+        disabled: 'false',
+        checked: false,
+      },
     },
     valid_until_ms: 200,
     freshness: 'verified',
@@ -152,6 +155,27 @@ test('browser page snapshot accepts a complete reciprocal tree and preserves unk
   assert.equal(value.nodes[0].disabled, 'unknown');
   assert.equal(value.nodes[1]!.name, '');
   for (const golden of rustGoldens()) assert.equal((await validateBrowserPageSnapshot(golden)).ok, true);
+});
+
+test('Rust text-input golden contains only bounded native textbox value evidence', async () => {
+  const golden = rustGoldens().find((item) => item.snapshot_id === 'text-input-golden');
+  assert.ok(golden, 'the Rust exporter includes a dedicated text-input snapshot');
+  const result = await validateBrowserPageSnapshot(golden);
+  assert.equal(result.ok, true);
+  const [textInput] = golden.nodes.filter((node) => node.name === 'Text entry');
+  assert.ok(textInput);
+  assert.equal(textInput.role, 'textbox');
+  assert.equal(textInput.backend_dom_node_id, 23);
+  assert.deepEqual(textInput.text_input, {
+    kind: 'input_text',
+    value: '',
+    read_only: false,
+  });
+
+  const unsupportedType = copy(golden);
+  unsupportedType.nodes.find((node) => node.name === 'Text entry')!.text_input!.kind = 'password' as never;
+  assert.equal((await validateBrowserPageSnapshot(unsupportedType)).ok, false,
+    'password fields cannot use the native text-input evidence tag');
 });
 
 test('browser snapshots reject a stale hash and changed session or document identity', async () => {
@@ -318,19 +342,19 @@ test('browser execution observations require the exact verified enabled checkbox
   changedObservationId.observation_id = 'another-snapshot';
   invalid.push(changedObservationId);
   const foreignBinding = copy(valid);
-  foreignBinding.binding.context.document_loader_id = 'foreign-document';
+  foreignBinding.binding.proof.context.document_loader_id = 'foreign-document';
   invalid.push(foreignBinding);
   const staleHash = copy(valid);
-  staleHash.binding.target_context_hash = `tc1:${'0'.repeat(64)}`;
+  staleHash.binding.proof.target_context_hash = `tc1:${'0'.repeat(64)}`;
   invalid.push(staleHash);
   const differentClock = copy(valid);
-  differentClock.binding.clock_domain = 'other-clock';
+  differentClock.binding.proof.clock_domain = 'other-clock';
   invalid.push(differentClock);
   const unknownDisabled = copy(valid);
-  unknownDisabled.binding.disabled = 'unknown';
+  unknownDisabled.binding.proof.disabled = 'unknown';
   invalid.push(unknownDisabled);
   const wrongName = copy(valid);
-  wrongName.binding.name = 'Other option';
+  wrongName.binding.proof.name = 'Other option';
   invalid.push(wrongName);
   const unverified = copy(valid);
   unverified.freshness = 'uncertain';
@@ -339,13 +363,13 @@ test('browser execution observations require the exact verified enabled checkbox
   missingRevision.environment_revision = 0;
   invalid.push(missingRevision);
   const beforeScope = copy(valid);
-  beforeScope.scope.issued_ms = beforeScope.binding.observed_ms + 1;
+  beforeScope.scope.issued_ms = beforeScope.binding.proof.observed_ms + 1;
   invalid.push(beforeScope);
   const beyondTtl = copy(valid);
-  beyondTtl.valid_until_ms = beyondTtl.binding.observed_ms + 2_001;
+  beyondTtl.valid_until_ms = beyondTtl.binding.proof.observed_ms + 2_001;
   invalid.push(beyondTtl);
   const beforeReadFinished = copy(valid);
-  beforeReadFinished.valid_until_ms = beforeReadFinished.binding.read_finished_ms - 1;
+  beforeReadFinished.valid_until_ms = beforeReadFinished.binding.proof.read_finished_ms - 1;
   invalid.push(beforeReadFinished);
   const tooManyDependencies = copy(valid);
   tooManyDependencies.dependencies = Object.fromEntries(Array.from({ length: 17 }, (_, index) => [`dep-${index}`, index]));
@@ -361,7 +385,7 @@ test('browser execution observations require the exact verified enabled checkbox
   invalid.push(oversizedDependencyName);
   const oversizedObservationId = copy(valid);
   oversizedObservationId.observation_id = '😀'.repeat(65);
-  oversizedObservationId.binding.snapshot_id = oversizedObservationId.observation_id;
+  oversizedObservationId.binding.proof.snapshot_id = oversizedObservationId.observation_id;
   invalid.push(oversizedObservationId);
   invalid.push({ ...valid, untrusted: true });
 
@@ -376,10 +400,10 @@ test('browser action intents fit a safe changed-value interval and exact session
 
   const invalid: unknown[] = [];
   const unchanged = copy(valid);
-  unchanged.action.checked = false;
+  if (unchanged.action.type === 'set_checkbox') unchanged.action.checked = false;
   invalid.push(unchanged);
   const early = copy(valid);
-  early.latest_start_ms = early.evidence.binding.read_finished_ms - 1;
+  early.latest_start_ms = early.evidence.binding.proof.read_finished_ms - 1;
   invalid.push(early);
   const late = copy(valid);
   late.duration_ms = late.evidence.valid_until_ms - late.latest_start_ms + 1;
@@ -424,7 +448,7 @@ test('browser execution byte bounds count canonical serde-compatible UTF-8 JSON'
   const oversized = copy(valid);
   oversized.surface.id = quotedContext.page_target_id;
   oversized.scope.context = quotedContext;
-  oversized.binding.context = quotedContext;
-  oversized.binding.target_context_hash = await browserTargetContextHash(quotedContext);
+  oversized.binding.proof.context = quotedContext;
+  oversized.binding.proof.target_context_hash = await browserTargetContextHash(quotedContext);
   assert.equal((await validateBrowserExecutionObservation(oversized)).ok, false);
 });

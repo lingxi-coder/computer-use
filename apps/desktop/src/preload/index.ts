@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
 import type {
+  TaskCenterSnapshot,
+  ProductTaskQueueSnapshot,
   BridgeStopStatus,
   DesktopApi,
   RunMode,
@@ -15,6 +17,19 @@ import type {
   FrozenTaskSelection,
   FrozenTaskCatalogSnapshot,
   ScopedTaskRequest,
+  WorkflowDraftRecord,
+  WorkflowDraftValidation,
+  WorkflowExecutionSnapshot,
+  WorkflowJsonValue,
+  WorkflowParameterValues,
+  WorkflowPublishedVersionSummary,
+  WorkflowRunSnapshot,
+  ScheduleCreateRequest,
+  ScheduleDefinition,
+  ScheduleOccurrence,
+  SchedulePreviewRequest,
+  ScheduleSnapshot,
+  ScheduleTriggerHistoryEntry,
 } from '@computer-use/desktop-api';
 
 import { Channels } from '../shared/channels';
@@ -34,7 +49,47 @@ function subscribe<T>(channel: string, listener: (value: T) => void): () => void
  * checks every call again before acting on it.
  */
 const api: DesktopApi = {
+  taskHistory: () => ipcRenderer.invoke(Channels.taskHistory),
+  taskHistoryPage: (request) => ipcRenderer.invoke(Channels.taskHistoryPage, request),
+  taskDetail: (id) => ipcRenderer.invoke(Channels.taskDetail, id),
+  renameTask: (id, title) => ipcRenderer.invoke(Channels.renameTask, id, title),
+  archiveTask: (id, archived) => ipcRenderer.invoke(Channels.archiveTask, id, archived),
+  deleteTask: (id) => ipcRenderer.invoke(Channels.deleteTask, id),
+  onTaskHistory: (listener) => subscribe<TaskCenterSnapshot>(Channels.taskHistoryChanged, listener),
+  taskQueue: () => ipcRenderer.invoke(Channels.taskQueue) as Promise<ProductTaskQueueSnapshot>,
+  enqueueTask: (text: string, taskId?: string) => ipcRenderer.invoke(Channels.enqueueTask, text, taskId) as Promise<void>,
+  resumeTaskQueue: () => ipcRenderer.invoke(Channels.resumeTaskQueue) as Promise<void>,
+  pauseTaskQueue: () => ipcRenderer.invoke(Channels.pauseTaskQueue) as Promise<void>,
+  cancelQueuedTask: (taskId: string, runId: string) => ipcRenderer.invoke(Channels.cancelQueuedTask, taskId, runId) as Promise<void>,
+  onTaskQueue: (listener) => subscribe<ProductTaskQueueSnapshot>(Channels.taskQueueChanged, listener),
+  scheduleSnapshot: () => ipcRenderer.invoke(Channels.scheduleSnapshot) as Promise<ScheduleSnapshot>,
+  createSchedule: (request: ScheduleCreateRequest) => ipcRenderer.invoke(Channels.createSchedule, request) as Promise<ScheduleDefinition>,
+  previewSchedule: (request: SchedulePreviewRequest) => ipcRenderer.invoke(Channels.previewSchedule, request) as Promise<readonly ScheduleOccurrence[]>,
+  setScheduleActive: (id: string, active: boolean) => ipcRenderer.invoke(Channels.setScheduleActive, id, active) as Promise<ScheduleDefinition>,
+  scheduleHistory: (scheduleId?: string, limit?: number) => ipcRenderer.invoke(Channels.scheduleHistory, scheduleId, limit) as Promise<readonly ScheduleTriggerHistoryEntry[]>,
+  resumeScheduleDispatch: () => ipcRenderer.invoke(Channels.resumeScheduleDispatch) as Promise<void>,
+  onSchedules: (listener) => subscribe<ScheduleSnapshot>(Channels.schedulesChanged, listener),
+  workflowDrafts: () => ipcRenderer.invoke(Channels.workflowDrafts),
+  createWorkflowDraft: (definition: WorkflowJsonValue) => ipcRenderer.invoke(Channels.createWorkflowDraft, definition),
+  saveWorkflowDraft: (id: string, expectedRevision: number, definition: WorkflowJsonValue) =>
+    ipcRenderer.invoke(Channels.saveWorkflowDraft, id, expectedRevision, definition),
+  deleteWorkflowDraft: (id: string, expectedRevision: number) =>
+    ipcRenderer.invoke(Channels.deleteWorkflowDraft, id, expectedRevision),
+  validateWorkflowDraft: (definition: WorkflowJsonValue) =>
+    ipcRenderer.invoke(Channels.validateWorkflowDraft, definition) as Promise<WorkflowDraftValidation>,
+  onWorkflowDrafts: (listener) => subscribe<readonly WorkflowDraftRecord[]>(Channels.workflowDraftsChanged, listener),
+  workflowExecutionSnapshot: () => ipcRenderer.invoke(Channels.workflowExecutionSnapshot) as Promise<WorkflowExecutionSnapshot>,
+  onWorkflowExecution: (listener) => subscribe<WorkflowExecutionSnapshot>(Channels.workflowExecutionChanged, listener),
+  workflowVersions: (id: string) => ipcRenderer.invoke(Channels.workflowVersions, id) as Promise<readonly WorkflowPublishedVersionSummary[]>,
+  trialWorkflow: (id: string, expectedRevision: number, parameters: WorkflowParameterValues) =>
+    ipcRenderer.invoke(Channels.trialWorkflow, id, expectedRevision, parameters) as Promise<WorkflowRunSnapshot>,
+  publishWorkflow: (id: string, expectedRevision: number, parameters: WorkflowParameterValues) =>
+    ipcRenderer.invoke(Channels.publishWorkflow, id, expectedRevision, parameters) as Promise<WorkflowPublishedVersionSummary>,
+  executeWorkflow: (id: string, version: number, parameters: WorkflowParameterValues) =>
+    ipcRenderer.invoke(Channels.executeWorkflow, id, version, parameters) as Promise<WorkflowRunSnapshot>,
+  stopWorkflow: (id: string) => ipcRenderer.invoke(Channels.stopWorkflow, id) as Promise<void>,
   selectBrowserPageProfile: () => ipcRenderer.invoke(Channels.selectBrowserPageProfile) as Promise<void>,
+  selectBrowserTextPageProfile: () => ipcRenderer.invoke(Channels.selectBrowserTextPageProfile) as Promise<void>,
   createTask: (text: string) => ipcRenderer.invoke(Channels.createTask, text) as Promise<void>,
   createScopedTask: (request: ScopedTaskRequest) => ipcRenderer.invoke(Channels.createScopedTask, request) as Promise<void>,
   frozenTaskCatalog: () => ipcRenderer.invoke(Channels.frozenTaskCatalog) as Promise<FrozenTaskCatalogSnapshot>,

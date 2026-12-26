@@ -121,6 +121,16 @@ func runOwnedDocumentValueSetterTests() throws -> Int {
     let validRegistrationData = try registration()
     let validRegistration = try NativeOwnedDocumentRegistration.decodeForPureValidation(validRegistrationData, nowUnixMS: 10_000)
     try check(validRegistration.pid == 1234 && validRegistration.document_path.hasSuffix("/document.txt"))
+    for index in 1...20 {
+        let name = String(format: "cu-mvp-textedit-%02d.txt", index)
+        try check((try? NativeOwnedDocumentRegistration.decodeForPureValidation(
+            registration(["document_path": "/private/tmp/cu-owned-registration-7/\(name)"]), nowUnixMS: 10_000)) != nil)
+    }
+    for name in ["cu-mvp-textedit-00.txt", "cu-mvp-textedit-21.txt", "cu-mvp-textedit-1.txt",
+                 "other.txt", "cu-mvp-textedit-01.txt/../document.txt", "cu-mvp-textedit-01.txt\n"] {
+        try check((try? NativeOwnedDocumentRegistration.decodeForPureValidation(
+            registration(["document_path": "/private/tmp/cu-owned-registration-7/\(name)"]), nowUnixMS: 10_000)) == nil)
+    }
     try check((try? NativeOwnedDocumentRegistration.decode(
         registration(["registration_id": "not-a-canonical-id"]), nowUnixMS: 10_000)) == nil)
     try check((try? NativeOwnedDocumentRegistration.decode(

@@ -9,11 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::binding::{BindingProof, BindingProofScope, DeviceContextWitness, MenuBindingScope};
+use super::binding::{
+    BindingProof, BindingProofScope, DeviceContextWitness, MenuBindingScope, RowPopupBindingScope,
+};
 use super::browser_execution::{BrowserAction, BrowserActionIntent, BrowserExecutionObservation};
 use super::domain::{DomainAction, ExecutionDomain};
 use super::error::FailureCode;
+use super::modal::ModalBindingScope;
 use super::owned_input::OwnedDocumentBindingProof;
+use super::owned_first_save::OwnedFirstSaveOneShotGrant;
 use super::primitive::{AxActionKind, Primitive, PrimitivePolicy};
 use super::require_nonempty;
 use super::source::validate_menu_id;
@@ -61,10 +65,32 @@ pub enum ObservationPurpose {
     OwnedDocumentSave,
     /// One AXSelected=true action authorized by a complete local table witness.
     RowSelection,
+    /// One exact AXPress on the destination radio of a fixed LIST-01 page
+    /// transition, authorized by its current direct-child census.
+    RowRevisitNavigation,
+    /// One bounded wheel action authorized by an exact complete local table
+    /// viewport census. This does not authorize selection or generic input.
+    RowViewportScroll,
+    /// One bounded pointer-position preparation at the exact center of the
+    /// same local table viewport, before a later fresh-read wheel action.
+    RowViewportScrollPrepare,
+    /// One exact ShowMenu on the frozen LIST-04 Status popup, before a fresh
+    /// anchored menu read. This is not generic menu-opener authority.
+    RowPopupEditOpen,
+    /// One exact Press on the immutable desired LIST-04 popup item.
+    RowPopupEditChoice,
+    /// One exact AXPress on a fixed-profile modal sheet button.
+    ModalButton,
+    /// One exact AXShowMenu on the fixed reminder-category popup.
+    ModalCategoryOpen,
+    /// One exact AXPress on the desired direct child of that popup menu.
+    ModalCategoryChoice,
     /// One purpose-bound AXPress in the background native AX domain.
     BackgroundAxAction,
     /// One fixed-profile action in the isolated headless browser domain.
     HeadlessBrowserAction,
+    /// One exact native operation authorized by a typed TextEdit first-save grant.
+    OwnedFirstSave,
     /// Reserved for a future real app-integration adapter.
     AppIntegrationAction,
 }
@@ -84,12 +110,21 @@ impl ObservationPurpose {
             | Self::FocusedControl
             | Self::OwnedDocumentValueSetter
             | Self::OwnedDocumentSave
-            | Self::RowSelection => {
+            | Self::RowSelection
+            | Self::RowRevisitNavigation
+            | Self::RowViewportScroll
+            | Self::RowViewportScrollPrepare
+            | Self::RowPopupEditOpen
+            | Self::RowPopupEditChoice
+            | Self::ModalButton
+            | Self::ModalCategoryOpen
+            | Self::ModalCategoryChoice => {
                 matches!(
                     domain,
                     ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
                 )
             }
+            Self::OwnedFirstSave => domain == ExecutionDomain::ForegroundNative,
         }
     }
 }
@@ -130,6 +165,11 @@ pub enum ExecutionObservation {
     Browser {
         observation: Box<BrowserExecutionObservation>,
     },
+    OwnedFirstSave {
+        grant: Box<OwnedFirstSaveOneShotGrant>,
+        surface: SurfaceRef,
+        dependencies: BTreeMap<String, u64>,
+    },
 }
 
 impl ExecutionObservation {
@@ -137,6 +177,9 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => &observation.observation_id,
             Self::Browser { observation } => observation.observation_id(),
+            Self::OwnedFirstSave { grant, .. } => {
+                grant.source_proof.read.snapshot_id.as_str()
+            }
         }
     }
 
@@ -144,6 +187,7 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => observation.session_epoch,
             Self::Browser { observation } => observation.session_epoch(),
+            Self::OwnedFirstSave { grant, .. } => grant.scope.session_epoch,
         }
     }
 
@@ -151,6 +195,7 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => &observation.surface,
             Self::Browser { observation } => observation.surface(),
+            Self::OwnedFirstSave { surface, .. } => surface,
         }
     }
 
@@ -158,6 +203,7 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => &observation.target_ref,
             Self::Browser { observation } => observation.target_ref(),
+            Self::OwnedFirstSave { grant, .. } => &grant.source_proof.target_ref,
         }
     }
 
@@ -165,6 +211,7 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => &observation.clock_domain,
             Self::Browser { observation } => observation.clock_domain(),
+            Self::OwnedFirstSave { grant, .. } => &grant.source_proof.read.clock_domain,
         }
     }
 
@@ -172,6 +219,7 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => observation.source_sequence,
             Self::Browser { observation } => observation.source_sequence(),
+            Self::OwnedFirstSave { grant, .. } => grant.source_proof.read.source_sequence,
         }
     }
 
@@ -179,6 +227,7 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => observation.observed_ms,
             Self::Browser { observation } => observation.observed_ms(),
+            Self::OwnedFirstSave { grant, .. } => grant.source_proof.read.observed_ms,
         }
     }
 
@@ -186,6 +235,7 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => observation.valid_until_ms,
             Self::Browser { observation } => observation.valid_until_ms(),
+            Self::OwnedFirstSave { grant, .. } => grant.expires_ms,
         }
     }
 
@@ -193,6 +243,23 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => observation.freshness,
             Self::Browser { observation } => observation.freshness(),
+            Self::OwnedFirstSave { .. } => SourceFreshness::Verified,
+        }
+    }
+
+    pub fn execution_domain(&self) -> ExecutionDomain {
+        match self {
+            Self::Native { observation } => observation.execution_domain,
+            Self::Browser { .. } => ExecutionDomain::HeadlessBrowser,
+            Self::OwnedFirstSave { .. } => ExecutionDomain::ForegroundNative,
+        }
+    }
+
+    pub fn purpose(&self) -> ObservationPurpose {
+        match self {
+            Self::Native { observation } => observation.purpose,
+            Self::Browser { .. } => ObservationPurpose::HeadlessBrowserAction,
+            Self::OwnedFirstSave { .. } => ObservationPurpose::OwnedFirstSave,
         }
     }
 
@@ -200,20 +267,28 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => &observation.dependencies,
             Self::Browser { observation } => observation.dependencies(),
+            Self::OwnedFirstSave { dependencies, .. } => dependencies,
         }
     }
 
     pub fn native(&self) -> Option<&Observation> {
         match self {
             Self::Native { observation } => Some(observation),
-            Self::Browser { .. } => None,
+            Self::Browser { .. } | Self::OwnedFirstSave { .. } => None,
         }
     }
 
     pub fn browser(&self) -> Option<&BrowserExecutionObservation> {
         match self {
-            Self::Native { .. } => None,
+            Self::Native { .. } | Self::OwnedFirstSave { .. } => None,
             Self::Browser { observation } => Some(observation),
+        }
+    }
+
+    pub fn owned_first_save_grant(&self) -> Option<&OwnedFirstSaveOneShotGrant> {
+        match self {
+            Self::OwnedFirstSave { grant, .. } => Some(grant),
+            Self::Native { .. } | Self::Browser { .. } => None,
         }
     }
 
@@ -221,6 +296,15 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => observation.validate(),
             Self::Browser { observation } => observation.validate(),
+            Self::OwnedFirstSave {
+                grant,
+                surface,
+                dependencies,
+            } => {
+                grant.validate()?;
+                require_nonempty("surface.id", &surface.id)?;
+                validate_dependencies(dependencies)
+            }
         }
     }
 }
@@ -1108,6 +1192,9 @@ impl Observation {
         {
             return Err("observation purpose differs from its frozen execution domain".into());
         }
+        if self.purpose == ObservationPurpose::OwnedFirstSave {
+            return Err("owned first-save evidence must use its typed observation variant".into());
+        }
         if matches!(
             self.execution_domain,
             ExecutionDomain::HeadlessBrowser | ExecutionDomain::AppIntegration
@@ -1150,22 +1237,132 @@ impl Observation {
         }
         if let Some(proof) = &self.binding_proof {
             proof.validate()?;
-            if proof.binding.as_str() != self.target_ref {
+            let row_viewport_scroll = matches!(
+                self.purpose,
+                ObservationPurpose::RowViewportScroll
+                    | ObservationPurpose::RowViewportScrollPrepare
+            ) && proof.supports_row_viewport_scroll()
+                && proof.continuity.source_sequence == self.source_sequence
+                && self.freshness == SourceFreshness::Verified
+                && matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                );
+            let row_revisit_navigation = self.purpose == ObservationPurpose::RowRevisitNavigation
+                && proof.supports_row_revisit_navigation()
+                && proof.continuity.source_sequence == self.source_sequence
+                && self.freshness == SourceFreshness::Verified
+                && matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                );
+            let row_popup_edit_open = self.purpose == ObservationPurpose::RowPopupEditOpen
+                && proof.supports_row_popup_edit_open()
+                && proof.continuity.source_sequence == self.source_sequence
+                && self.freshness == SourceFreshness::Verified
+                && matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                );
+            let row_popup_edit_choice = self.purpose == ObservationPurpose::RowPopupEditChoice
+                && proof.supports_row_popup_edit_choice()
+                && proof.continuity.source_sequence == self.source_sequence
+                && self.freshness == SourceFreshness::Verified
+                && matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                );
+            let row_popup_edit = row_popup_edit_open || row_popup_edit_choice;
+            let modal_button = self.purpose == ObservationPurpose::ModalButton
+                && proof.supports_modal_button()
+                && proof.continuity.source_sequence == self.source_sequence
+                && self.freshness == SourceFreshness::Verified
+                && matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                );
+            let modal_category_open = self.purpose == ObservationPurpose::ModalCategoryOpen
+                && proof.supports_modal_category_open()
+                && proof.continuity.source_sequence == self.source_sequence
+                && self.freshness == SourceFreshness::Verified
+                && matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                );
+            let modal_category_choice = self.purpose == ObservationPurpose::ModalCategoryChoice
+                && proof.supports_modal_category_choice()
+                && proof.continuity.source_sequence == self.source_sequence
+                && self.freshness == SourceFreshness::Verified
+                && matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                );
+            let modal_action = modal_button || modal_category_open || modal_category_choice;
+            if proof.binding.as_str() != self.target_ref
+                && !((row_viewport_scroll
+                    && proof.row_viewport_scroll_target_semantic()
+                        == Some(self.target_ref.as_str()))
+                    || (row_popup_edit
+                        && proof.row_popup_edit_target_semantic()
+                            == Some(self.target_ref.as_str()))
+                    || (row_revisit_navigation
+                        && proof.row_revisit_navigation_target_semantic()
+                            == Some(self.target_ref.as_str()))
+                    || (modal_action
+                        && proof.modal_target_semantic() == Some(self.target_ref.as_str())))
+            {
                 return Err("observation binding target mismatch".into());
             }
-            if !proof.supports_execution_domain(self.execution_domain) {
+            if !proof.supports_execution_domain(self.execution_domain)
+                && !row_viewport_scroll
+                && !row_revisit_navigation
+                && !row_popup_edit
+                && !modal_action
+            {
                 return Err("observation proof differs from its frozen execution domain".into());
             }
             let table_viewport_scope = matches!(
                 &proof.continuity.scope,
                 BindingProofScope::TableViewport { .. }
             );
+            let table_viewport_scroll_scope = matches!(
+                &proof.continuity.scope,
+                BindingProofScope::TableViewportScroll { .. }
+            );
+            let row_popup_scope = matches!(
+                &proof.continuity.scope,
+                BindingProofScope::RowPopupEdit { .. }
+            );
+            let modal_scope = matches!(&proof.continuity.scope, BindingProofScope::ModalV1 { .. });
             let window_root_scope = matches!(
                 &proof.continuity.scope,
                 BindingProofScope::WindowRoot { .. }
             );
+            let modal_parent_activation_scope = matches!(
+                &proof.continuity.scope,
+                BindingProofScope::ModalParentActivationV1 { .. }
+            );
+            let row_revisit_navigation_scope = matches!(
+                &proof.continuity.scope,
+                BindingProofScope::RowRevisitNavigationV1 { .. }
+            );
             if window_root_scope && self.purpose != ObservationPurpose::WindowActivation {
                 return Err("window-root evidence is restricted to window activation".into());
+            }
+            if modal_parent_activation_scope && self.purpose != ObservationPurpose::WindowActivation
+            {
+                return Err(
+                    "MODAL parent activation evidence is restricted to window activation".into(),
+                );
+            }
+            if row_revisit_navigation_scope != row_revisit_navigation
+                || (self.purpose == ObservationPurpose::RowRevisitNavigation
+                    && !row_revisit_navigation)
+            {
+                return Err(
+                    "LIST-01 navigation proof is restricted to its exact fresh dedicated purpose"
+                        .into(),
+                );
             }
             if self.purpose == ObservationPurpose::RowSelection {
                 if !proof.supports_row_selection()
@@ -1179,6 +1376,66 @@ impl Observation {
                 return Err(
                     "table viewport evidence is restricted to the row-selection purpose".into(),
                 );
+            }
+            if table_viewport_scroll_scope != row_viewport_scroll {
+                return Err(
+                    "table viewport scroll evidence requires its dedicated fresh scroll purpose"
+                        .into(),
+                );
+            }
+            if row_popup_scope != row_popup_edit {
+                return Err(
+                    "LIST-04 row-popup evidence requires its dedicated fresh open or choice purpose"
+                        .into(),
+                );
+            }
+            if modal_scope != modal_action {
+                return Err(
+                    "MODAL proof requires exactly its dedicated button, open or choice purpose"
+                        .into(),
+                );
+            }
+            if row_revisit_navigation {
+                let DeviceContextWitness::RowRevisitNavigationV1 { source, .. } =
+                    &proof.device_context
+                else {
+                    return Err(
+                        "LIST-01 purpose requires its dedicated current census witness".into(),
+                    );
+                };
+                let max_valid_until = self
+                    .observed_ms
+                    .checked_add(2_000)
+                    .ok_or("LIST-01 navigation expiry overflows its time range")?;
+                let expected_dependencies =
+                    BTreeSet::from(["authorization", "binding", "focus", "geometry", "layer"]);
+                if proof.validate().is_err()
+                    || proof.row_revisit_navigation_target_semantic()
+                        != Some(self.target_ref.as_str())
+                    || proof.binding.as_str() != self.target_ref
+                    || proof.continuity.source_sequence != self.source_sequence
+                    || source.session_epoch != self.session_epoch
+                    || source.verified_source_sequence != self.source_sequence
+                    || source.verified_observed_ms != self.observed_ms
+                    || self.surface.epoch != self.session_epoch
+                    || self.freshness != SourceFreshness::Verified
+                    || !matches!(
+                        self.execution_domain,
+                        ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                    )
+                    || self.owned_document_proof.is_some()
+                    || self.valid_until_ms > max_valid_until
+                    || self
+                        .dependencies
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<BTreeSet<_>>()
+                        != expected_dependencies
+                {
+                    return Err(
+                        "LIST-01 observation requires its exact fresh same-read proof, dependencies, and two-second TTL".into(),
+                    );
+                }
             }
             if let Some(scope) = &proof.focus_scope {
                 let context = &scope.context;
@@ -1242,6 +1499,205 @@ impl Observation {
                 "row-selection evidence requires a complete dedicated table-row proof".into(),
             );
         }
+        if self.purpose == ObservationPurpose::RowViewportScroll
+            && self.binding_proof.as_ref().is_none_or(|proof| {
+                !proof.supports_row_viewport_scroll()
+                    || proof.continuity.source_sequence != self.source_sequence
+                    || self.freshness != SourceFreshness::Verified
+            })
+        {
+            return Err(
+                "row viewport scroll requires its exact fresh dedicated table proof".into(),
+            );
+        }
+        if self.purpose == ObservationPurpose::RowViewportScrollPrepare
+            && self.binding_proof.as_ref().is_none_or(|proof| {
+                !proof.supports_row_viewport_scroll()
+                    || proof.row_viewport_scroll_prepare_point().is_none()
+                    || proof.continuity.source_sequence != self.source_sequence
+                    || self.freshness != SourceFreshness::Verified
+            })
+        {
+            return Err(
+                "row viewport pointer preparation requires its exact fresh dedicated table proof"
+                    .into(),
+            );
+        }
+        if matches!(
+            self.purpose,
+            ObservationPurpose::RowPopupEditOpen | ObservationPurpose::RowPopupEditChoice
+        ) {
+            let proof = self
+                .binding_proof
+                .as_ref()
+                .ok_or("LIST-04 row-popup evidence requires its dedicated proof")?;
+            let open = self.purpose == ObservationPurpose::RowPopupEditOpen;
+            let dynamic_scope = proof
+                .row_popup_scope
+                .as_ref()
+                .ok_or("LIST-04 row-popup proof has no stage scope")?;
+            let deadline = match (open, dynamic_scope) {
+                (
+                    true,
+                    RowPopupBindingScope::Opener {
+                        anchor,
+                        attempt_deadline_ms,
+                    },
+                ) if anchor.verified_source_sequence == self.source_sequence
+                    && anchor.verified_observed_ms == self.observed_ms =>
+                {
+                    *attempt_deadline_ms
+                }
+                (false, RowPopupBindingScope::Item { context, opened_by })
+                    if context.opener.verified_source_sequence < self.source_sequence
+                        && context.opener.verified_observed_ms < self.observed_ms =>
+                {
+                    opened_by.attempt_deadline_ms
+                }
+                _ => return Err("LIST-04 purpose and proof stage differ".into()),
+            };
+            let expected_dependencies = if open {
+                BTreeSet::from(["authorization", "binding", "focus", "geometry", "layer"])
+            } else {
+                BTreeSet::from([
+                    "authorization",
+                    "binding",
+                    "focus",
+                    "geometry",
+                    "layer",
+                    "menu",
+                ])
+            };
+            if proof.validate().is_err()
+                || proof.row_popup_edit_target_semantic() != Some(self.target_ref.as_str())
+                || proof.continuity.source_sequence != self.source_sequence
+                || self.freshness != SourceFreshness::Verified
+                || !matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                )
+                || self.owned_document_proof.is_some()
+                || self.valid_until_ms > deadline
+                || self
+                    .dependencies
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>()
+                    != expected_dependencies
+            {
+                return Err(
+                    "LIST-04 observation requires its exact fresh stage proof, dependencies, and attempt deadline".into(),
+                );
+            }
+        }
+        if matches!(
+            self.purpose,
+            ObservationPurpose::ModalButton
+                | ObservationPurpose::ModalCategoryOpen
+                | ObservationPurpose::ModalCategoryChoice
+        ) {
+            let proof = self
+                .binding_proof
+                .as_ref()
+                .ok_or("MODAL observation requires its dedicated sheet proof")?;
+            let dynamic_scope = proof
+                .modal_scope
+                .as_ref()
+                .ok_or("MODAL proof has no dedicated current stage")?;
+            let deadline = match (self.purpose, dynamic_scope) {
+                (ObservationPurpose::ModalButton, ModalBindingScope::Button) => None,
+                (
+                    ObservationPurpose::ModalCategoryOpen,
+                    ModalBindingScope::CategoryOpener {
+                        anchor,
+                        attempt_deadline_ms,
+                    },
+                ) if anchor.verified_source_sequence == self.source_sequence
+                    && anchor.session_epoch == self.session_epoch
+                    && anchor.verified_observed_ms == self.observed_ms =>
+                {
+                    Some(*attempt_deadline_ms)
+                }
+                (
+                    ObservationPurpose::ModalCategoryChoice,
+                    ModalBindingScope::CategoryChoice { context, opened_by },
+                ) if context.opener.verified_source_sequence < self.source_sequence
+                    && context.opener.session_epoch == self.session_epoch
+                    && context.opener.verified_observed_ms < self.observed_ms
+                    && context.verified_source_sequence == self.source_sequence
+                    && context.verified_observed_ms == self.observed_ms =>
+                {
+                    Some(opened_by.attempt_deadline_ms)
+                }
+                _ => return Err("MODAL purpose and exact binding stage differ".into()),
+            };
+            let expected_dependencies = if self.purpose == ObservationPurpose::ModalCategoryChoice {
+                BTreeSet::from([
+                    "authorization",
+                    "binding",
+                    "focus",
+                    "geometry",
+                    "layer",
+                    "menu",
+                ])
+            } else {
+                BTreeSet::from(["authorization", "binding", "focus", "geometry", "layer"])
+            };
+            if proof.validate().is_err()
+                || proof.modal_target_semantic() != Some(self.target_ref.as_str())
+                || proof.continuity.source_sequence != self.source_sequence
+                || !matches!(
+                    &proof.device_context,
+                    DeviceContextWitness::ModalSheetV1 { context }
+                        if context.verified_source_sequence == self.source_sequence
+                            && context.verified_observed_ms == self.observed_ms
+                )
+                || self.freshness != SourceFreshness::Verified
+                || !matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                )
+                || self.owned_document_proof.is_some()
+                || deadline.is_some_and(|deadline| self.valid_until_ms > deadline)
+                || self
+                    .dependencies
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>()
+                    != expected_dependencies
+            {
+                return Err(
+                    "MODAL observation requires its exact fresh stage proof, dependencies and deadline".into(),
+                );
+            }
+        }
+        if matches!(
+            self.purpose,
+            ObservationPurpose::ModalButton
+                | ObservationPurpose::ModalCategoryOpen
+                | ObservationPurpose::ModalCategoryChoice
+        ) && self
+            .binding_proof
+            .as_ref()
+            .is_none_or(|proof| match self.purpose {
+                ObservationPurpose::ModalButton => !proof.supports_modal_button(),
+                ObservationPurpose::ModalCategoryOpen => !proof.supports_modal_category_open(),
+                ObservationPurpose::ModalCategoryChoice => !proof.supports_modal_category_choice(),
+                _ => true,
+            })
+        {
+            return Err("MODAL purpose requires its exact dedicated stage proof".into());
+        }
+        if self.purpose == ObservationPurpose::RowRevisitNavigation
+            && self.binding_proof.as_ref().is_none_or(|proof| {
+                !proof.supports_row_revisit_navigation()
+                    || proof.continuity.source_sequence != self.source_sequence
+                    || proof.row_revisit_navigation_target_semantic()
+                        != Some(self.target_ref.as_str())
+            })
+        {
+            return Err("LIST-01 navigation purpose requires its exact current proof".into());
+        }
         if self.purpose == ObservationPurpose::MenuSelection
             && !self
                 .binding_proof
@@ -1259,10 +1715,9 @@ impl Observation {
                         .into(),
                 );
             }
-            let proof = self
-                .binding_proof
-                .as_ref()
-                .ok_or("window activation needs a complete or scoped window-root proof")?;
+            let proof = self.binding_proof.as_ref().ok_or(
+                "window activation needs a complete-tree, WindowRoot or MODAL parent proof",
+            )?;
             if !proof.supports_window_activation() {
                 return Err(
                     "window activation needs a supported standard nonmodal window root".into(),
@@ -1280,6 +1735,22 @@ impl Observation {
                     || self.valid_until_ms > max_valid_until
                 {
                     return Err("window-root activation requires exact fresh Source provenance and a two-second TTL".into());
+                }
+            }
+            if let DeviceContextWitness::ModalParentActivationV1 { context } = &proof.device_context
+            {
+                let max_valid_until = self
+                    .observed_ms
+                    .checked_add(2_000)
+                    .ok_or("modal parent activation expiry overflows its time range")?;
+                if self.freshness != SourceFreshness::Verified
+                    || proof.continuity.source_sequence != self.source_sequence
+                    || context.session_epoch != self.session_epoch
+                    || context.verified_source_sequence != self.source_sequence
+                    || context.verified_observed_ms != self.observed_ms
+                    || self.valid_until_ms > max_valid_until
+                {
+                    return Err("MODAL parent activation requires exact fresh Source provenance and a two-second TTL".into());
                 }
             }
             if self
@@ -1366,6 +1837,294 @@ impl ActionIntent {
             return Err(
                 "background AX intent must retain the observation's exact target proof and dependencies".into(),
             );
+        }
+        if observation.purpose == ObservationPurpose::WindowActivation
+            && observation.binding_proof.as_ref().is_some_and(|proof| {
+                matches!(
+                    &proof.continuity.scope,
+                    BindingProofScope::ModalParentActivationV1 { .. }
+                )
+            })
+        {
+            let proof = observation
+                .binding_proof
+                .as_ref()
+                .ok_or("MODAL parent activation observation has no proof")?;
+            let context = match &proof.device_context {
+                DeviceContextWitness::ModalParentActivationV1 { context } => context,
+                _ => {
+                    return Err(
+                        "MODAL parent activation observation has no dedicated context witness"
+                            .into(),
+                    );
+                }
+            };
+            let exact_activation = self.binding_proof.as_ref() == Some(proof)
+                && self.dependencies == observation.dependencies
+                && self.execution_domain == observation.execution_domain
+                && matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                )
+                && self.coordinate_space == CoordinateSpace::DisplayPoints
+                && self.target_ref == observation.target_ref
+                && proof.continuity.source_sequence == observation.source_sequence
+                && self.latest_start_ms >= observation.observed_ms
+                && self
+                    .latest_start_ms
+                    .checked_add(self.duration_ms)
+                    .is_some_and(|end| end <= observation.valid_until_ms)
+                && self.steps.len() == 1
+                && self.steps[0].offset_ms == 0
+                && matches!(
+                    &self.steps[0].primitive,
+                    Primitive::ActivateWindow { app } if app == &proof.fingerprint.app
+                )
+                && context.session_epoch == observation.session_epoch
+                && context.verified_source_sequence == observation.source_sequence
+                && context.verified_observed_ms == observation.observed_ms;
+            if !exact_activation {
+                return Err(
+                    "MODAL parent activation intent must consume the exact observation proof for one fresh matching activation".into(),
+                );
+            }
+        }
+        if observation.purpose == ObservationPurpose::RowRevisitNavigation {
+            let proof = observation
+                .binding_proof
+                .as_ref()
+                .ok_or("LIST-01 navigation observation has no binding proof")?;
+            let DeviceContextWitness::RowRevisitNavigationV1 { source, .. } = &proof.device_context
+            else {
+                return Err("LIST-01 navigation observation has no current census witness".into());
+            };
+            let exact_press = self.steps.len() == 1
+                && self.steps[0].offset_ms == 0
+                && self.steps[0].primitive
+                    == (Primitive::AxAction {
+                        action: AxActionKind::Press,
+                    });
+            if self.binding_proof.as_ref() != Some(proof)
+                || self.dependencies != observation.dependencies
+                || !proof.supports_row_revisit_navigation()
+                || proof.continuity.source_sequence != observation.source_sequence
+                || proof.binding.as_str() != observation.target_ref
+                || proof.row_revisit_navigation_target_semantic()
+                    != Some(observation.target_ref.as_str())
+                || self.execution_domain != observation.execution_domain
+                || !matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                )
+                || self.coordinate_space != CoordinateSpace::DisplayPoints
+                || self.attempt_id.as_deref().is_none_or(str::is_empty)
+                || self.task_revision == 0
+                || self.root_epoch == 0
+                || self.session_epoch != observation.session_epoch
+                || self.surface != observation.surface
+                || source.session_epoch != observation.session_epoch
+                || source.verified_source_sequence != observation.source_sequence
+                || source.verified_observed_ms != observation.observed_ms
+                || self.latest_start_ms < observation.observed_ms
+                || self
+                    .latest_start_ms
+                    .checked_add(self.duration_ms)
+                    .is_none_or(|end| end > observation.valid_until_ms)
+                || !exact_press
+            {
+                return Err(
+                    "LIST-01 intent must consume the exact fresh observation proof for one same-attempt destination AXPress".into(),
+                );
+            }
+        }
+        if observation.purpose == ObservationPurpose::RowViewportScroll {
+            let proof = observation
+                .binding_proof
+                .as_ref()
+                .ok_or("row viewport scroll observation has no binding proof")?;
+            let exact_scroll = self.steps.len() == 1
+                && self.steps[0].offset_ms == 0
+                && matches!(
+                    &self.steps[0].primitive,
+                    Primitive::Scroll { dx: 0, dy } if (-120..=-1).contains(dy)
+                );
+            if self.binding_proof.as_ref() != Some(proof)
+                || self.dependencies != observation.dependencies
+                || !proof.supports_row_viewport_scroll()
+                || proof.continuity.source_sequence != observation.source_sequence
+                || self.execution_domain != observation.execution_domain
+                || self.execution_domain != ExecutionDomain::ForegroundNative
+                    && self.execution_domain != ExecutionDomain::Simulated
+                || self.coordinate_space != CoordinateSpace::DisplayPoints
+                || self.attempt_id.is_none()
+                || self.latest_start_ms < observation.observed_ms
+                || self
+                    .latest_start_ms
+                    .checked_add(self.duration_ms)
+                    .is_none_or(|end| end > observation.valid_until_ms)
+                || !exact_scroll
+            {
+                return Err(
+                    "row viewport scroll intent must consume the exact current proof for one bounded vertical wheel".into(),
+                );
+            }
+        }
+        if observation.purpose == ObservationPurpose::RowViewportScrollPrepare {
+            let proof = observation
+                .binding_proof
+                .as_ref()
+                .ok_or("row viewport preparation observation has no binding proof")?;
+            let expected_point = proof
+                .row_viewport_scroll_prepare_point()
+                .ok_or("row viewport preparation proof has no exact center point")?;
+            let exact_prepare = self.steps.len() == 1
+                && self.steps[0].offset_ms == 0
+                && matches!(
+                    &self.steps[0].primitive,
+                    Primitive::PointerPosition { x, y } if (*x, *y) == expected_point
+                );
+            if self.binding_proof.as_ref() != Some(proof)
+                || self.dependencies != observation.dependencies
+                || !proof.supports_row_viewport_scroll()
+                || proof.continuity.source_sequence != observation.source_sequence
+                || self.execution_domain != observation.execution_domain
+                || !matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                )
+                || self.coordinate_space != CoordinateSpace::DisplayPoints
+                || self.attempt_id.is_none()
+                || self.latest_start_ms < observation.observed_ms
+                || self
+                    .latest_start_ms
+                    .checked_add(self.duration_ms)
+                    .is_none_or(|end| end > observation.valid_until_ms)
+                || !exact_prepare
+            {
+                return Err(
+                    "row viewport preparation must consume the exact current proof for one center-point position".into(),
+                );
+            }
+        }
+        if matches!(
+            observation.purpose,
+            ObservationPurpose::RowPopupEditOpen | ObservationPurpose::RowPopupEditChoice
+        ) {
+            let proof = observation
+                .binding_proof
+                .as_ref()
+                .ok_or("LIST-04 observation has no row-popup proof")?;
+            let dynamic_scope = proof
+                .row_popup_scope
+                .as_ref()
+                .ok_or("LIST-04 proof has no dynamic stage scope")?;
+            let expected_open = observation.purpose == ObservationPurpose::RowPopupEditOpen;
+            let (is_open, deadline) = match dynamic_scope {
+                RowPopupBindingScope::Opener {
+                    anchor,
+                    attempt_deadline_ms,
+                } => (
+                    anchor.verified_source_sequence == observation.source_sequence
+                        && anchor.verified_observed_ms == observation.observed_ms,
+                    *attempt_deadline_ms,
+                ),
+                RowPopupBindingScope::Item { context, opened_by } => (
+                    context.opener.verified_source_sequence < observation.source_sequence
+                        && context.opener.verified_observed_ms < observation.observed_ms
+                        && opened_by.attempt_id.as_str()
+                            == self.attempt_id.as_deref().unwrap_or_default()
+                        && opened_by.intent_id != self.intent_id,
+                    opened_by.attempt_deadline_ms,
+                ),
+            };
+            let exact_action = self.steps.len() == 1
+                && self.steps[0].offset_ms == 0
+                && self.steps[0].primitive
+                    == (Primitive::AxAction {
+                        action: if expected_open {
+                            AxActionKind::ShowMenu
+                        } else {
+                            AxActionKind::Press
+                        },
+                    });
+            if self.binding_proof.as_ref() != Some(proof)
+                || self.dependencies != observation.dependencies
+                || self.target_ref != observation.target_ref
+                || proof.row_popup_edit_target_semantic() != Some(self.target_ref.as_str())
+                || proof.continuity.source_sequence != observation.source_sequence
+                || proof.validate().is_err()
+                || !is_open
+                || (expected_open != matches!(dynamic_scope, RowPopupBindingScope::Opener { .. }))
+                || self.latest_start_ms < observation.observed_ms
+                || self
+                    .latest_start_ms
+                    .checked_add(self.duration_ms)
+                    .is_none_or(|end| end > observation.valid_until_ms || end > deadline)
+                || self.execution_domain != observation.execution_domain
+                || !matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                )
+                || self.coordinate_space != CoordinateSpace::DisplayPoints
+                || self.attempt_id.as_deref().is_none_or(str::is_empty)
+                || self.task_revision == 0
+                || self.root_epoch == 0
+                || !exact_action
+            {
+                return Err(
+                    "LIST-04 action must consume its exact fresh proof for one same-attempt popup operation".into(),
+                );
+            }
+        }
+        if matches!(
+            observation.purpose,
+            ObservationPurpose::ModalButton
+                | ObservationPurpose::ModalCategoryOpen
+                | ObservationPurpose::ModalCategoryChoice
+        ) {
+            let proof = observation
+                .binding_proof
+                .as_ref()
+                .ok_or("MODAL observation has no dedicated sheet proof")?;
+            let (purpose, deadline) = match proof.modal_scope.as_ref() {
+                Some(ModalBindingScope::Button) if proof.supports_modal_button() => {
+                    (ObservationPurpose::ModalButton, None)
+                }
+                Some(ModalBindingScope::CategoryOpener {
+                    attempt_deadline_ms,
+                    ..
+                }) if proof.supports_modal_category_open() => (
+                    ObservationPurpose::ModalCategoryOpen,
+                    Some(*attempt_deadline_ms),
+                ),
+                Some(ModalBindingScope::CategoryChoice { opened_by, .. })
+                    if proof.supports_modal_category_choice() =>
+                {
+                    (
+                        ObservationPurpose::ModalCategoryChoice,
+                        Some(opened_by.attempt_deadline_ms),
+                    )
+                }
+                _ => return Err("MODAL proof stage does not match its observation".into()),
+            };
+            let end = self
+                .latest_start_ms
+                .checked_add(self.duration_ms)
+                .ok_or("MODAL action deadline overflows its time range")?;
+            if observation.purpose != purpose
+                || self.binding_proof.as_ref() != Some(proof)
+                || self.dependencies != observation.dependencies
+                || self.target_ref != observation.target_ref
+                || proof.modal_target_semantic() != Some(self.target_ref.as_str())
+                || proof.continuity.source_sequence != observation.source_sequence
+                || self.latest_start_ms < observation.observed_ms
+                || end > observation.valid_until_ms
+                || deadline.is_some_and(|deadline| end > deadline)
+            {
+                return Err(
+                    "MODAL action must consume its exact fresh proof for one same-attempt sheet action".into(),
+                );
+            }
         }
         Ok(())
     }
@@ -1465,10 +2224,38 @@ impl ActionIntent {
         }
         if let Some(proof) = &self.binding_proof {
             proof.validate()?;
-            if !proof.supports_execution_domain(self.execution_domain) {
+            let row_viewport_scroll = proof.supports_row_viewport_scroll()
+                && matches!(
+                    self.execution_domain,
+                    ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                );
+            let row_popup_edit = matches!(
+                self.execution_domain,
+                ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+            ) && (proof.supports_row_popup_edit_open()
+                || proof.supports_row_popup_edit_choice());
+            let row_revisit_navigation = matches!(
+                self.execution_domain,
+                ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+            ) && proof.supports_row_revisit_navigation();
+            let modal_action = matches!(
+                self.execution_domain,
+                ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+            ) && (proof.supports_modal_button()
+                || proof.supports_modal_category_open()
+                || proof.supports_modal_category_choice());
+            if !proof.supports_execution_domain(self.execution_domain)
+                && !row_viewport_scroll
+                && !row_revisit_navigation
+                && !row_popup_edit
+                && !modal_action
+            {
                 return Err("intent proof differs from its frozen execution domain".into());
             }
-            if proof.binding.as_str() != self.target_ref
+            if (proof.binding.as_str() != self.target_ref
+                && (!row_viewport_scroll
+                    || proof.row_viewport_scroll_target_semantic()
+                        != Some(self.target_ref.as_str())))
                 || self.binding_fingerprint.as_deref() != Some(proof.fingerprint.digest().as_str())
                 || (self.execution_domain == ExecutionDomain::BackgroundAx
                     && self.coordinate_space != CoordinateSpace::TargetObject)
@@ -1517,6 +2304,115 @@ impl ActionIntent {
             }
             if matches!(
                 &proof.continuity.scope,
+                BindingProofScope::ModalParentActivationV1 { .. }
+            ) {
+                let context = match &proof.device_context {
+                    DeviceContextWitness::ModalParentActivationV1 { context } => context,
+                    _ => {
+                        return Err(
+                            "MODAL parent activation scope requires its dedicated value-only witness"
+                                .into(),
+                        );
+                    }
+                };
+                let expires_at = context
+                    .verified_observed_ms
+                    .checked_add(2_000)
+                    .ok_or("MODAL parent activation deadline overflows its time range")?;
+                let exact_window_activation = proof.supports_window_activation()
+                    && context.session_epoch == self.session_epoch
+                    && matches!(
+                        self.execution_domain,
+                        ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                    )
+                    && self.coordinate_space == CoordinateSpace::DisplayPoints
+                    && self
+                        .attempt_id
+                        .as_deref()
+                        .is_some_and(|attempt| !attempt.is_empty())
+                    && self.steps.len() == 1
+                    && self.steps[0].offset_ms == 0
+                    && matches!(
+                        &self.steps[0].primitive,
+                        Primitive::ActivateWindow { app } if app == &proof.fingerprint.app
+                    )
+                    && self.latest_start_ms >= context.verified_observed_ms
+                    && self
+                        .latest_start_ms
+                        .checked_add(self.duration_ms)
+                        .is_some_and(|end| end <= expires_at)
+                    && self
+                        .dependencies
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<BTreeSet<_>>()
+                        == BTreeSet::from(["authorization", "window"]);
+                if !exact_window_activation {
+                    return Err(
+                        "MODAL parent activation proof authorizes only one fresh matching ActivateWindow primitive"
+                            .into(),
+                    );
+                }
+            }
+            if matches!(
+                &proof.continuity.scope,
+                BindingProofScope::RowRevisitNavigationV1 { .. }
+            ) {
+                let DeviceContextWitness::RowRevisitNavigationV1 { source, .. } =
+                    &proof.device_context
+                else {
+                    return Err(
+                        "LIST-01 navigation scope requires its dedicated current census witness"
+                            .into(),
+                    );
+                };
+                let expires_at = source
+                    .verified_observed_ms
+                    .checked_add(2_000)
+                    .ok_or("LIST-01 navigation deadline overflows its time range")?;
+                let exact_press = self.steps.len() == 1
+                    && self.steps[0].offset_ms == 0
+                    && self.steps[0].primitive
+                        == (Primitive::AxAction {
+                            action: AxActionKind::Press,
+                        });
+                let expected_dependencies =
+                    BTreeSet::from(["authorization", "binding", "focus", "geometry", "layer"]);
+                if !proof.supports_row_revisit_navigation()
+                    || proof.binding.as_str() != self.target_ref
+                    || proof.row_revisit_navigation_target_semantic()
+                        != Some(self.target_ref.as_str())
+                    || !matches!(
+                        self.execution_domain,
+                        ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                    )
+                    || self.coordinate_space != CoordinateSpace::DisplayPoints
+                    || self.attempt_id.as_deref().is_none_or(str::is_empty)
+                    || self.task_revision == 0
+                    || self.root_epoch == 0
+                    || self.session_epoch != source.session_epoch
+                    || self.surface.epoch != source.session_epoch
+                    || self.latest_start_ms < source.verified_observed_ms
+                    || self
+                        .latest_start_ms
+                        .checked_add(self.duration_ms)
+                        .is_none_or(|end| end > expires_at)
+                    || !exact_press
+                    || self
+                        .dependencies
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<BTreeSet<_>>()
+                        != expected_dependencies
+                {
+                    return Err(
+                        "LIST-01 proof authorizes only one fresh same-attempt destination AXPress"
+                            .into(),
+                    );
+                }
+            }
+            if matches!(
+                &proof.continuity.scope,
                 BindingProofScope::BackgroundAx { .. }
             ) {
                 let source = match &proof.device_context {
@@ -1558,6 +2454,188 @@ impl ActionIntent {
                     return Err(
                         "background AX scope authorizes only one fresh target-object AXPress"
                             .into(),
+                    );
+                }
+            }
+            if matches!(
+                &proof.continuity.scope,
+                BindingProofScope::TableViewportScroll { .. }
+            ) {
+                let exact_scroll = self.steps.len() == 1
+                    && self.steps[0].offset_ms == 0
+                    && matches!(
+                        &self.steps[0].primitive,
+                        Primitive::Scroll { dx: 0, dy } if (-120..=-1).contains(dy)
+                    );
+                let exact_prepare =
+                    proof
+                        .row_viewport_scroll_prepare_point()
+                        .is_some_and(|(x, y)| {
+                            self.steps.len() == 1
+                                && self.steps[0].offset_ms == 0
+                                && self.steps[0].primitive == (Primitive::PointerPosition { x, y })
+                        });
+                if !proof.supports_row_viewport_scroll()
+                    || !matches!(
+                        self.execution_domain,
+                        ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
+                    )
+                    || self.coordinate_space != CoordinateSpace::DisplayPoints
+                    || self.attempt_id.is_none()
+                    || self.task_revision == 0
+                    || (!exact_scroll && !exact_prepare)
+                {
+                    return Err(
+                        "table viewport scroll proof authorizes only one correlated bounded wheel or exact center preparation".into(),
+                    );
+                }
+            }
+            if matches!(
+                &proof.continuity.scope,
+                BindingProofScope::RowPopupEdit { .. }
+            ) {
+                let attempt = self
+                    .attempt_id
+                    .as_deref()
+                    .ok_or("LIST-04 row-popup action must correlate to its active attempt")?;
+                validate_menu_id("LIST-04 attempt id", attempt)?;
+                validate_menu_id("LIST-04 intent id", &self.intent_id)?;
+                let (opening, deadline) = match proof.row_popup_scope.as_ref() {
+                    Some(RowPopupBindingScope::Opener {
+                        attempt_deadline_ms,
+                        ..
+                    }) if proof.supports_row_popup_edit_open() => (true, *attempt_deadline_ms),
+                    Some(RowPopupBindingScope::Item { opened_by, .. })
+                        if proof.supports_row_popup_edit_choice() =>
+                    {
+                        if opened_by.attempt_id.as_str() != attempt
+                            || opened_by.intent_id == self.intent_id
+                        {
+                            return Err(
+                                "LIST-04 choice must follow its opener in the same attempt".into(),
+                            );
+                        }
+                        (false, opened_by.attempt_deadline_ms)
+                    }
+                    _ => return Err("LIST-04 proof stage does not match its action".into()),
+                };
+                let expected_dependencies = if opening {
+                    BTreeSet::from(["authorization", "binding", "focus", "geometry", "layer"])
+                } else {
+                    BTreeSet::from([
+                        "authorization",
+                        "binding",
+                        "focus",
+                        "geometry",
+                        "layer",
+                        "menu",
+                    ])
+                };
+                let expected_action = if opening {
+                    AxActionKind::ShowMenu
+                } else {
+                    AxActionKind::Press
+                };
+                if !row_popup_edit
+                    || proof.row_popup_edit_target_semantic() != Some(self.target_ref.as_str())
+                    || self.coordinate_space != CoordinateSpace::DisplayPoints
+                    || self.task_revision == 0
+                    || self.root_epoch == 0
+                    || self
+                        .latest_start_ms
+                        .checked_add(self.duration_ms)
+                        .is_none_or(|end| end > deadline)
+                    || self
+                        .dependencies
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<BTreeSet<_>>()
+                        != expected_dependencies
+                    || self.steps.len() != 1
+                    || self.steps[0].offset_ms != 0
+                    || self.steps[0].primitive
+                        != (Primitive::AxAction {
+                            action: expected_action,
+                        })
+                {
+                    return Err(
+                        "LIST-04 proof authorizes only one exact same-attempt popup open or desired-item press".into(),
+                    );
+                }
+            }
+            if matches!(&proof.continuity.scope, BindingProofScope::ModalV1 { .. }) {
+                let attempt = self
+                    .attempt_id
+                    .as_deref()
+                    .ok_or("MODAL action must correlate to its active attempt")?;
+                validate_menu_id("MODAL attempt id", attempt)?;
+                validate_menu_id("MODAL intent id", &self.intent_id)?;
+                let (purpose, expected_action, deadline) = match proof.modal_scope.as_ref() {
+                    Some(ModalBindingScope::Button) if proof.supports_modal_button() => {
+                        (ObservationPurpose::ModalButton, AxActionKind::Press, None)
+                    }
+                    Some(ModalBindingScope::CategoryOpener {
+                        attempt_deadline_ms,
+                        ..
+                    }) if proof.supports_modal_category_open() => (
+                        ObservationPurpose::ModalCategoryOpen,
+                        AxActionKind::ShowMenu,
+                        Some(*attempt_deadline_ms),
+                    ),
+                    Some(ModalBindingScope::CategoryChoice { opened_by, .. })
+                        if proof.supports_modal_category_choice() =>
+                    {
+                        if opened_by.attempt_id.as_str() != attempt
+                            || opened_by.intent_id == self.intent_id
+                        {
+                            return Err(
+                                "MODAL category choice must follow its opener in the same attempt"
+                                    .into(),
+                            );
+                        }
+                        (
+                            ObservationPurpose::ModalCategoryChoice,
+                            AxActionKind::Press,
+                            Some(opened_by.attempt_deadline_ms),
+                        )
+                    }
+                    _ => return Err("MODAL proof stage does not match its action".into()),
+                };
+                let expected_dependencies = if purpose == ObservationPurpose::ModalCategoryChoice {
+                    BTreeSet::from([
+                        "authorization",
+                        "binding",
+                        "focus",
+                        "geometry",
+                        "layer",
+                        "menu",
+                    ])
+                } else {
+                    BTreeSet::from(["authorization", "binding", "focus", "geometry", "layer"])
+                };
+                if proof.modal_target_semantic() != Some(self.target_ref.as_str())
+                    || self.coordinate_space != CoordinateSpace::DisplayPoints
+                    || self.task_revision == 0
+                    || self.root_epoch == 0
+                    || self
+                        .latest_start_ms
+                        .checked_add(self.duration_ms)
+                        .is_none_or(|end| deadline.is_some_and(|deadline| end > deadline))
+                    || self
+                        .dependencies
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<BTreeSet<_>>()
+                        != expected_dependencies
+                    || self.steps.len() != 1
+                    || self.steps[0].offset_ms != 0
+                    || self.steps[0].primitive
+                        != (Primitive::AxAction {
+                            action: expected_action,
+                        })
+                {
+                    return Err(
+                        "MODAL action must consume its exact fresh proof for one same-attempt sheet action".into(),
                     );
                 }
             }
@@ -2025,6 +3103,547 @@ mod tests {
                     },
                 },
             }],
+        }
+    }
+
+    fn modal_parent_activation_proof() -> BindingProof {
+        let snapshot = crate::desktop::modal_activation::valid_activation_snapshot();
+        let source = snapshot
+            .modal_parent_activation_context
+            .as_ref()
+            .expect("fixture has a typed inactive parent activation context");
+        let evidence = crate::desktop::modal_activation_binding::derive_modal_parent_activation_binding_evidence(
+            &snapshot,
+            &source.allowed_scope,
+            &source.parent.window_id,
+            snapshot.observed_ms + 1,
+            2_000,
+        )
+        .unwrap();
+        evidence
+            .to_binding_proof(
+                crate::desktop::ids::BindingRef::new("modal-parent-activation-proof").unwrap(),
+                1,
+                1,
+            )
+            .unwrap()
+    }
+
+    fn row_revisit_navigation_proof() -> BindingProof {
+        use crate::desktop::binding::{
+            BindingContinuityProof, BindingProofScope, DeviceContextApp, DeviceContextObject,
+            DeviceContextRowRevisitChild, DeviceContextWindow, RowRevisitNavigationBindingScope,
+        };
+        use crate::desktop::ids::{BindingRef, ObjectRef, RequestId};
+        use crate::desktop::row_revisit::RowRevisitTransition;
+        use crate::desktop::source::{
+            KernelProcessIdentity, LayerKind, ObjectIdentityContinuity, Rect, SourceWindowContext,
+        };
+        use crate::desktop::task::{
+            ExpectedValue, RowColumnConditionSpec, RowContainerRole, RowContainerScope,
+            RowTableScope, RowTargetSpec,
+        };
+        use serde::Serialize;
+        use sha2::{Digest, Sha256};
+
+        #[derive(Serialize)]
+        struct RowRevisitNavigationBindingClosure<'a> {
+            version: u8,
+            source_instance: &'a ObjectRef,
+            snapshot_id: &'a RequestId,
+            source_sequence: u64,
+            continuity_kind: ObjectIdentityContinuity,
+            static_scope: &'a BindingProofScope,
+            binding: &'a BindingRef,
+            fingerprint: &'a super::super::binding::InstanceFingerprint,
+            display_frame: Rect,
+            device_context: &'a DeviceContextWitness,
+        }
+
+        let app_id = "com.lingxi.computer-user.mvp-fixture";
+        let window_id = "window-1";
+        let window_frame = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let overview_frame = Rect {
+            x: 50.0,
+            y: 100.0,
+            width: 100.0,
+            height: 30.0,
+        };
+        let settings_frame = Rect {
+            x: 200.0,
+            y: 100.0,
+            width: 100.0,
+            height: 30.0,
+        };
+        let target = RowTargetSpec {
+            table_scope: RowTableScope {
+                scroll_path: vec![
+                    RowContainerScope {
+                        role: RowContainerRole::AxScrollArea,
+                        label: "Preferences content".into(),
+                    },
+                    RowContainerScope {
+                        role: RowContainerRole::AxScrollArea,
+                        label: "Saved views".into(),
+                    },
+                ],
+                column_headers: vec!["Entry".into()],
+            },
+            conditions: vec![RowColumnConditionSpec {
+                column_name: "Entry".into(),
+                value: ExpectedValue::Text {
+                    value: "Quarterly review".into(),
+                },
+            }],
+        };
+        let navigation_scope = RowRevisitNavigationBindingScope {
+            profile_id: "list01-saved-views-en-v1".into(),
+            target,
+            transition: RowRevisitTransition::HomeToAway,
+        };
+        let source = SourceWindowContext {
+            source_session_id: "row-nav-source".into(),
+            session_epoch: 7,
+            process: KernelProcessIdentity {
+                pid: 42,
+                start_seconds: 100,
+                start_micros: 0,
+            },
+            origin_window_id: window_id.into(),
+            origin_window_frame: window_frame,
+            verified_source_sequence: 8,
+            verified_observed_ms: 200,
+        };
+        let device_context = DeviceContextWitness::RowRevisitNavigationV1 {
+            transition: RowRevisitTransition::HomeToAway,
+            app: Box::new(DeviceContextApp {
+                bundle_id: app_id.into(),
+                pid: 42,
+            }),
+            window: Box::new(DeviceContextWindow {
+                window_id: window_id.into(),
+                title: Some("Interaction Fixture".into()),
+                frame: window_frame,
+                kind: LayerKind::Window,
+                modal: false,
+                owner_bundle_id: app_id.into(),
+            }),
+            root: DeviceContextObject {
+                role: "AXWindow".into(),
+                subrole: Some("AXStandardWindow".into()),
+                label: "interaction fixture".into(),
+                frame: window_frame,
+            },
+            source: Box::new(source),
+            children: vec![
+                DeviceContextRowRevisitChild {
+                    object: DeviceContextObject {
+                        role: "AXRadioButton".into(),
+                        subrole: None,
+                        label: "overview".into(),
+                        frame: overview_frame,
+                    },
+                    secure: false,
+                    enabled: Some(true),
+                    in_view: true,
+                    group: None,
+                    has_scroll: false,
+                    selected: Some(false),
+                    press_action: true,
+                },
+                DeviceContextRowRevisitChild {
+                    object: DeviceContextObject {
+                        role: "AXRadioButton".into(),
+                        subrole: None,
+                        label: "settings".into(),
+                        frame: settings_frame,
+                    },
+                    secure: false,
+                    enabled: Some(true),
+                    in_view: true,
+                    group: None,
+                    has_scroll: false,
+                    selected: Some(true),
+                    press_action: true,
+                },
+            ],
+            target_child_index: 0,
+        };
+        let binding = BindingRef::new("page-overview").unwrap();
+        let instance = ObjectRef::new("overview-radio-instance").unwrap();
+        let snapshot_id = RequestId::new("row-nav-snapshot").unwrap();
+        let fingerprint = super::super::binding::InstanceFingerprint {
+            app: app_id.into(),
+            app_pid: 42,
+            window_id: window_id.into(),
+            ancestor_roles: vec!["AXWindow".into()],
+            group: None,
+            role: "AXRadioButton".into(),
+            subrole: None,
+            label: "overview".into(),
+            sibling_index: 0,
+            frame: [50, 100, 100, 30],
+            scroll_container: None,
+        };
+        let scope = BindingProofScope::RowRevisitNavigationV1 {
+            scope: navigation_scope,
+        };
+        let closure = RowRevisitNavigationBindingClosure {
+            version: 1,
+            source_instance: &instance,
+            snapshot_id: &snapshot_id,
+            source_sequence: 8,
+            continuity_kind: ObjectIdentityContinuity::ReadScoped,
+            static_scope: &scope,
+            binding: &binding,
+            fingerprint: &fingerprint,
+            display_frame: overview_frame,
+            device_context: &device_context,
+        };
+        let digest = Sha256::digest(serde_json::to_vec(&closure).unwrap());
+        let mut context_digest = String::from("bc1:");
+        for byte in digest {
+            context_digest.push_str(&format!("{byte:02x}"));
+        }
+        let proof = BindingProof {
+            binding,
+            instance,
+            snapshot_id,
+            environment_revision: 1,
+            layer_revision: 1,
+            fingerprint,
+            display_frame: overview_frame,
+            continuity: BindingContinuityProof {
+                kind: ObjectIdentityContinuity::ReadScoped,
+                source_sequence: 8,
+                context_digest,
+                scope,
+            },
+            device_context,
+            menu_scope: None,
+            focus_scope: None,
+            row_popup_scope: None,
+            modal_scope: None,
+        };
+        proof.validate().unwrap();
+        proof
+    }
+
+    fn modal_parent_activation_observation() -> Observation {
+        let snapshot = crate::desktop::modal_activation::valid_activation_snapshot();
+        let proof = modal_parent_activation_proof();
+        Observation {
+            observation_id: "modal-parent-activation-observation".into(),
+            session_epoch: snapshot.session_epoch,
+            surface: snapshot.surface.clone(),
+            target_ref: proof.binding.as_str().into(),
+            clock_domain: snapshot.clock_domain.clone(),
+            source_sequence: snapshot.source_sequence,
+            observed_ms: snapshot.observed_ms,
+            valid_until_ms: snapshot.observed_ms + 2_000,
+            freshness: SourceFreshness::Verified,
+            execution_domain: ExecutionDomain::ForegroundNative,
+            purpose: ObservationPurpose::WindowActivation,
+            binding_proof: Some(proof),
+            owned_document_proof: None,
+            dependencies: BTreeMap::from([("authorization".into(), 1), ("window".into(), 1)]),
+        }
+    }
+
+    fn row_revisit_navigation_observation() -> Observation {
+        let proof = row_revisit_navigation_proof();
+        Observation {
+            observation_id: "row-nav-observation".into(),
+            session_epoch: 7,
+            surface: SurfaceRef {
+                id: "surface-1".into(),
+                epoch: 7,
+            },
+            target_ref: "page-overview".into(),
+            clock_domain: "sim/7/monotonic".into(),
+            source_sequence: 8,
+            observed_ms: 200,
+            valid_until_ms: 1_200,
+            freshness: SourceFreshness::Verified,
+            execution_domain: ExecutionDomain::Simulated,
+            purpose: ObservationPurpose::RowRevisitNavigation,
+            binding_proof: Some(proof),
+            owned_document_proof: None,
+            dependencies: BTreeMap::from([
+                ("authorization".into(), 1),
+                ("binding".into(), 1),
+                ("focus".into(), 1),
+                ("geometry".into(), 1),
+                ("layer".into(), 1),
+            ]),
+        }
+    }
+
+    fn row_revisit_navigation_intent(observation: &Observation) -> ActionIntent {
+        let proof = observation.binding_proof.as_ref().unwrap();
+        let mut action = intent();
+        action.intent_id = "row-nav-intent".into();
+        action.attempt_id = Some("row-nav-attempt".into());
+        action.task_id = "LIST-01".into();
+        action.task_revision = 1;
+        action.root_epoch = 1;
+        action.session_epoch = observation.session_epoch;
+        action.surface = observation.surface.clone();
+        action.target_ref = observation.target_ref.clone();
+        action.binding_fingerprint = Some(proof.fingerprint.digest());
+        action.binding_proof = Some(proof.clone());
+        action.coordinate_space = CoordinateSpace::DisplayPoints;
+        action.dependencies = observation.dependencies.clone();
+        action.evidence_id = observation.observation_id.clone();
+        action.latest_start_ms = observation.observed_ms + 10;
+        action.duration_ms = 100;
+        action.steps = vec![ScheduledPrimitive {
+            offset_ms: 0,
+            primitive: Primitive::AxAction {
+                action: AxActionKind::Press,
+            },
+        }];
+        action
+    }
+
+    #[test]
+    fn modal_parent_activation_is_only_a_fresh_window_activation_proof() {
+        let observation = modal_parent_activation_observation();
+        observation.validate().unwrap();
+        assert!(serde_json::to_vec(&observation).unwrap().len() <= 8 * 1024);
+
+        let mut generic_input = observation.clone();
+        generic_input.purpose = ObservationPurpose::TargetInput;
+        assert!(generic_input.validate().is_err());
+
+        let mut stale_sequence = observation.clone();
+        stale_sequence.source_sequence += 1;
+        assert!(stale_sequence.validate().is_err());
+
+        let mut long_ttl = observation;
+        long_ttl.valid_until_ms += 1;
+        assert!(long_ttl.validate().is_err());
+    }
+
+    #[test]
+    fn modal_parent_activation_intent_has_one_exact_activate_window_primitive() {
+        let proof = modal_parent_activation_proof();
+        let DeviceContextWitness::ModalParentActivationV1 { context } = &proof.device_context
+        else {
+            panic!("proof has its dedicated context witness");
+        };
+        let mut action = intent();
+        action.execution_domain = ExecutionDomain::Simulated;
+        action.target_ref = proof.binding.as_str().into();
+        action.binding_fingerprint = Some(proof.fingerprint.digest());
+        action.binding_proof = Some(proof.clone());
+        action.dependencies = BTreeMap::from([("authorization".into(), 1), ("window".into(), 1)]);
+        action.latest_start_ms = context.verified_observed_ms;
+        action.duration_ms = 500;
+        action.steps = vec![ScheduledPrimitive {
+            offset_ms: 0,
+            primitive: Primitive::ActivateWindow {
+                app: proof.fingerprint.app.clone(),
+            },
+        }];
+        assert!(action.validate().is_ok());
+
+        action.steps[0].primitive = Primitive::Click {
+            button: MouseButton::Left,
+            x: 10,
+            y: 10,
+            modifiers: Modifiers::default(),
+        };
+        assert!(action.validate().is_err());
+    }
+
+    #[test]
+    fn modal_parent_activation_intent_consumes_the_exact_observation_proof() {
+        let observation = modal_parent_activation_observation();
+        let proof = observation.binding_proof.clone().unwrap();
+        let context = match &proof.device_context {
+            DeviceContextWitness::ModalParentActivationV1 { context } => context,
+            _ => unreachable!(),
+        };
+        let mut action = intent();
+        action.execution_domain = observation.execution_domain;
+        action.session_epoch = observation.session_epoch;
+        action.surface = observation.surface.clone();
+        action.target_ref = observation.target_ref.clone();
+        action.binding_fingerprint = Some(proof.fingerprint.digest());
+        action.binding_proof = Some(proof.clone());
+        action.dependencies = observation.dependencies.clone();
+        action.evidence_id = observation.observation_id.clone();
+        action.latest_start_ms = context.verified_observed_ms;
+        action.duration_ms = 500;
+        action.steps = vec![ScheduledPrimitive {
+            offset_ms: 0,
+            primitive: Primitive::ActivateWindow {
+                app: proof.fingerprint.app.clone(),
+            },
+        }];
+        action.validate_against_observation(&observation).unwrap();
+
+        // Another otherwise-valid proof for the same binding and parent must
+        // not be substituted after this observation has been admitted.
+        let mut changed_snapshot = crate::desktop::modal_activation::valid_activation_snapshot();
+        changed_snapshot.source_sequence += 1;
+        changed_snapshot
+            .modal_parent_activation_context
+            .as_mut()
+            .unwrap()
+            .verified_source_sequence += 1;
+        let source = changed_snapshot
+            .modal_parent_activation_context
+            .as_ref()
+            .unwrap();
+        let changed_evidence = crate::desktop::modal_activation_binding::derive_modal_parent_activation_binding_evidence(
+            &changed_snapshot,
+            &source.allowed_scope,
+            &source.parent.window_id,
+            changed_snapshot.observed_ms + 1,
+            2_000,
+        )
+        .unwrap();
+        let changed_proof = changed_evidence
+            .to_binding_proof(proof.binding.clone(), 1, 1)
+            .unwrap();
+        action.binding_proof = Some(changed_proof);
+        assert!(action.validate().is_ok());
+        assert!(action.validate_against_observation(&observation).is_err());
+    }
+
+    #[test]
+    fn row_popup_edit_purposes_are_closed_to_foreground_native_or_simulated() {
+        for (purpose, wire) in [
+            (ObservationPurpose::RowPopupEditOpen, "row_popup_edit_open"),
+            (
+                ObservationPurpose::RowPopupEditChoice,
+                "row_popup_edit_choice",
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(purpose).unwrap(), wire);
+            assert!(purpose.supports_execution_domain(ExecutionDomain::ForegroundNative));
+            assert!(purpose.supports_execution_domain(ExecutionDomain::Simulated));
+            assert!(!purpose.supports_execution_domain(ExecutionDomain::BackgroundAx));
+            assert!(!purpose.supports_execution_domain(ExecutionDomain::HeadlessBrowser));
+            assert!(!purpose.supports_execution_domain(ExecutionDomain::AppIntegration));
+        }
+    }
+
+    #[test]
+    fn row_revisit_navigation_purpose_has_its_own_closed_domain_name() {
+        let purpose = ObservationPurpose::RowRevisitNavigation;
+        assert_eq!(
+            serde_json::to_value(purpose).unwrap(),
+            "row_revisit_navigation"
+        );
+        assert!(purpose.supports_execution_domain(ExecutionDomain::ForegroundNative));
+        assert!(purpose.supports_execution_domain(ExecutionDomain::Simulated));
+        assert!(!purpose.supports_execution_domain(ExecutionDomain::BackgroundAx));
+        assert!(!purpose.supports_execution_domain(ExecutionDomain::HeadlessBrowser));
+        assert!(!purpose.supports_execution_domain(ExecutionDomain::AppIntegration));
+    }
+
+    #[test]
+    fn row_revisit_navigation_purpose_requires_a_dedicated_proof() {
+        let mut observation = Observation {
+            observation_id: "row-nav-observation".into(),
+            session_epoch: 1,
+            surface: SurfaceRef {
+                id: "surface-1".into(),
+                epoch: 1,
+            },
+            target_ref: "page-overview".into(),
+            clock_domain: "sim/1/monotonic".into(),
+            source_sequence: 1,
+            observed_ms: 10,
+            valid_until_ms: 100,
+            freshness: SourceFreshness::Verified,
+            execution_domain: ExecutionDomain::Simulated,
+            purpose: ObservationPurpose::TargetInput,
+            binding_proof: None,
+            owned_document_proof: None,
+            dependencies: BTreeMap::from([("focus".into(), 1)]),
+        };
+        assert!(observation.validate().is_ok());
+        observation.purpose = ObservationPurpose::RowRevisitNavigation;
+        assert!(observation.validate().is_err());
+    }
+
+    #[test]
+    fn row_revisit_navigation_observation_is_same_read_and_not_generic_input() {
+        let observation = row_revisit_navigation_observation();
+        observation.validate().unwrap();
+        let proof = observation.binding_proof.as_ref().unwrap();
+        assert!(proof.supports_row_revisit_navigation());
+        assert!(!proof.supports_native_input());
+        assert_eq!(
+            proof.row_revisit_navigation_target_semantic(),
+            Some("page-overview")
+        );
+        assert_eq!(proof.row_revisit_navigation_point(), Some((100.0, 115.0)));
+        assert!(serde_json::to_vec(&observation).unwrap().len() <= 8 * 1024);
+
+        let mut generic_input = observation.clone();
+        generic_input.purpose = ObservationPurpose::TargetInput;
+        assert!(generic_input.validate().is_err());
+
+        let mut stale_read = observation.clone();
+        stale_read.source_sequence += 1;
+        assert!(stale_read.validate().is_err());
+
+        let mut too_long = observation;
+        too_long.valid_until_ms += 1_001;
+        assert!(too_long.validate().is_err());
+    }
+
+    #[test]
+    fn row_revisit_navigation_intent_is_one_exact_same_observation_axpress() {
+        let observation = row_revisit_navigation_observation();
+        let mut action = row_revisit_navigation_intent(&observation);
+        action.validate().unwrap();
+        action.validate_against_observation(&observation).unwrap();
+
+        let mut missing_proof = action.clone();
+        missing_proof.binding_proof = None;
+        assert!(
+            missing_proof
+                .validate_against_observation(&observation)
+                .is_err()
+        );
+
+        let mut wrong_action = action.clone();
+        wrong_action.steps[0].primitive = Primitive::ActivateWindow {
+            app: "com.lingxi.computer-user.mvp-fixture".into(),
+        };
+        assert!(wrong_action.validate().is_err());
+
+        action.dependencies.remove("focus");
+        assert!(action.validate().is_err());
+    }
+
+    #[test]
+    fn modal_purposes_have_a_separate_closed_execution_route() {
+        for (purpose, wire) in [
+            (ObservationPurpose::ModalButton, "modal_button"),
+            (ObservationPurpose::ModalCategoryOpen, "modal_category_open"),
+            (
+                ObservationPurpose::ModalCategoryChoice,
+                "modal_category_choice",
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(purpose).unwrap(), wire);
+            assert!(purpose.supports_execution_domain(ExecutionDomain::ForegroundNative));
+            assert!(purpose.supports_execution_domain(ExecutionDomain::Simulated));
+            assert!(!purpose.supports_execution_domain(ExecutionDomain::BackgroundAx));
+            assert!(!purpose.supports_execution_domain(ExecutionDomain::HeadlessBrowser));
+            assert!(!purpose.supports_execution_domain(ExecutionDomain::AppIntegration));
         }
     }
 

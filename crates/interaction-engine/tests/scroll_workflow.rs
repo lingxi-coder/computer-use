@@ -511,6 +511,13 @@ impl Harness {
                         ScriptedTeacher::default().decide(&request),
                     ))),
                     Output::Device { corr, command } => self.device(corr, *command),
+                    Output::OwnedFirstSavePromotionChallenge(_)
+                    | Output::OwnedFirstSaveWatchHandoff(_)
+                    | Output::OwnedFirstSaveRevisitChallenge(_) => {
+                        panic!(
+                            "private first-save controls require the dedicated integration harness"
+                        )
+                    }
                     Output::CancelDecision(_) | Output::CancelPlan(_) => {}
                     Output::Computer(_) => {
                         panic!("computer proposals must remain disabled in this fixture")
@@ -565,6 +572,9 @@ impl Harness {
                     },
                 )
             }
+            DeviceCommand::OwnedFirstSave(_) => {
+                panic!("private first-save execution requires the dedicated integration harness")
+            }
         };
         self.queue.push_back(Input::Device { corr, reply });
         self.pump();
@@ -603,7 +613,7 @@ impl Harness {
     }
 
     fn start(&mut self) {
-        self.send(Input::Operator(OperatorCommand::CreateTask {
+        self.send(Input::operator(OperatorCommand::CreateTask {
             text: "Find Wanted row inside List".into(),
         }));
         self.until(|h| h.engine.root_state() == Some(RootState::AwaitingConfirmation));
@@ -616,7 +626,7 @@ impl Harness {
             .unwrap()
             .confirmation_id
             .clone();
-        self.send(Input::Operator(OperatorCommand::ConfirmGoal {
+        self.send(Input::operator(OperatorCommand::ConfirmGoal {
             confirmation_id,
             approved: true,
         }));

@@ -10,17 +10,21 @@ use interaction_contracts::desktop::ids::{AttemptId, ConfirmationId, DecisionId,
 use interaction_contracts::desktop::operator::{
     ActionSummary, ConfirmationKind, ConfirmationRequest, RootView,
 };
+use interaction_contracts::desktop::owned_file_scope::AllowedOwnedDocumentScope;
 use interaction_contracts::desktop::planning::{GoalDraft, PlanBundle};
 use interaction_contracts::desktop::task::{
-    Activation, AdmitAttempt, AdmitOutcome, AdmitRejection, AllowedControlScope, AttemptState,
-    FrozenTaskProfile, GoalSpec, RootBudgetSpec, RootEvent, RootState,
+    Activation, AdmitAttempt, AdmitOutcome, AdmitRejection, AllowedControlScope, AllowedModalScope,
+    AllowedRowEditScope, AllowedRowScope, AttemptState, FrozenTaskProfile, GoalSpec,
+    RootBudgetSpec, RootEvent, RootState,
 };
 use rusqlite::Transaction;
 
 use super::budget::{BudgetKind, BudgetState};
 use super::goal::{
     CompileError, HostGoalCompileContext, PlanRejection, compile_goal_with_context,
-    confirmation_for, validate_plan,
+    confirmation_for, resolve_allowed_modal_scope_app, resolve_allowed_row_edit_scope_app,
+    resolve_allowed_row_scope_app, validate_frozen_modal_plan, validate_frozen_row_edit_plan,
+    validate_frozen_row_plan, validate_plan,
 };
 use super::state_machine::{TransitionError, transition};
 use super::store::{AttemptRow, RootRow, TaskStore};
@@ -214,6 +218,10 @@ pub struct QueuedTask {
     pub text: String,
     pub allowed_scope: Option<AllowedControlScope>,
     pub allowed_scope_app: Option<String>,
+    pub allowed_row_scope: Option<AllowedRowScope>,
+    pub allowed_row_edit_scope: Option<AllowedRowEditScope>,
+    pub allowed_modal_scope: Option<AllowedModalScope>,
+    pub allowed_owned_document_scope: Option<AllowedOwnedDocumentScope>,
     pub frozen_profile: Option<FrozenTaskProfile>,
 }
 
@@ -392,6 +400,10 @@ impl TaskRuntime {
                 text: text.to_string(),
                 allowed_scope: None,
                 allowed_scope_app: None,
+                allowed_row_scope: None,
+                allowed_row_edit_scope: None,
+                allowed_modal_scope: None,
+                allowed_owned_document_scope: None,
                 frozen_profile: None,
             },
         )
@@ -413,6 +425,10 @@ impl TaskRuntime {
                 text: objective.to_string(),
                 allowed_scope: Some(allowed_scope),
                 allowed_scope_app: Some(allowed_scope_app),
+                allowed_row_scope: None,
+                allowed_row_edit_scope: None,
+                allowed_modal_scope: None,
+                allowed_owned_document_scope: None,
                 frozen_profile: None,
             },
         )
@@ -428,6 +444,10 @@ impl TaskRuntime {
             text,
             allowed_scope,
             allowed_scope_app,
+            allowed_row_scope,
+            allowed_row_edit_scope,
+            allowed_modal_scope,
+            allowed_owned_document_scope,
             frozen_profile,
         } = request;
         interaction_contracts::desktop::task::validate_user_text(&text)
@@ -448,11 +468,86 @@ impl TaskRuntime {
                 ));
             }
         }
+        if let Some(scope) = &allowed_row_scope {
+            if allowed_scope.is_some()
+                || allowed_scope_app.is_some()
+                || allowed_row_edit_scope.is_some()
+                || allowed_modal_scope.is_some()
+                || allowed_owned_document_scope.is_some()
+            {
+                return Err(TaskError::Invalid(
+                    "a frozen row scope cannot be combined with a control scope".into(),
+                ));
+            }
+            let profile = frozen_profile.as_ref().ok_or_else(|| {
+                TaskError::Invalid("a frozen row scope requires catalog provenance".into())
+            })?;
+            resolve_allowed_row_scope_app(scope, profile, &self.config.packs)
+                .map_err(|error| TaskError::Invalid(error.to_string()))?;
+        }
+        if let Some(scope) = &allowed_row_edit_scope {
+            if allowed_scope.is_some()
+                || allowed_scope_app.is_some()
+                || allowed_row_scope.is_some()
+                || allowed_modal_scope.is_some()
+                || allowed_owned_document_scope.is_some()
+            {
+                return Err(TaskError::Invalid(
+                    "a frozen row editor cannot be combined with another task scope".into(),
+                ));
+            }
+            let profile = frozen_profile.as_ref().ok_or_else(|| {
+                TaskError::Invalid("a frozen row editor requires catalog provenance".into())
+            })?;
+            resolve_allowed_row_edit_scope_app(scope, profile, &self.config.packs)
+                .map_err(|error| TaskError::Invalid(error.to_string()))?;
+        }
+        if let Some(scope) = &allowed_modal_scope {
+            if allowed_scope.is_some()
+                || allowed_scope_app.is_some()
+                || allowed_row_scope.is_some()
+                || allowed_row_edit_scope.is_some()
+                || allowed_owned_document_scope.is_some()
+            {
+                return Err(TaskError::Invalid(
+                    "a frozen modal scope cannot be combined with another task scope".into(),
+                ));
+            }
+            let profile = frozen_profile.as_ref().ok_or_else(|| {
+                TaskError::Invalid("a frozen modal scope requires catalog provenance".into())
+            })?;
+            resolve_allowed_modal_scope_app(scope, profile, &self.config.packs)
+                .map_err(|error| TaskError::Invalid(error.to_string()))?;
+        }
+        if let Some(scope) = &allowed_owned_document_scope {
+            if allowed_scope.is_some()
+                || allowed_scope_app.is_some()
+                || allowed_row_scope.is_some()
+                || allowed_row_edit_scope.is_some()
+                || allowed_modal_scope.is_some()
+            {
+                return Err(TaskError::Invalid(
+                    "a frozen TextEdit first-save scope cannot be combined with another task scope"
+                        .into(),
+                ));
+            }
+            let profile = frozen_profile.as_ref().ok_or_else(|| {
+                TaskError::Invalid("a frozen TextEdit scope requires catalog provenance".into())
+            })?;
+            scope
+                .validate_for_profile(profile, &scope.output_directory)
+                .map_err(TaskError::Invalid)?;
+        }
         if let Some(profile) = &frozen_profile {
             profile.validate().map_err(TaskError::Invalid)?;
-            if allowed_scope.is_none() {
+            if allowed_scope.is_none()
+                && allowed_row_scope.is_none()
+                && allowed_row_edit_scope.is_none()
+                && allowed_modal_scope.is_none()
+                && allowed_owned_document_scope.is_none()
+            {
                 return Err(TaskError::Invalid(
-                    "frozen profile requires an immutable control scope".into(),
+                    "frozen profile requires an immutable task scope".into(),
                 ));
             }
         }
@@ -461,6 +556,10 @@ impl TaskRuntime {
                 text,
                 allowed_scope,
                 allowed_scope_app,
+                allowed_row_scope,
+                allowed_row_edit_scope,
+                allowed_modal_scope,
+                allowed_owned_document_scope,
                 frozen_profile,
             });
             return Ok(CreateOutcome::Queued);
@@ -475,6 +574,10 @@ impl TaskRuntime {
             user_text: text,
             allowed_scope,
             allowed_scope_app,
+            allowed_row_scope,
+            allowed_row_edit_scope,
+            allowed_modal_scope,
+            allowed_owned_document_scope,
             frozen_profile,
             state: RootState::Draft,
             state_origin: None,
@@ -566,11 +669,58 @@ impl TaskRuntime {
         let compile_context = match (
             root.row.allowed_scope.as_ref(),
             root.row.allowed_scope_app.as_deref(),
+            root.row.allowed_row_scope.as_ref(),
+            root.row.allowed_row_edit_scope.as_ref(),
+            root.row.allowed_modal_scope.as_ref(),
+            root.row.allowed_owned_document_scope.as_ref(),
         ) {
-            (None, None) => {
+            (None, None, Some(row_scope), None, None, None) => {
+                let profile = root.row.frozen_profile.as_ref().ok_or_else(|| {
+                    TaskError::Invalid("frozen row scope lost catalog provenance".into())
+                })?;
+                HostGoalCompileContext::frozen_row(
+                    execution_domain,
+                    browser_page_profile,
+                    row_scope,
+                    profile,
+                )
+            }
+            (None, None, None, Some(row_edit_scope), None, None) => {
+                let profile = root.row.frozen_profile.as_ref().ok_or_else(|| {
+                    TaskError::Invalid("frozen row editor lost catalog provenance".into())
+                })?;
+                HostGoalCompileContext::frozen_row_edit(
+                    execution_domain,
+                    browser_page_profile,
+                    row_edit_scope,
+                    profile,
+                )
+            }
+            (None, None, None, None, Some(modal_scope), None) => {
+                let profile = root.row.frozen_profile.as_ref().ok_or_else(|| {
+                    TaskError::Invalid("frozen modal scope lost catalog provenance".into())
+                })?;
+                HostGoalCompileContext::frozen_modal(
+                    execution_domain,
+                    browser_page_profile,
+                    modal_scope,
+                    profile,
+                )
+            }
+            (None, None, None, None, None, Some(owned_scope)) => {
+                let profile = root.row.frozen_profile.as_ref().ok_or_else(|| {
+                    TaskError::Invalid("frozen TextEdit task lost catalog provenance".into())
+                })?;
+                HostGoalCompileContext::frozen_owned_document_first_save(
+                    execution_domain,
+                    owned_scope,
+                    profile,
+                )
+            }
+            (None, None, None, None, None, None) => {
                 HostGoalCompileContext::free_text(execution_domain, browser_page_profile)
             }
-            (Some(scope), Some(app)) => {
+            (Some(scope), Some(app), None, None, None, None) => {
                 HostGoalCompileContext::scoped(execution_domain, browser_page_profile, scope, app)
             }
             _ => {
@@ -590,6 +740,38 @@ impl TaskRuntime {
         )?;
         validate_plan(&goal, bundle, &pack, &self.config.registered_skills)
             .map_err(CompileError::Plan)?;
+        if let Some(scope) = root.row.allowed_row_scope.as_ref() {
+            validate_frozen_row_plan(&goal, bundle, scope).map_err(CompileError::Plan)?;
+        }
+        if let Some(scope) = root.row.allowed_row_edit_scope.as_ref() {
+            validate_frozen_row_edit_plan(&goal, bundle, &pack).map_err(CompileError::Plan)?;
+            if goal.allowed_row_edit_scope.as_ref() != Some(scope) {
+                return Err(TaskError::Invalid(
+                    "compiled LIST-04 goal differs from the immutable admitted row editor".into(),
+                )
+                .into());
+            }
+        }
+        if let Some(scope) = root.row.allowed_modal_scope.as_ref() {
+            validate_frozen_modal_plan(&goal, bundle, &pack).map_err(CompileError::Plan)?;
+            if goal.allowed_modal_scope.as_ref() != Some(scope) {
+                return Err(TaskError::Invalid(
+                    "compiled MODAL goal differs from the immutable admitted operation".into(),
+                )
+                .into());
+            }
+        }
+        if let Some(scope) = root.row.allowed_owned_document_scope.as_ref() {
+            super::goal::validate_frozen_owned_document_plan(&goal, bundle)
+                .map_err(CompileError::Plan)?;
+            if goal.allowed_owned_document_scope.as_ref() != Some(scope) {
+                return Err(TaskError::Invalid(
+                    "compiled TextEdit goal differs from the immutable first-save destination"
+                        .into(),
+                )
+                .into());
+            }
+        }
         let request = confirmation_for(&goal);
         let root_id = root.row.root_id.clone();
         self.step(
@@ -836,6 +1018,41 @@ impl TaskRuntime {
                 .as_ref()
                 .ok_or_else(|| TaskError::Invalid("the goal has no environment pack".into()))?;
             validate_plan(goal, bundle, pack, &self.config.registered_skills)?;
+            if let Some(scope) = active.row.allowed_row_scope.as_ref() {
+                validate_frozen_row_plan(goal, bundle, scope)?;
+            }
+            if active.row.allowed_row_edit_scope.is_some() {
+                validate_frozen_row_edit_plan(goal, bundle, pack)?;
+                if goal.allowed_row_edit_scope.as_ref()
+                    != active.row.allowed_row_edit_scope.as_ref()
+                {
+                    return Err(PlanRejection::Structure(
+                        "LIST-04 plan does not match the immutable admitted row editor".into(),
+                    )
+                    .into());
+                }
+            }
+            if active.row.allowed_modal_scope.is_some() {
+                validate_frozen_modal_plan(goal, bundle, pack)?;
+                if goal.allowed_modal_scope.as_ref() != active.row.allowed_modal_scope.as_ref() {
+                    return Err(PlanRejection::Structure(
+                        "MODAL plan does not match the immutable admitted operation".into(),
+                    )
+                    .into());
+                }
+            }
+            if active.row.allowed_owned_document_scope.is_some() {
+                super::goal::validate_frozen_owned_document_plan(goal, bundle)?;
+                if goal.allowed_owned_document_scope.as_ref()
+                    != active.row.allowed_owned_document_scope.as_ref()
+                {
+                    return Err(PlanRejection::Structure(
+                        "TextEdit first-save plan differs from the immutable admitted destination"
+                            .into(),
+                    )
+                    .into());
+                }
+            }
             active.row.plan_revision + 1
         } else {
             active.row.plan_revision
@@ -1036,6 +1253,7 @@ impl TaskRuntime {
         match outcome {
             Ok(activation) => {
                 let active = self.active.as_mut().expect("checked above");
+                active.row.activation_seq = activation.activation_seq;
                 if let Some(budget) = active.budget.as_mut() {
                     budget
                         .spend(BudgetKind::Attempt, 1)
@@ -1095,6 +1313,127 @@ impl TaskRuntime {
             budget.refund(BudgetKind::Attempt, 1);
         }
         Ok(())
+    }
+
+    /// Commit a verified browser CurrentUi proof, its frozen-goal alias,
+    /// attempt settlement, and root completion as one durable operation.
+    ///
+    /// Browser completion is intentionally typed: callers cannot pass an
+    /// arbitrary EffectResult in place of the verifier's private proof.
+    pub(crate) fn complete_browser_current_ui(
+        &mut self,
+        storage: &mut Storage,
+        now_ms: u64,
+        attempt_id: &AttemptId,
+        produced_no_input: bool,
+        proof: crate::verification::BrowserCurrentUiProof,
+    ) -> Result<RootState, TaskError> {
+        let active = self.active.as_ref().ok_or(TaskError::NoActiveRoot)?;
+        let expected_root = active.row.clone();
+        let goal = expected_root
+            .goal
+            .clone()
+            .ok_or_else(|| TaskError::Invalid("the active root has no frozen goal".into()))?;
+        let next = transition(
+            expected_root.state,
+            RootEvent::PredicatesSatisfied,
+            expected_root.state_origin,
+        )?;
+        if next != RootState::Completed {
+            return Err(TaskError::Invalid(
+                "browser CurrentUi completion requires a running root".into(),
+            ));
+        }
+
+        let (completed_root, refunded) = storage.transaction::<_, StoreError>(|tx| {
+            let durable_root = TaskStore::load_root(tx, expected_root.root_id.as_str())?
+                .ok_or_else(|| {
+                    StoreError::Conflict("the active browser root is no longer durable".into())
+                })?;
+            let active_root_matches = durable_root.root_id == expected_root.root_id
+                && durable_root.state == expected_root.state
+                && durable_root.task_revision == expected_root.task_revision
+                && durable_root.root_epoch == expected_root.root_epoch
+                && durable_root.goal == expected_root.goal
+                && durable_root.plan_revision == expected_root.plan_revision
+                && durable_root.cancel_requested == expected_root.cancel_requested;
+            if !active_root_matches || durable_root.cancel_requested {
+                return Err(StoreError::Conflict(
+                    "the active browser root changed before CurrentUi completion".into(),
+                ));
+            }
+
+            let attempt = TaskStore::load_attempt(tx, attempt_id.as_str())?.ok_or_else(|| {
+                StoreError::Conflict("the browser CurrentUi attempt is no longer durable".into())
+            })?;
+            let attempt_matches_root = attempt.root_id == durable_root.root_id
+                && attempt.task_revision == durable_root.task_revision
+                && attempt.root_epoch == durable_root.root_epoch
+                && attempt.activation_seq == durable_root.activation_seq
+                && attempt.plan_revision == durable_root.plan_revision
+                && attempt.skill == "ui.ensure_value"
+                && attempt.deadline_ms > now_ms
+                && durable_root
+                    .deadline_ms
+                    .is_some_and(|deadline| attempt.deadline_ms <= deadline)
+                && !attempt.state.is_final();
+            let input_state_matches = if produced_no_input {
+                attempt.state == AttemptState::Active && attempt.intent_id.is_none()
+            } else {
+                attempt.state == AttemptState::Dispatched && attempt.intent_id.is_some()
+            };
+            if !attempt_matches_root || !input_state_matches {
+                return Err(StoreError::Conflict(
+                    "the browser CurrentUi attempt does not match the active root or input fence"
+                        .into(),
+                ));
+            }
+
+            crate::verification::write_browser_current_ui_conclusion(
+                tx,
+                &goal,
+                crate::verification::BrowserCurrentUiCompletionContext {
+                    root_id: &durable_root.root_id,
+                    task_revision: durable_root.task_revision,
+                    root_epoch: durable_root.root_epoch,
+                    attempt_id,
+                    intent_id: attempt.intent_id.as_deref(),
+                    attempt_deadline_ms: attempt.deadline_ms,
+                },
+                proof,
+            )?;
+
+            TaskStore::set_attempt_state(tx, attempt_id.as_str(), AttemptState::Settled)?;
+            let refunded = produced_no_input && TaskStore::mark_refunded(tx, attempt_id.as_str())?;
+            if refunded {
+                TaskStore::refund(tx, durable_root.root_id.as_str(), BudgetKind::Attempt, 1)?;
+            }
+
+            let mut completed_root = durable_root;
+            completed_root.state = next;
+            TaskStore::save_root(tx, &completed_root)?;
+            Ok((completed_root, refunded))
+        })?;
+
+        if refunded
+            && let Some(budget) = self
+                .active
+                .as_mut()
+                .and_then(|active| active.budget.as_mut())
+        {
+            budget.refund(BudgetKind::Attempt, 1);
+        }
+        if let Some(active) = self.active.as_mut() {
+            active.row = completed_root.clone();
+        }
+        storage.log(
+            now_ms,
+            Some(completed_root.root_id.as_str()),
+            "root_state",
+            "PredicatesSatisfied -> Completed (browser CurrentUi)",
+        );
+        self.finish_active();
+        Ok(next)
     }
 
     // ---- Completion -----------------------------------------------------------
@@ -1379,6 +1718,10 @@ impl TaskRuntime {
 #[cfg(test)]
 mod scoped_task_tests {
     use super::*;
+    use interaction_contracts::desktop::task::{
+        ExpectedValue, RowColumnConditionSpec, RowContainerRole, RowContainerScope, RowTableScope,
+        RowTargetSpec,
+    };
 
     fn scope() -> AllowedControlScope {
         AllowedControlScope {
@@ -1456,8 +1799,523 @@ mod scoped_task_tests {
             text: "Turn off the background option".into(),
             allowed_scope: Some(scope()),
             allowed_scope_app: Some("browser.fixture".into()),
+            allowed_row_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
             frozen_profile: Some(profile()),
         }
+    }
+
+    fn list01_scope(seed: u32, chinese: bool) -> AllowedRowScope {
+        let (outer, container, header, label) = if chinese {
+            (
+                "偏好设置内容",
+                "已保存视图",
+                "条目",
+                format!("季度回顾 {seed:02}"),
+            )
+        } else {
+            (
+                "Preferences content",
+                "Saved views",
+                "Entry",
+                format!("Quarterly review {seed:02}"),
+            )
+        };
+        AllowedRowScope {
+            application: "Interaction Fixture".into(),
+            target: interaction_contracts::desktop::task::RowTargetSpec {
+                table_scope: interaction_contracts::desktop::task::RowTableScope {
+                    scroll_path: vec![
+                        interaction_contracts::desktop::task::RowContainerScope {
+                            role:
+                                interaction_contracts::desktop::task::RowContainerRole::AxScrollArea,
+                            label: outer.into(),
+                        },
+                        interaction_contracts::desktop::task::RowContainerScope {
+                            role:
+                                interaction_contracts::desktop::task::RowContainerRole::AxScrollArea,
+                            label: container.into(),
+                        },
+                    ],
+                    column_headers: vec![header.into()],
+                },
+                conditions: vec![
+                    interaction_contracts::desktop::task::RowColumnConditionSpec {
+                        column_name: header.into(),
+                        value: interaction_contracts::desktop::task::ExpectedValue::Text {
+                            value: label,
+                        },
+                    },
+                ],
+            },
+            no_unrelated_rows: true,
+        }
+    }
+
+    fn list01_profile(seed: u32) -> FrozenTaskProfile {
+        FrozenTaskProfile {
+            catalog_id: "a".repeat(64),
+            selector: "b".repeat(64),
+            source_freeze_sha256: "c".repeat(64),
+            source_request_sha256: "d".repeat(64),
+            goals_sha256: "e".repeat(64),
+            suite: "fixture".into(),
+            task_id: "LIST-01".into(),
+            seed,
+        }
+    }
+
+    fn frozen_list01_request(seed: u32, chinese: bool) -> QueuedTask {
+        QueuedTask {
+            text: if chinese {
+                "打开所请求的已保存视图".into()
+            } else {
+                "Open the requested saved view".into()
+            },
+            allowed_scope: None,
+            allowed_scope_app: None,
+            allowed_row_scope: Some(list01_scope(seed, chinese)),
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
+            frozen_profile: Some(list01_profile(seed)),
+        }
+    }
+
+    fn list04_scope(seed: u32, chinese: bool) -> AllowedRowEditScope {
+        let (outer, list, record_header, record, editor, desired) = if chinese {
+            (
+                "偏好设置内容",
+                "记录",
+                "记录",
+                format!("北区团队记录 {seed:02}"),
+                "状态",
+                "已审核",
+            )
+        } else {
+            (
+                "Preferences content",
+                "Records",
+                "Record",
+                format!("North team record {seed:02}"),
+                "Status",
+                "Reviewed",
+            )
+        };
+        AllowedRowEditScope {
+            application: "Interaction Fixture".into(),
+            target: RowTargetSpec {
+                table_scope: RowTableScope {
+                    scroll_path: [outer, list]
+                        .into_iter()
+                        .map(|label| RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: label.into(),
+                        })
+                        .collect(),
+                    column_headers: if chinese {
+                        vec!["记录".into(), "状态".into(), "更新时间".into()]
+                    } else {
+                        vec!["Record".into(), "Status".into(), "Updated".into()]
+                    },
+                },
+                conditions: vec![RowColumnConditionSpec {
+                    column_name: record_header.into(),
+                    value: ExpectedValue::Text { value: record },
+                }],
+            },
+            editor: editor.into(),
+            desired: desired.into(),
+            no_unrelated_rows: true,
+            no_unrelated_controls: true,
+        }
+    }
+
+    fn list04_profile(seed: u32) -> FrozenTaskProfile {
+        FrozenTaskProfile {
+            catalog_id: "a".repeat(64),
+            selector: "b".repeat(64),
+            source_freeze_sha256: "c".repeat(64),
+            source_request_sha256: "d".repeat(64),
+            goals_sha256: "e".repeat(64),
+            suite: "fixture".into(),
+            task_id: "LIST-04".into(),
+            seed,
+        }
+    }
+
+    fn frozen_list04_request(seed: u32, chinese: bool) -> QueuedTask {
+        QueuedTask {
+            text: if chinese {
+                "将该记录状态改为已审核".into()
+            } else {
+                "Set the record status to Reviewed".into()
+            },
+            allowed_scope: None,
+            allowed_scope_app: None,
+            allowed_row_scope: None,
+            allowed_row_edit_scope: Some(list04_scope(seed, chinese)),
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
+            frozen_profile: Some(list04_profile(seed)),
+        }
+    }
+
+    fn modal_profile(task_id: &str, seed: u32) -> FrozenTaskProfile {
+        FrozenTaskProfile {
+            catalog_id: "a".repeat(64),
+            selector: "b".repeat(64),
+            source_freeze_sha256: "c".repeat(64),
+            source_request_sha256: "d".repeat(64),
+            goals_sha256: "e".repeat(64),
+            suite: "fixture".into(),
+            task_id: task_id.into(),
+            seed,
+        }
+    }
+
+    fn modal01_scope() -> AllowedModalScope {
+        AllowedModalScope::DismissNotice {
+            application: "Interaction Fixture".into(),
+            modal: "Session notice".into(),
+            control: "Continue".into(),
+            background: interaction_contracts::desktop::task::ModalBackgroundPolicy::Unchanged,
+            no_unrelated_controls: true,
+        }
+    }
+
+    fn frozen_modal_request(scope: AllowedModalScope, profile: FrozenTaskProfile) -> QueuedTask {
+        QueuedTask {
+            text: "Dismiss the Session notice without changing the page behind it".into(),
+            allowed_scope: None,
+            allowed_scope_app: None,
+            allowed_row_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: Some(scope),
+            allowed_owned_document_scope: None,
+            frozen_profile: Some(profile),
+        }
+    }
+
+    #[test]
+    fn frozen_modal_scope_is_durable_insert_only_and_queue_safe() {
+        const APP: &str = "com.lingxi.computer-user.mvp-fixture";
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut runtime = TaskRuntime::new(TaskConfig::new(vec![
+            AppPack::registered_native(APP).unwrap(),
+        ]));
+        let frozen_scope = modal01_scope();
+        let profile = modal_profile("MODAL-01", 2);
+        let CreateOutcome::Started(root_id) = runtime
+            .create_root_from_request(
+                &mut storage,
+                1,
+                frozen_modal_request(frozen_scope.clone(), profile.clone()),
+            )
+            .unwrap()
+        else {
+            panic!("the exact MODAL-01 request should start")
+        };
+        let mut row = TaskStore::load_root(storage.read(), root_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.allowed_modal_scope, Some(frozen_scope.clone()));
+        assert_eq!(row.frozen_profile, Some(profile));
+
+        if let Some(AllowedModalScope::DismissNotice { control, .. }) =
+            row.allowed_modal_scope.as_mut()
+        {
+            *control = "Discard".into();
+        }
+        storage
+            .transaction::<_, StoreError>(|tx| TaskStore::save_root(tx, &row))
+            .unwrap();
+        assert_eq!(
+            TaskStore::load_root(storage.read(), root_id.as_str())
+                .unwrap()
+                .unwrap()
+                .allowed_modal_scope,
+            Some(frozen_scope.clone()),
+            "the admitted modal operation is insert-only authority"
+        );
+
+        let queued_scope = AllowedModalScope::SetReminderCategory {
+            application: "Interaction Fixture".into(),
+            modal: "Create reminder".into(),
+            control: "Reminder category".into(),
+            desired: "Personal".into(),
+            no_unrelated_controls: true,
+        };
+        let queued_profile = modal_profile("MODAL-02", 1);
+        assert_eq!(
+            runtime
+                .create_root_from_request(
+                    &mut storage,
+                    2,
+                    frozen_modal_request(queued_scope.clone(), queued_profile.clone()),
+                )
+                .unwrap(),
+            CreateOutcome::Queued
+        );
+        let queued = runtime.next_queued_task().unwrap();
+        assert_eq!(queued.allowed_modal_scope, Some(queued_scope));
+        assert_eq!(queued.frozen_profile, Some(queued_profile));
+
+        let mut restarted = TaskRuntime::new(TaskConfig::new(vec![
+            AppPack::registered_native(APP).unwrap(),
+        ]));
+        restarted.recover(&mut storage, 3).unwrap();
+        assert_eq!(
+            TaskStore::load_root(storage.read(), root_id.as_str())
+                .unwrap()
+                .unwrap()
+                .allowed_modal_scope,
+            Some(frozen_scope)
+        );
+    }
+
+    #[test]
+    fn invalid_modal_scope_or_profile_has_no_admission_side_effect() {
+        const APP: &str = "com.lingxi.computer-user.mvp-fixture";
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut runtime = TaskRuntime::new(TaskConfig::new(vec![
+            AppPack::registered_native(APP).unwrap(),
+        ]));
+        let mut wrong_control = modal01_scope();
+        if let AllowedModalScope::DismissNotice { control, .. } = &mut wrong_control {
+            *control = "Discard".into();
+        }
+        let mut wrong_seed_profile = modal_profile("MODAL-01", 2);
+        wrong_seed_profile.seed = 3;
+        let mut combined_scope =
+            frozen_modal_request(modal01_scope(), modal_profile("MODAL-01", 2));
+        combined_scope.allowed_row_scope = Some(list01_scope(1, false));
+
+        for invalid in [
+            frozen_modal_request(wrong_control, modal_profile("MODAL-01", 2)),
+            frozen_modal_request(modal01_scope(), wrong_seed_profile),
+            combined_scope,
+        ] {
+            assert!(matches!(
+                runtime.create_root_from_request(&mut storage, 1, invalid),
+                Err(TaskError::Invalid(_))
+            ));
+            assert!(runtime.active().is_none());
+            assert!(runtime.next_queued_task().is_none());
+        }
+        assert_eq!(
+            storage
+                .read()
+                .query_row("SELECT COUNT(*) FROM root_tasks", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "invalid frozen modal scopes do not persist partial roots"
+        );
+    }
+
+    #[test]
+    fn frozen_list04_editor_scope_is_durable_immutable_and_queue_safe() {
+        const APP: &str = "com.lingxi.computer-user.mvp-fixture";
+        let mut storage = Storage::open_in_memory().unwrap();
+        let pack = AppPack::registered_native(APP).unwrap();
+        let mut runtime = TaskRuntime::new(TaskConfig::new(vec![pack]));
+        let frozen_scope = list04_scope(1, false);
+        let CreateOutcome::Started(root_id) = runtime
+            .create_root_from_request(&mut storage, 1, frozen_list04_request(1, false))
+            .unwrap()
+        else {
+            panic!("the exact LIST-04 request should start")
+        };
+
+        let mut row = TaskStore::load_root(storage.read(), root_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.allowed_row_edit_scope, Some(frozen_scope.clone()));
+        assert_eq!(row.frozen_profile, Some(list04_profile(1)));
+        row.allowed_row_edit_scope.as_mut().unwrap().desired = "Open".into();
+        storage
+            .transaction::<_, StoreError>(|tx| TaskStore::save_root(tx, &row))
+            .unwrap();
+        assert_eq!(
+            TaskStore::load_root(storage.read(), root_id.as_str())
+                .unwrap()
+                .unwrap()
+                .allowed_row_edit_scope,
+            Some(frozen_scope.clone()),
+            "the admitted editor and desired value are insert-only authority"
+        );
+
+        assert_eq!(
+            runtime
+                .create_root_from_request(&mut storage, 2, frozen_list04_request(2, true))
+                .unwrap(),
+            CreateOutcome::Queued
+        );
+        let queued = runtime.next_queued_task().unwrap();
+        assert_eq!(queued.allowed_row_edit_scope, Some(list04_scope(2, true)));
+        assert_eq!(queued.frozen_profile, Some(list04_profile(2)));
+
+        let mut restarted = TaskRuntime::new(TaskConfig::new(vec![
+            AppPack::registered_native(APP).unwrap(),
+        ]));
+        restarted.recover(&mut storage, 3).unwrap();
+        assert_eq!(
+            TaskStore::load_root(storage.read(), root_id.as_str())
+                .unwrap()
+                .unwrap()
+                .allowed_row_edit_scope,
+            Some(frozen_scope)
+        );
+    }
+
+    #[test]
+    fn invalid_list04_scope_or_provenance_has_no_admission_side_effect() {
+        const APP: &str = "com.lingxi.computer-user.mvp-fixture";
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut runtime = TaskRuntime::new(TaskConfig::new(vec![
+            AppPack::registered_native(APP).unwrap(),
+        ]));
+        for invalid in [
+            {
+                let mut request = frozen_list04_request(1, false);
+                request.allowed_row_edit_scope.as_mut().unwrap().desired = "Open".into();
+                request
+            },
+            {
+                let mut request = frozen_list04_request(1, false);
+                request.frozen_profile.as_mut().unwrap().seed = 6;
+                request
+            },
+            {
+                let mut request = frozen_list04_request(1, false);
+                request.allowed_row_scope = Some(list01_scope(1, false));
+                request
+            },
+        ] {
+            assert!(matches!(
+                runtime.create_root_from_request(&mut storage, 1, invalid),
+                Err(TaskError::Invalid(_))
+            ));
+            assert!(runtime.active().is_none());
+            assert!(runtime.next_queued_task().is_none());
+        }
+        assert_eq!(
+            storage
+                .read()
+                .query_row("SELECT COUNT(*) FROM root_tasks", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn frozen_list01_row_scope_is_persisted_immutable_and_carried_through_fifo_queue() {
+        const APP: &str = "com.lingxi.computer-user.mvp-fixture";
+        let mut storage = Storage::open_in_memory().unwrap();
+        let pack = AppPack::registered_native(APP).unwrap();
+        let mut runtime = TaskRuntime::new(TaskConfig::new(vec![pack.clone()]));
+        let first_scope = list01_scope(1, false);
+        let CreateOutcome::Started(root_id) = runtime
+            .create_root_from_request(&mut storage, 1, frozen_list01_request(1, false))
+            .unwrap()
+        else {
+            panic!("first frozen row request should start")
+        };
+        let mut row = TaskStore::load_root(storage.read(), root_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.allowed_scope, None);
+        assert_eq!(row.allowed_scope_app, None);
+        assert_eq!(row.allowed_row_scope, Some(first_scope.clone()));
+        assert_eq!(row.frozen_profile, Some(list01_profile(1)));
+
+        row.allowed_row_scope.as_mut().unwrap().target.conditions[0].value =
+            interaction_contracts::desktop::task::ExpectedValue::Text {
+                value: "Quarterly review 05".into(),
+            };
+        storage
+            .transaction::<_, StoreError>(|tx| TaskStore::save_root(tx, &row))
+            .unwrap();
+        assert_eq!(
+            TaskStore::load_root(storage.read(), root_id.as_str())
+                .unwrap()
+                .unwrap()
+                .allowed_row_scope,
+            Some(first_scope.clone()),
+            "root updates cannot replace the admission-time row selector",
+        );
+
+        assert_eq!(
+            runtime
+                .create_root_from_request(&mut storage, 2, frozen_list01_request(2, true))
+                .unwrap(),
+            CreateOutcome::Queued,
+        );
+        let queued = runtime
+            .next_queued_task()
+            .expect("queued row scope is retained");
+        assert_eq!(queued.allowed_scope, None);
+        assert_eq!(queued.allowed_scope_app, None);
+        assert_eq!(queued.allowed_row_scope, Some(list01_scope(2, true)));
+        assert_eq!(queued.frozen_profile, Some(list01_profile(2)));
+
+        let mut restarted = TaskRuntime::new(TaskConfig::new(vec![pack]));
+        let recovery = restarted.recover(&mut storage, 3).unwrap();
+        assert_eq!(recovery.cancelled, vec![root_id.clone()]);
+        assert_eq!(
+            TaskStore::load_root(storage.read(), root_id.as_str())
+                .unwrap()
+                .unwrap()
+                .allowed_row_scope,
+            Some(first_scope),
+            "recovery reconstructs the exact immutable row authority",
+        );
+    }
+
+    #[test]
+    fn frozen_list01_admission_rejects_other_profiles_and_conflicting_scopes_without_a_root() {
+        const APP: &str = "com.lingxi.computer-user.mvp-fixture";
+        let mut storage = Storage::open_in_memory().unwrap();
+        let pack = AppPack::registered_native(APP).unwrap();
+        let mut runtime = TaskRuntime::new(TaskConfig::new(vec![pack]));
+
+        let mut wrong_profile = frozen_list01_request(1, false);
+        wrong_profile.frozen_profile.as_mut().unwrap().task_id = "LIST-02".into();
+        let mut wrong_seed_label = frozen_list01_request(1, false);
+        wrong_seed_label
+            .allowed_row_scope
+            .as_mut()
+            .unwrap()
+            .target
+            .conditions[0]
+            .value = interaction_contracts::desktop::task::ExpectedValue::Text {
+            value: "Quarterly review 02".into(),
+        };
+        let mut conflicting_control_scope = frozen_list01_request(1, false);
+        conflicting_control_scope.allowed_scope = Some(scope());
+        conflicting_control_scope.allowed_scope_app = Some("browser.fixture".into());
+
+        for invalid in [wrong_profile, wrong_seed_label, conflicting_control_scope] {
+            assert!(matches!(
+                runtime.create_root_from_request(&mut storage, 1, invalid),
+                Err(TaskError::Invalid(_))
+            ));
+            assert!(runtime.active().is_none());
+            assert!(runtime.next_queued_task().is_none());
+        }
+        assert_eq!(
+            storage
+                .read()
+                .query_row("SELECT COUNT(*) FROM root_tasks", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "invalid row scopes do not persist partial roots",
+        );
     }
 
     #[test]

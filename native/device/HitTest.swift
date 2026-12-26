@@ -68,6 +68,13 @@ struct HitRequest: Decodable, Sendable {
         frame.contains(x: x, y: y)
     }
     private func inputPointMatchesWitness(action: String) -> Bool {
+        if action == "scroll", let context = contextWitness.tableViewportScroll {
+            let centerX = context.viewport_frame.x + context.viewport_frame.width / 2
+            let centerY = context.viewport_frame.y + context.viewport_frame.height / 2
+            return x == centerX.rounded() && y == centerY.rounded()
+                && context.viewport_frame.contains(x: x, y: y)
+                && context.target.object.frame.contains(x: x, y: y)
+        }
         guard action == "ax_set_selected_true" else { return true }
         guard let context = contextWitness.tableViewport else { return false }
         return context.hit_point.x == x && context.hit_point.y == y
@@ -363,6 +370,9 @@ func diagnosticHitTest(_ request: HitRequest, epoch: UInt64, requireActive: Bool
     }
     func result(_ outcome: String, _ reason: String) -> HitResponse {
         HitResponse(session_epoch: epoch, request_id: request.request_id, outcome: outcome, reason: reason)
+    }
+    if request.contextWitness.tableViewportScroll != nil {
+        return result("context_unresolved", "table viewport scroll requires its dedicated atomic reader")
     }
     guard request.validFor(action: action), AXIsProcessTrusted() else { return result("context_unresolved", "invalid request or AX permission unavailable") }
     guard let app = NSRunningApplication(processIdentifier: request.pid), app.bundleIdentifier == request.bundle_id,

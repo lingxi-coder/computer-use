@@ -6,17 +6,58 @@ use execution_core::backend::SubmitContext;
 use interaction_contracts::desktop::binding::{
     BindingContinuityProof, BindingProof, BindingProofScope, DeviceContextWitness,
     FocusedControlScope, FocusedKeyProfile, LayoutIndependentSpecialKey,
-    MAX_DEVICE_CONTEXT_WITNESS_BYTES, MenuBindingScope,
+    MAX_DEVICE_CONTEXT_WITNESS_BYTES, MAX_ROW_POPUP_EDIT_WITNESS_BYTES,
+    MAX_ROW_SELECTION_WITNESS_BYTES, MAX_TABLE_VIEWPORT_SCROLL_WITNESS_BYTES, MenuBindingScope,
+    RowPopupBindingScope,
 };
 use interaction_contracts::desktop::device::{
     CoordinateSpace, ObservationPurpose, PermitRef, SourceFreshness, SurfaceRef,
 };
 use interaction_contracts::desktop::domain::ExecutionDomain;
+use interaction_contracts::desktop::modal::{MAX_MODAL_WITNESS_BYTES, ModalBindingScope};
+use interaction_contracts::desktop::modal_activation_binding::{
+    MAX_MODAL_PARENT_ACTIVATION_WITNESS_BYTES, ModalParentActivationBindingScope,
+};
 use interaction_contracts::desktop::primitive::{AxActionKind, Modifiers, MouseButton, Primitive};
 use interaction_contracts::desktop::source::ObjectIdentityContinuity;
 use serde::{Deserialize, Serialize, Serializer};
 
 const MAX_NATIVE_PROBE_REQUEST_BYTES: usize = 8192;
+const MAX_ROW_REVISIT_NAVIGATION_WITNESS_BYTES: usize = 4096;
+
+fn observation_purpose_name(purpose: ObservationPurpose) -> Option<String> {
+    serde_json::to_value(purpose)
+        .ok()?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn modal_purpose(purpose: Option<ObservationPurpose>) -> bool {
+    matches!(
+        purpose,
+        Some(
+            ObservationPurpose::ModalButton
+                | ObservationPurpose::ModalCategoryOpen
+                | ObservationPurpose::ModalCategoryChoice
+        )
+    )
+}
+
+fn modal_action_point(
+    proof: &BindingProof,
+    purpose: ObservationPurpose,
+) -> Option<(&'static str, (f64, f64))> {
+    match purpose {
+        ObservationPurpose::ModalButton => proof.modal_button_point().map(|p| ("ax_press", p)),
+        ObservationPurpose::ModalCategoryOpen => proof
+            .modal_category_open_point()
+            .map(|p| ("ax_show_menu", p)),
+        ObservationPurpose::ModalCategoryChoice => proof
+            .modal_category_choice_point()
+            .map(|p| ("ax_menu_press", p)),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NativeMouse {
@@ -50,32 +91,55 @@ struct NativeSourceProofWire<'a> {
     continuity: &'a BindingContinuityProof,
     menu_scope: &'a Option<MenuBindingScope>,
     focus_scope: &'a Option<FocusedControlScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_popup_scope: Option<&'a RowPopupBindingScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    modal_scope: Option<&'a ModalBindingScope>,
 }
 
-fn serialize_native_source_proof<S>(proof: &BindingProof, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    NativeSourceProofWire {
-        binding: &proof.binding,
-        instance: &proof.instance,
-        snapshot_id: &proof.snapshot_id,
-        environment_revision: proof.environment_revision,
-        layer_revision: proof.layer_revision,
-        fingerprint: &proof.fingerprint,
-        display_frame: proof.display_frame,
-        continuity: &proof.continuity,
-        menu_scope: &proof.menu_scope,
-        focus_scope: &proof.focus_scope,
+impl<'a> NativeSourceProofWire<'a> {
+    fn new(proof: &'a BindingProof) -> Self {
+        Self {
+            binding: &proof.binding,
+            instance: &proof.instance,
+            snapshot_id: &proof.snapshot_id,
+            environment_revision: proof.environment_revision,
+            layer_revision: proof.layer_revision,
+            fingerprint: &proof.fingerprint,
+            display_frame: proof.display_frame,
+            continuity: &proof.continuity,
+            menu_scope: &proof.menu_scope,
+            focus_scope: &proof.focus_scope,
+            row_popup_scope: proof.row_popup_scope.as_ref(),
+            modal_scope: proof.modal_scope.as_ref(),
+        }
     }
-    .serialize(serializer)
 }
 
-#[derive(Debug, Clone, Serialize)]
+fn is_modal_parent_activation_proof(proof: &BindingProof) -> bool {
+    matches!(
+        &proof.continuity.scope,
+        BindingProofScope::ModalParentActivationV1 { .. }
+    ) || matches!(
+        &proof.device_context,
+        DeviceContextWitness::ModalParentActivationV1 { .. }
+    )
+}
+
+fn is_row_revisit_navigation_proof(proof: &BindingProof) -> bool {
+    matches!(
+        &proof.continuity.scope,
+        BindingProofScope::RowRevisitNavigationV1 { .. }
+    ) || matches!(
+        &proof.device_context,
+        DeviceContextWitness::RowRevisitNavigationV1 { .. }
+    )
+}
+
+#[derive(Debug, Clone)]
 pub struct NativeProbeRequest {
     pub request_id: String,
     pub intent_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
     pub task_id: String,
     pub task_revision: u64,
@@ -94,33 +158,542 @@ pub struct NativeProbeRequest {
     pub started_ms: u64,
     pub duration_ms: u64,
     pub latest_start_ms: u64,
-    #[serde(serialize_with = "serialize_native_source_proof")]
     pub original_proof: BindingProof,
-    #[serde(serialize_with = "serialize_native_source_proof")]
     pub current_proof: BindingProof,
     pub context_witness: DeviceContextWitness,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub coordinate_space: Option<CoordinateSpace>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_domain: Option<ExecutionDomain>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<ObservationPurpose>,
     pub binding_digest: String,
     pub dependencies: BTreeMap<String, u64>,
     pub action: &'static str,
     pub x: f64,
     pub y: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub mouse: Option<NativeMouse>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub scroll: Option<NativeScroll>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<NativeKey>,
 }
 
+/// Serialized request form. Same-read scoped lanes carry their exact proof
+/// once (`row_selection_proof`, `row_popup_proof`, `modal_proof`,
+/// `modal_parent_activation_proof`, or `row_revisit_proof`) so a bounded local
+/// census does not get duplicated in the 8 KiB native request. Generic requests
+/// keep their original/current proof fields unchanged.
+#[derive(Serialize)]
+struct NativeProbeRequestWire<'a> {
+    request_id: &'a str,
+    intent_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt_id: Option<&'a str>,
+    task_id: &'a str,
+    task_revision: u64,
+    root_epoch: u64,
+    permit: &'a PermitRef,
+    stop_seq: u64,
+    guard_revision: u64,
+    clock_domain: &'a str,
+    surface: &'a SurfaceRef,
+    evidence_id: &'a str,
+    intent_evidence_id: &'a str,
+    source_sequence: u64,
+    observed_ms: u64,
+    valid_until_ms: u64,
+    command_end_ms: u64,
+    started_ms: u64,
+    duration_ms: u64,
+    latest_start_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_proof: Option<NativeSourceProofWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_proof: Option<NativeSourceProofWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_selection_proof: Option<NativeSourceProofWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_popup_proof: Option<NativeSourceProofWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    modal_proof: Option<NativeSourceProofWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    modal_parent_activation_proof: Option<NativeSourceProofWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_revisit_proof: Option<NativeSourceProofWire<'a>>,
+    context_witness: &'a DeviceContextWitness,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coordinate_space: Option<CoordinateSpace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_domain: Option<ExecutionDomain>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purpose: Option<ObservationPurpose>,
+    binding_digest: &'a str,
+    dependencies: &'a BTreeMap<String, u64>,
+    action: &'a str,
+    x: f64,
+    y: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mouse: Option<&'a NativeMouse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scroll: Option<&'a NativeScroll>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a NativeKey>,
+}
+
+impl Serialize for NativeProbeRequest {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let purpose = self.purpose.and_then(observation_purpose_name);
+        let is_row_popup = matches!(
+            purpose.as_deref(),
+            Some("row_popup_edit_open" | "row_popup_edit_choice")
+        );
+        let is_row_selection = purpose.as_deref() == Some("row_selection");
+        let is_modal = modal_purpose(self.purpose);
+        let is_modal_parent_activation = is_modal_parent_activation_proof(&self.original_proof)
+            || is_modal_parent_activation_proof(&self.current_proof)
+            || matches!(
+                self.context_witness,
+                DeviceContextWitness::ModalParentActivationV1 { .. }
+            );
+        let is_row_revisit_navigation = is_row_revisit_navigation_proof(&self.original_proof)
+            || is_row_revisit_navigation_proof(&self.current_proof)
+            || matches!(
+                self.context_witness,
+                DeviceContextWitness::RowRevisitNavigationV1 { .. }
+            );
+        if is_modal_parent_activation && !self.modal_parent_activation_shape_valid() {
+            return Err(serde::ser::Error::custom(
+                "MODAL parent activation compact wire requires one exact same-read activation proof",
+            ));
+        }
+        if (self.purpose == Some(ObservationPurpose::RowRevisitNavigation))
+            != is_row_revisit_navigation
+            || (is_row_revisit_navigation && !self.row_revisit_navigation_shape_valid())
+        {
+            return Err(serde::ser::Error::custom(
+                "LIST-01 compact wire requires one exact same-read navigation proof",
+            ));
+        }
+        if !is_modal
+            && !is_modal_parent_activation
+            && !is_row_revisit_navigation
+            && (self.original_proof.modal_scope.is_some()
+                || self.current_proof.modal_scope.is_some()
+                || matches!(
+                    self.context_witness,
+                    DeviceContextWitness::ModalSheetV1 { .. }
+                ))
+        {
+            return Err(serde::ser::Error::custom(
+                "MODAL proof cannot use another native lane",
+            ));
+        }
+        let (original_proof, current_proof, row_selection_proof, row_popup_proof) =
+            if is_modal_parent_activation || is_row_revisit_navigation {
+                (None, None, None, None)
+            } else if is_modal {
+                if !self.modal_shape_valid() {
+                    return Err(serde::ser::Error::custom(
+                        "MODAL compact wire requires one exact same-read stage proof",
+                    ));
+                }
+                (None, None, None, None)
+            } else if is_row_popup {
+                let proof = &self.original_proof;
+                if self.original_proof != self.current_proof
+                    || self.context_witness != self.current_proof.device_context
+                    || !matches!(
+                        self.context_witness,
+                        DeviceContextWitness::RowPopupEditV1 { .. }
+                    )
+                    || !matches!(
+                        (purpose.as_deref(), proof.row_popup_scope.as_ref()),
+                        (
+                            Some("row_popup_edit_open"),
+                            Some(RowPopupBindingScope::Opener { .. })
+                        ) | (
+                            Some("row_popup_edit_choice"),
+                            Some(RowPopupBindingScope::Item { .. })
+                        )
+                    )
+                {
+                    return Err(serde::ser::Error::custom(
+                        "LIST-04 compact wire requires one exact same-read row-popup proof",
+                    ));
+                }
+                (None, None, None, Some(NativeSourceProofWire::new(proof)))
+            } else if is_row_selection {
+                let proof = &self.original_proof;
+                let point = proof.row_selection_point();
+                if self.original_proof != self.current_proof
+                    || self.context_witness != self.current_proof.device_context
+                    || self.action != "ax_set_selected_true"
+                    || self.evidence_id != self.intent_evidence_id
+                    || self.source_sequence == 0
+                    || proof.continuity.source_sequence != self.source_sequence
+                    || self.binding_digest != proof.fingerprint.digest()
+                    || self.coordinate_space.is_some()
+                    || self.execution_domain.is_some()
+                    || self.value.is_some()
+                    || self.mouse.is_some()
+                    || self.scroll.is_some()
+                    || self.key.is_some()
+                    || proof.row_popup_scope.is_some()
+                    || !proof.supports_row_selection()
+                    || point.is_none_or(|(x, y)| self.x != x || self.y != y)
+                    || !matches!(
+                        self.context_witness,
+                        DeviceContextWitness::TableViewportV1 { .. }
+                    )
+                {
+                    return Err(serde::ser::Error::custom(
+                        "LIST-01 compact wire requires one exact same-read TableViewportV1 selection proof",
+                    ));
+                }
+                (None, None, Some(NativeSourceProofWire::new(proof)), None)
+            } else {
+                if self.original_proof.modal_scope.is_some()
+                    || self.current_proof.modal_scope.is_some()
+                    || matches!(
+                        self.context_witness,
+                        DeviceContextWitness::ModalSheetV1 { .. }
+                    )
+                    || self.original_proof.row_popup_scope.is_some()
+                    || self.current_proof.row_popup_scope.is_some()
+                    || matches!(
+                        self.context_witness,
+                        DeviceContextWitness::RowPopupEditV1 { .. }
+                            | DeviceContextWitness::TableViewportV1 { .. }
+                    )
+                    || self.original_proof.supports_row_selection()
+                    || self.current_proof.supports_row_selection()
+                {
+                    return Err(serde::ser::Error::custom(
+                        "scoped row proof cannot be serialized on a generic native request",
+                    ));
+                }
+                (
+                    Some(NativeSourceProofWire::new(&self.original_proof)),
+                    Some(NativeSourceProofWire::new(&self.current_proof)),
+                    None,
+                    None,
+                )
+            };
+
+        NativeProbeRequestWire {
+            request_id: &self.request_id,
+            intent_id: &self.intent_id,
+            attempt_id: self.attempt_id.as_deref(),
+            task_id: &self.task_id,
+            task_revision: self.task_revision,
+            root_epoch: self.root_epoch,
+            permit: &self.permit,
+            stop_seq: self.stop_seq,
+            guard_revision: self.guard_revision,
+            clock_domain: &self.clock_domain,
+            surface: &self.surface,
+            evidence_id: &self.evidence_id,
+            intent_evidence_id: &self.intent_evidence_id,
+            source_sequence: self.source_sequence,
+            observed_ms: self.observed_ms,
+            valid_until_ms: self.valid_until_ms,
+            command_end_ms: self.command_end_ms,
+            started_ms: self.started_ms,
+            duration_ms: self.duration_ms,
+            latest_start_ms: self.latest_start_ms,
+            original_proof,
+            current_proof,
+            row_selection_proof,
+            row_popup_proof,
+            modal_proof: is_modal.then(|| NativeSourceProofWire::new(&self.original_proof)),
+            modal_parent_activation_proof: is_modal_parent_activation
+                .then(|| NativeSourceProofWire::new(&self.original_proof)),
+            row_revisit_proof: is_row_revisit_navigation
+                .then(|| NativeSourceProofWire::new(&self.original_proof)),
+            context_witness: &self.context_witness,
+            coordinate_space: self.coordinate_space,
+            execution_domain: self.execution_domain,
+            purpose: self.purpose,
+            binding_digest: &self.binding_digest,
+            dependencies: &self.dependencies,
+            action: self.action,
+            x: self.x,
+            y: self.y,
+            value: self.value.as_deref(),
+            mouse: self.mouse.as_ref(),
+            scroll: self.scroll.as_ref(),
+            key: self.key.as_ref(),
+        }
+        .serialize(serializer)
+    }
+}
+
 impl NativeProbeRequest {
+    pub(crate) fn row_revisit_navigation_shape_valid(&self) -> bool {
+        if self.purpose != Some(ObservationPurpose::RowRevisitNavigation)
+            || self.action != "ax_press"
+            || self.attempt_id.as_deref().is_none_or(str::is_empty)
+            || self.request_id.is_empty()
+            || self.intent_id.is_empty()
+            || self.task_id.is_empty()
+            || self.task_revision == 0
+            || self.root_epoch == 0
+            || self.permit.id.is_empty()
+            || self.permit.generation == 0
+            || self.surface.id.is_empty()
+            || self.surface.epoch == 0
+            || self.clock_domain.is_empty()
+            || self.evidence_id.is_empty()
+            || self.evidence_id != self.intent_evidence_id
+            || self.source_sequence == 0
+            || self.observed_ms == 0
+            || self.valid_until_ms <= self.observed_ms
+            || self.valid_until_ms > self.observed_ms.saturating_add(2_000)
+            || self.command_end_ms > self.valid_until_ms
+            || self.started_ms > self.latest_start_ms
+            || self.duration_ms == 0
+            || self.duration_ms > 1500
+            || self.started_ms.checked_add(self.duration_ms) != Some(self.command_end_ms)
+            || self.x != 0.0
+            || self.y != 0.0
+            || self.mouse.is_some()
+            || self.scroll.is_some()
+            || self.key.is_some()
+            || self.value.is_some()
+            || self.coordinate_space.is_some()
+            || self.execution_domain.is_some()
+            || self.original_proof != self.current_proof
+            || self.context_witness != self.current_proof.device_context
+            || !matches!(
+                self.original_proof.continuity.kind,
+                ObjectIdentityContinuity::ReadScoped
+            )
+            || self.original_proof.continuity.source_sequence != self.source_sequence
+            || self.current_proof.continuity.source_sequence != self.source_sequence
+            || self.binding_digest != self.original_proof.fingerprint.digest()
+            || !self.original_proof.supports_row_revisit_navigation()
+            || self.original_proof.menu_scope.is_some()
+            || self.original_proof.focus_scope.is_some()
+            || self.original_proof.row_popup_scope.is_some()
+            || self.original_proof.modal_scope.is_some()
+            || self.original_proof.row_revisit_navigation_target_semantic()
+                != Some(self.original_proof.binding.as_str())
+        {
+            return false;
+        }
+        let (
+            BindingProofScope::RowRevisitNavigationV1 { scope },
+            DeviceContextWitness::RowRevisitNavigationV1 {
+                transition,
+                app,
+                window,
+                source,
+                children,
+                target_child_index,
+                ..
+            },
+        ) = (&self.original_proof.continuity.scope, &self.context_witness)
+        else {
+            return false;
+        };
+        let expected_dependencies = std::collections::BTreeSet::from([
+            "authorization",
+            "binding",
+            "focus",
+            "geometry",
+            "layer",
+        ]);
+        let Some(point) = self.original_proof.row_revisit_navigation_point() else {
+            return false;
+        };
+        let Some(target_child) = children.get(usize::from(*target_child_index)) else {
+            return false;
+        };
+        self.original_proof.validate().is_ok()
+            && scope.validate().is_ok()
+            && *transition == scope.transition
+            && scope.destination_semantic().ok()
+                == self.original_proof.row_revisit_navigation_target_semantic()
+            && self
+                .dependencies
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>()
+                == expected_dependencies
+            && self.dependencies.values().all(|revision| *revision != 0)
+            && self.surface.epoch == source.session_epoch
+            && source.session_epoch != 0
+            && source.verified_source_sequence == self.source_sequence
+            && source.verified_observed_ms == self.observed_ms
+            && source.process.pid == app.pid
+            && window.window_id == self.original_proof.fingerprint.window_id
+            && window.owner_bundle_id == app.bundle_id
+            && target_child.object.frame == self.original_proof.display_frame
+            && point == target_child.object.frame.center()
+    }
+
+    pub(crate) fn modal_parent_activation_shape_valid(&self) -> bool {
+        if self.purpose != Some(ObservationPurpose::WindowActivation)
+            || self.action != "activate_window"
+            || self.attempt_id.as_deref().is_none_or(str::is_empty)
+            || self.task_id.is_empty()
+            || self.task_revision == 0
+            || self.root_epoch == 0
+            || self.permit.id.is_empty()
+            || self.permit.generation == 0
+            || self.surface.id.is_empty()
+            || self.surface.epoch == 0
+            || self.evidence_id != self.intent_evidence_id
+            || self.source_sequence == 0
+            || self.observed_ms == 0
+            || self.valid_until_ms <= self.observed_ms
+            || self.command_end_ms > self.valid_until_ms
+            || self.started_ms > self.latest_start_ms
+            || self.duration_ms == 0
+            || self.duration_ms > 1500
+            || self.started_ms.checked_add(self.duration_ms) != Some(self.command_end_ms)
+            || self.mouse.is_some()
+            || self.scroll.is_some()
+            || self.key.is_some()
+            || self.value.is_some()
+            || self.coordinate_space.is_some()
+            || self.execution_domain.is_some()
+            || self.original_proof != self.current_proof
+            || self.context_witness != self.current_proof.device_context
+            || !matches!(
+                self.original_proof.continuity.kind,
+                ObjectIdentityContinuity::ReadScoped
+            )
+            || self.original_proof.continuity.source_sequence != self.source_sequence
+            || self.current_proof.continuity.source_sequence != self.source_sequence
+            || self.binding_digest != self.original_proof.fingerprint.digest()
+            || !self.original_proof.supports_window_activation()
+            || self.original_proof.menu_scope.is_some()
+            || self.original_proof.focus_scope.is_some()
+            || self.original_proof.row_popup_scope.is_some()
+            || self.original_proof.modal_scope.is_some()
+        {
+            return false;
+        }
+        let (
+            BindingProofScope::ModalParentActivationV1 {
+                allowed_scope,
+                parent_window_id,
+            },
+            DeviceContextWitness::ModalParentActivationV1 { context },
+        ) = (&self.original_proof.continuity.scope, &self.context_witness)
+        else {
+            return false;
+        };
+        let static_scope = ModalParentActivationBindingScope {
+            allowed_scope: allowed_scope.clone(),
+            parent_window_id: parent_window_id.clone(),
+        };
+        let expected_dependencies = std::collections::BTreeSet::from(["authorization", "window"]);
+        let (center_x, center_y) = context.parent.frame.center();
+        self.original_proof.validate().is_ok()
+            && context.validate(&static_scope).is_ok()
+            && self.surface.epoch == context.session_epoch
+            && context.verified_source_sequence == self.source_sequence
+            && context.verified_observed_ms == self.observed_ms
+            && context.parent.window_id == self.original_proof.fingerprint.window_id
+            && context.app.bundle_id == self.original_proof.fingerprint.app
+            && context.app.pid == self.original_proof.fingerprint.app_pid
+            && self
+                .dependencies
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>()
+                == expected_dependencies
+            && self.dependencies.values().all(|revision| *revision != 0)
+            && self.x == center_x
+            && self.y == center_y
+    }
+
+    pub(crate) fn modal_shape_valid(&self) -> bool {
+        let Some(purpose) = self.purpose.filter(|purpose| modal_purpose(Some(*purpose))) else {
+            return false;
+        };
+        let Some((action, point)) = modal_action_point(&self.original_proof, purpose) else {
+            return false;
+        };
+        let DeviceContextWitness::ModalSheetV1 { context } = &self.context_witness else {
+            return false;
+        };
+        let expected_dependencies = if purpose == ObservationPurpose::ModalCategoryChoice {
+            std::collections::BTreeSet::from([
+                "authorization",
+                "binding",
+                "focus",
+                "geometry",
+                "layer",
+                "menu",
+            ])
+        } else {
+            std::collections::BTreeSet::from([
+                "authorization",
+                "binding",
+                "focus",
+                "geometry",
+                "layer",
+            ])
+        };
+        let deadline = match self.original_proof.modal_scope.as_ref() {
+            Some(ModalBindingScope::Button) => None,
+            Some(ModalBindingScope::CategoryOpener {
+                attempt_deadline_ms,
+                ..
+            }) => Some(*attempt_deadline_ms),
+            Some(ModalBindingScope::CategoryChoice { opened_by, .. }) => {
+                if self.attempt_id.as_deref() != Some(opened_by.attempt_id.as_str()) {
+                    return false;
+                }
+                Some(opened_by.attempt_deadline_ms)
+            }
+            None => return false,
+        };
+        self.original_proof == self.current_proof
+            && self.context_witness == self.current_proof.device_context
+            && self.evidence_id == self.intent_evidence_id
+            && self.source_sequence != 0
+            && self.original_proof.continuity.source_sequence == self.source_sequence
+            && context.verified_source_sequence == self.source_sequence
+            && context.verified_observed_ms == self.observed_ms
+            && self.binding_digest == self.original_proof.fingerprint.digest()
+            && self.action == action
+            && (self.x, self.y) == point
+            && self.attempt_id.as_deref().is_some_and(|id| !id.is_empty())
+            && !self.task_id.is_empty()
+            && self.task_revision != 0
+            && self.root_epoch != 0
+            && !self.permit.id.is_empty()
+            && self.permit.generation != 0
+            && self.coordinate_space.is_none()
+            && self.execution_domain.is_none()
+            && self.mouse.is_none()
+            && self.scroll.is_none()
+            && self.key.is_none()
+            && self.value.is_none()
+            && self.duration_ms != 0
+            && self.duration_ms <= 1500
+            && self.started_ms.checked_add(self.duration_ms) == Some(self.command_end_ms)
+            && self.started_ms <= self.latest_start_ms
+            && self.valid_until_ms > self.observed_ms
+            && self.command_end_ms <= self.valid_until_ms
+            && deadline.is_none_or(|deadline| {
+                self.command_end_ms <= deadline && self.valid_until_ms <= deadline
+            })
+            && self
+                .dependencies
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>()
+                == expected_dependencies
+            && self.dependencies.values().all(|revision| *revision != 0)
+    }
+
     pub fn build(
         request_id: String,
         context: &SubmitContext<'_>,
@@ -147,6 +720,23 @@ impl NativeProbeRequest {
             .as_ref()
             .ok_or("missing current native proof")?;
         let background_ax = evidence.purpose == ObservationPurpose::BackgroundAxAction;
+        let purpose_name = observation_purpose_name(evidence.purpose);
+        let row_popup_edit_open = purpose_name.as_deref() == Some("row_popup_edit_open");
+        let row_popup_edit_choice = purpose_name.as_deref() == Some("row_popup_edit_choice");
+        let row_popup_edit = row_popup_edit_open || row_popup_edit_choice;
+        let modal = modal_purpose(Some(evidence.purpose));
+        let modal_parent_activation = is_modal_parent_activation_proof(original)
+            || is_modal_parent_activation_proof(current)
+            || matches!(
+                &current.device_context,
+                DeviceContextWitness::ModalParentActivationV1 { .. }
+            );
+        let row_revisit_navigation = is_row_revisit_navigation_proof(original)
+            || is_row_revisit_navigation_proof(current)
+            || matches!(
+                &current.device_context,
+                DeviceContextWitness::RowRevisitNavigationV1 { .. }
+            );
         if background_ax {
             validate_background_ax_continuity(original, current, evidence.source_sequence)?;
             if intent.execution_domain != ExecutionDomain::BackgroundAx
@@ -166,8 +756,58 @@ impl NativeProbeRequest {
         } else if evidence.purpose == ObservationPurpose::RowSelection {
             validate_row_selection_continuity(original, current, evidence.source_sequence)?;
             validate_row_selection_purpose(context, primitive)?;
+        } else if evidence.purpose == ObservationPurpose::RowRevisitNavigation {
+            validate_row_revisit_navigation_continuity(
+                original,
+                current,
+                evidence.source_sequence,
+            )?;
+            validate_row_revisit_navigation_purpose(context, primitive)?;
+        } else if evidence.purpose == ObservationPurpose::RowViewportScroll {
+            validate_row_viewport_scroll_continuity(original, current, evidence.source_sequence)?;
+            validate_row_viewport_scroll_purpose(context, primitive)?;
+        } else if evidence.purpose == ObservationPurpose::RowViewportScrollPrepare {
+            validate_row_viewport_scroll_continuity(original, current, evidence.source_sequence)?;
+            validate_row_viewport_scroll_prepare_purpose(context, primitive)?;
+        } else if row_popup_edit {
+            validate_row_popup_edit_continuity(
+                original,
+                current,
+                evidence.source_sequence,
+                row_popup_edit_open,
+            )?;
+            validate_row_popup_edit_purpose(context, primitive, row_popup_edit_open)?;
+        } else if modal {
+            intent.validate_against_observation(evidence)?;
+            if original != current
+                || modal_action_point(original, evidence.purpose).is_none()
+                || !matches!(primitive,
+                    Primitive::AxAction { action: AxActionKind::ShowMenu }
+                        if evidence.purpose == ObservationPurpose::ModalCategoryOpen)
+                    && !matches!(primitive,
+                        Primitive::AxAction { action: AxActionKind::Press }
+                            if evidence.purpose != ObservationPurpose::ModalCategoryOpen)
+            {
+                return Err("MODAL input requires its exact same-read stage and primitive".into());
+            }
         } else if evidence.purpose == ObservationPurpose::WindowActivation {
             validate_window_activation_continuity(original, current, evidence.source_sequence)?;
+            if modal_parent_activation {
+                intent.validate_against_observation(evidence)?;
+                if intent.attempt_id.as_deref().is_none_or(str::is_empty)
+                    || original != current
+                    || intent
+                        .dependencies
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        != std::collections::BTreeSet::from(["authorization", "window"])
+                {
+                    return Err(
+                        "MODAL parent activation requires its exact attempted same-read authorization".into(),
+                    );
+                }
+            }
             if !matches!(primitive, Primitive::ActivateWindow { app } if app == &original.fingerprint.app)
                 || original.menu_scope.is_some()
                 || current.menu_scope.is_some()
@@ -180,7 +820,22 @@ impl NativeProbeRequest {
                         .into(),
                 );
             }
-            if let DeviceContextWitness::WindowRootV1 { source, .. } = &current.device_context {
+            if let DeviceContextWitness::ModalParentActivationV1 { context } =
+                &current.device_context
+            {
+                if !modal_parent_activation
+                    || context.session_epoch != evidence.session_epoch
+                    || context.session_epoch != intent.session_epoch
+                    || context.verified_source_sequence != evidence.source_sequence
+                    || context.verified_observed_ms != evidence.observed_ms
+                {
+                    return Err(
+                        "MODAL parent activation witness does not match its exact Source observation".into(),
+                    );
+                }
+            } else if let DeviceContextWitness::WindowRootV1 { source, .. } =
+                &current.device_context
+            {
                 let DeviceContextWitness::WindowRootV1 {
                     source: original_source,
                     ..
@@ -230,10 +885,105 @@ impl NativeProbeRequest {
         {
             return Err("native probe context, source, step or authority mismatch".into());
         }
+        let row_viewport_scroll = evidence.purpose == ObservationPurpose::RowViewportScroll;
+        let row_viewport_scroll_prepare =
+            evidence.purpose == ObservationPurpose::RowViewportScrollPrepare;
         let (action, x, y, value) = if background_ax {
             // TargetObject names a semantic AX element. These sentinel values
             // are inert and must never be interpreted as screen coordinates.
             ("ax_press", 0.0, 0.0, None)
+        } else if modal {
+            let (action, (x, y)) = modal_action_point(original, evidence.purpose)
+                .ok_or("MODAL input has no exact validated action point")?;
+            (action, x, y, None)
+        } else if row_revisit_navigation {
+            if evidence.purpose != ObservationPurpose::RowRevisitNavigation
+                || !matches!(
+                    primitive,
+                    Primitive::AxAction {
+                        action: AxActionKind::Press
+                    }
+                )
+            {
+                return Err("LIST-01 navigation permits only its dedicated AXPress".into());
+            }
+            ("ax_press", 0.0, 0.0, None)
+        } else if row_popup_edit_open {
+            let (x, y) = original
+                .row_popup_edit_open_point()
+                .ok_or("LIST-04 opener has no exact popup center")?;
+            if !matches!(
+                primitive,
+                Primitive::AxAction {
+                    action: AxActionKind::ShowMenu
+                }
+            ) || !original.display_frame.contains(x, y)
+            {
+                return Err("LIST-04 opener must be one ShowMenu at the bound Status popup".into());
+            }
+            ("ax_show_menu", x, y, None)
+        } else if row_popup_edit_choice {
+            let (x, y) = original
+                .row_popup_edit_choice_point()
+                .ok_or("LIST-04 choice has no exact desired menu-item center")?;
+            if !matches!(
+                primitive,
+                Primitive::AxAction {
+                    action: AxActionKind::Press
+                }
+            ) || !original.display_frame.contains(x, y)
+            {
+                return Err(
+                    "LIST-04 choice must be one Press at the registered desired item".into(),
+                );
+            }
+            ("ax_menu_press", x, y, None)
+        } else if row_viewport_scroll_prepare {
+            let DeviceContextWitness::TableViewportScrollV1 {
+                viewport_frame,
+                target,
+                ..
+            } = &original.device_context
+            else {
+                return Err("row viewport preparation requires its dedicated table witness".into());
+            };
+            let (x, y) = original
+                .row_viewport_scroll_prepare_point()
+                .ok_or("row viewport preparation has no exact viewport-center point")?;
+            if !viewport_frame.contains(f64::from(x), f64::from(y))
+                || !target.object.frame.contains(f64::from(x), f64::from(y))
+                || !original.display_frame.contains(f64::from(x), f64::from(y))
+                || !matches!(primitive, Primitive::PointerPosition { x: actual_x, y: actual_y } if (*actual_x, *actual_y) == (x, y))
+            {
+                return Err(
+                    "row viewport preparation point differs from its exact visible center".into(),
+                );
+            }
+            (
+                "row_viewport_scroll_prepare",
+                f64::from(x),
+                f64::from(y),
+                None,
+            )
+        } else if row_viewport_scroll {
+            let DeviceContextWitness::TableViewportScrollV1 {
+                viewport_frame,
+                target,
+                ..
+            } = &original.device_context
+            else {
+                return Err("row viewport scroll requires its dedicated table witness".into());
+            };
+            let (x, y) = original
+                .row_viewport_scroll_point()
+                .ok_or("row viewport scroll has no valid viewport-center point")?;
+            if !viewport_frame.contains(x, y) || !target.object.frame.contains(x, y) {
+                return Err(
+                    "row viewport scroll center is outside its exact viewport or AXScrollArea"
+                        .into(),
+                );
+            }
+            ("scroll", x.round(), y.round(), None)
         } else {
             match primitive {
                 Primitive::KeyPress { .. }
@@ -333,7 +1083,7 @@ impl NativeProbeRequest {
                     }
                     ("pointer_move", f64::from(*x), f64::from(*y), None)
                 }
-                Primitive::Scroll { dx, dy } => {
+                Primitive::Scroll { dx, dy } if !row_viewport_scroll => {
                     if original.fingerprint.role != "AXScrollArea"
                         || !(-120..=120).contains(dx)
                         || !(-120..=120).contains(dy)
@@ -361,7 +1111,16 @@ impl NativeProbeRequest {
         {
             return Err("native primitive and observation purpose differ".into());
         }
-        if (!background_ax && !original.display_frame.contains(x, y))
+        // The registered category semantic stays bound to its popup. Its
+        // dedicated choice proof supplies the exact direct menu-item point,
+        // which may lie outside the popup's own rectangle.
+        let modal_choice_point = evidence.purpose == ObservationPurpose::ModalCategoryChoice
+            && original.modal_category_choice_point() == Some((x, y));
+        let row_revisit_ax_press = row_revisit_navigation && action == "ax_press";
+        if (!background_ax
+            && !modal_choice_point
+            && !row_revisit_ax_press
+            && !original.display_frame.contains(x, y))
             || intent.dependencies.len() > 16
             || intent
                 .dependencies
@@ -405,7 +1164,23 @@ impl NativeProbeRequest {
             context_witness: current.device_context.clone(),
             coordinate_space: background_ax.then_some(CoordinateSpace::TargetObject),
             execution_domain: background_ax.then_some(ExecutionDomain::BackgroundAx),
-            purpose: background_ax.then_some(ObservationPurpose::BackgroundAxAction),
+            purpose: if background_ax {
+                Some(ObservationPurpose::BackgroundAxAction)
+            } else if evidence.purpose == ObservationPurpose::RowSelection {
+                Some(evidence.purpose)
+            } else if row_viewport_scroll {
+                Some(ObservationPurpose::RowViewportScroll)
+            } else if row_viewport_scroll_prepare {
+                Some(ObservationPurpose::RowViewportScrollPrepare)
+            } else if row_popup_edit || modal {
+                Some(evidence.purpose)
+            } else if modal_parent_activation {
+                Some(ObservationPurpose::WindowActivation)
+            } else if row_revisit_navigation {
+                Some(ObservationPurpose::RowRevisitNavigation)
+            } else {
+                None
+            },
             binding_digest: original.fingerprint.digest(),
             dependencies: intent.dependencies.clone(),
             action,
@@ -433,16 +1208,322 @@ impl NativeProbeRequest {
                 _ => None,
             },
         };
+        if modal && !request.modal_shape_valid() {
+            return Err("MODAL input has inconsistent stage, timing or correlation".into());
+        }
+        if modal_parent_activation && !request.modal_parent_activation_shape_valid() {
+            return Err(
+                "MODAL parent activation has inconsistent scope, source, attempt or timing".into(),
+            );
+        }
+        if row_revisit_navigation && !request.row_revisit_navigation_shape_valid() {
+            return Err(
+                "LIST-01 navigation has inconsistent scope, source, attempt or exact dependencies"
+                    .into(),
+            );
+        }
         request.validate_wire_budget()?;
         Ok(request)
     }
 
+    pub(crate) fn matches_row_viewport_scroll_lane(&self) -> bool {
+        if self.purpose != Some(ObservationPurpose::RowViewportScroll)
+            || self.action != "scroll"
+            || self.execution_domain.is_some()
+            || self.coordinate_space.is_some()
+            || self.attempt_id.as_deref().is_none_or(str::is_empty)
+            || self.task_id.is_empty()
+            || self.task_revision == 0
+            || self.root_epoch == 0
+            || self.permit.id.is_empty()
+            || self.permit.generation == 0
+            || self.evidence_id != self.intent_evidence_id
+            || self.source_sequence == 0
+            || self.surface.id.is_empty()
+            || self.surface.epoch == 0
+            || self
+                .scroll
+                .as_ref()
+                .is_none_or(|scroll| scroll.dx != 0 || !(-120..=-1).contains(&scroll.dy))
+            || self.mouse.is_some()
+            || self.key.is_some()
+            || self.value.is_some()
+            || self.original_proof != self.current_proof
+            || !self.original_proof.supports_row_viewport_scroll()
+            || !self.current_proof.supports_row_viewport_scroll()
+            || !matches!(
+                self.original_proof.continuity.kind,
+                ObjectIdentityContinuity::ReadScoped
+            )
+            || self.original_proof.continuity.source_sequence != self.source_sequence
+            || self.current_proof.continuity.source_sequence != self.source_sequence
+            || self.context_witness != self.current_proof.device_context
+            || self.binding_digest != self.original_proof.fingerprint.digest()
+        {
+            return false;
+        }
+        let BindingProofScope::TableViewportScroll {
+            scroll_container_instance_ref,
+            ..
+        } = &self.original_proof.continuity.scope
+        else {
+            return false;
+        };
+        let DeviceContextWitness::TableViewportScrollV1 {
+            viewport_frame,
+            target,
+            ..
+        } = &self.context_witness
+        else {
+            return false;
+        };
+        let (center_x, center_y) = viewport_frame.center();
+        self.original_proof.instance == *scroll_container_instance_ref
+            && viewport_frame.contains(center_x, center_y)
+            && target.object.frame.contains(center_x, center_y)
+            && self
+                .original_proof
+                .display_frame
+                .contains(center_x, center_y)
+            && self.x == center_x.round()
+            && self.y == center_y.round()
+    }
+
+    pub(crate) fn matches_row_viewport_scroll_prepare_lane(&self) -> bool {
+        if self.purpose != Some(ObservationPurpose::RowViewportScrollPrepare)
+            || self.action != "row_viewport_scroll_prepare"
+            || self.execution_domain.is_some()
+            || self.coordinate_space.is_some()
+            || self.attempt_id.as_deref().is_none_or(str::is_empty)
+            || self.task_id.is_empty()
+            || self.task_revision == 0
+            || self.root_epoch == 0
+            || self.permit.id.is_empty()
+            || self.permit.generation == 0
+            || self.evidence_id != self.intent_evidence_id
+            || self.source_sequence == 0
+            || self.surface.id.is_empty()
+            || self.surface.epoch == 0
+            || self.scroll.is_some()
+            || self.mouse.is_some()
+            || self.key.is_some()
+            || self.value.is_some()
+            || self.original_proof != self.current_proof
+            || !self.original_proof.supports_row_viewport_scroll()
+            || !self.current_proof.supports_row_viewport_scroll()
+            || !matches!(
+                self.original_proof.continuity.kind,
+                ObjectIdentityContinuity::ReadScoped
+            )
+            || self.original_proof.continuity.source_sequence != self.source_sequence
+            || self.current_proof.continuity.source_sequence != self.source_sequence
+            || self.context_witness != self.current_proof.device_context
+            || self.binding_digest != self.original_proof.fingerprint.digest()
+        {
+            return false;
+        }
+        let BindingProofScope::TableViewportScroll {
+            scroll_container_instance_ref,
+            ..
+        } = &self.original_proof.continuity.scope
+        else {
+            return false;
+        };
+        let DeviceContextWitness::TableViewportScrollV1 {
+            viewport_frame,
+            target,
+            ..
+        } = &self.context_witness
+        else {
+            return false;
+        };
+        let Some((center_x, center_y)) = self.original_proof.row_viewport_scroll_prepare_point()
+        else {
+            return false;
+        };
+        self.original_proof.instance == *scroll_container_instance_ref
+            && viewport_frame.contains(f64::from(center_x), f64::from(center_y))
+            && target
+                .object
+                .frame
+                .contains(f64::from(center_x), f64::from(center_y))
+            && self
+                .original_proof
+                .display_frame
+                .contains(f64::from(center_x), f64::from(center_y))
+            && self.x == f64::from(center_x)
+            && self.y == f64::from(center_y)
+    }
+
+    pub(crate) fn matches_row_popup_edit_lane(&self) -> bool {
+        let Some(purpose) = self
+            .purpose
+            .as_ref()
+            .and_then(|purpose| serde_json::to_value(purpose).ok())
+            .and_then(|value| value.as_str().map(str::to_owned))
+        else {
+            return false;
+        };
+        let is_open = purpose == "row_popup_edit_open";
+        let is_choice = purpose == "row_popup_edit_choice";
+        if (!is_open && !is_choice)
+            || self.action
+                != if is_open {
+                    "ax_show_menu"
+                } else {
+                    "ax_menu_press"
+                }
+            || self.execution_domain.is_some()
+            || self.coordinate_space.is_some()
+            || self.attempt_id.as_deref().is_none_or(str::is_empty)
+            || self.task_id.is_empty()
+            || self.task_revision == 0
+            || self.root_epoch == 0
+            || self.permit.id.is_empty()
+            || self.permit.generation == 0
+            || self.evidence_id != self.intent_evidence_id
+            || self.source_sequence == 0
+            || self.surface.id.is_empty()
+            || self.surface.epoch == 0
+            || self.valid_until_ms <= self.observed_ms
+            || self.command_end_ms > self.valid_until_ms
+            || self.started_ms > self.latest_start_ms
+            || self.duration_ms == 0
+            || self.started_ms.saturating_add(self.duration_ms) != self.command_end_ms
+            || self.mouse.is_some()
+            || self.scroll.is_some()
+            || self.key.is_some()
+            || self.value.is_some()
+            || self.original_proof != self.current_proof
+            || !matches!(
+                self.original_proof.continuity.kind,
+                ObjectIdentityContinuity::ReadScoped
+            )
+            || self.original_proof.continuity.source_sequence != self.source_sequence
+            || self.current_proof.continuity.source_sequence != self.source_sequence
+            || self.context_witness != self.current_proof.device_context
+            || self.binding_digest != self.original_proof.fingerprint.digest()
+            || self.original_proof.menu_scope.is_some()
+            || self.original_proof.focus_scope.is_some()
+        {
+            return false;
+        }
+
+        let Some(dynamic_scope) = self.original_proof.row_popup_scope.as_ref() else {
+            return false;
+        };
+        let expected_dependencies: std::collections::BTreeSet<_> = if is_open {
+            ["authorization", "binding", "focus", "geometry", "layer"]
+                .into_iter()
+                .collect()
+        } else {
+            [
+                "authorization",
+                "binding",
+                "focus",
+                "geometry",
+                "layer",
+                "menu",
+            ]
+            .into_iter()
+            .collect()
+        };
+        if self
+            .dependencies
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            != expected_dependencies
+            || self.dependencies.values().any(|revision| *revision == 0)
+            || self.command_end_ms > dynamic_scope.attempt_deadline_ms()
+        {
+            return false;
+        }
+        let expected_point = if is_open {
+            self.original_proof.row_popup_edit_open_point()
+        } else {
+            self.original_proof.row_popup_edit_choice_point()
+        };
+        expected_point.is_some_and(|(x, y)| self.x == x && self.y == y)
+            && if is_open {
+                self.original_proof.supports_row_popup_edit_open()
+            } else {
+                self.original_proof.supports_row_popup_edit_choice()
+            }
+    }
+
     fn validate_wire_budget(&self) -> Result<(), String> {
+        let witness_limit = if matches!(
+            &self.context_witness,
+            DeviceContextWitness::TableViewportV1 { .. }
+        ) {
+            MAX_ROW_SELECTION_WITNESS_BYTES
+        } else if matches!(
+            &self.context_witness,
+            DeviceContextWitness::TableViewportScrollV1 { .. }
+        ) {
+            MAX_TABLE_VIEWPORT_SCROLL_WITNESS_BYTES
+        } else if matches!(
+            &self.context_witness,
+            DeviceContextWitness::RowPopupEditV1 { .. }
+        ) {
+            MAX_ROW_POPUP_EDIT_WITNESS_BYTES
+        } else if matches!(
+            &self.context_witness,
+            DeviceContextWitness::ModalSheetV1 { .. }
+        ) {
+            MAX_MODAL_WITNESS_BYTES
+        } else if matches!(
+            &self.context_witness,
+            DeviceContextWitness::ModalParentActivationV1 { .. }
+        ) {
+            MAX_MODAL_PARENT_ACTIVATION_WITNESS_BYTES
+        } else if matches!(
+            &self.context_witness,
+            DeviceContextWitness::RowRevisitNavigationV1 { .. }
+        ) {
+            MAX_ROW_REVISIT_NAVIGATION_WITNESS_BYTES
+        } else {
+            MAX_DEVICE_CONTEXT_WITNESS_BYTES
+        };
         let witness_size = serde_json::to_vec(&self.context_witness)
             .map_err(|_| "native context witness cannot be serialized")?
             .len();
-        if witness_size > MAX_DEVICE_CONTEXT_WITNESS_BYTES {
-            return Err("native context witness exceeds the 4096-byte bound".into());
+        if witness_size > witness_limit {
+            let message = if matches!(
+                &self.context_witness,
+                DeviceContextWitness::TableViewportV1 { .. }
+            ) {
+                "native row selection witness exceeds the 5120-byte bound"
+            } else if matches!(
+                &self.context_witness,
+                DeviceContextWitness::TableViewportScrollV1 { .. }
+            ) {
+                "native row viewport scroll witness exceeds the 5120-byte bound"
+            } else if matches!(
+                &self.context_witness,
+                DeviceContextWitness::RowPopupEditV1 { .. }
+            ) {
+                "native row popup edit witness exceeds the 5120-byte bound"
+            } else if matches!(
+                &self.context_witness,
+                DeviceContextWitness::ModalSheetV1 { .. }
+            ) {
+                "native modal witness exceeds its dedicated byte bound"
+            } else if matches!(
+                &self.context_witness,
+                DeviceContextWitness::ModalParentActivationV1 { .. }
+            ) {
+                "native modal parent activation witness exceeds the 4096-byte bound"
+            } else if matches!(
+                &self.context_witness,
+                DeviceContextWitness::RowRevisitNavigationV1 { .. }
+            ) {
+                "native LIST-01 row revisit witness exceeds the 4096-byte bound"
+            } else {
+                "native context witness exceeds the 4096-byte bound"
+            };
+            return Err(message.into());
         }
         let request_size = serde_json::to_vec(self)
             .map_err(|_| "native probe request cannot be serialized")?
@@ -589,6 +1670,48 @@ fn validate_window_activation_continuity(
     }
     original.validate()?;
     current.validate()?;
+    let original_is_modal_parent = matches!(
+        &original.continuity.scope,
+        BindingProofScope::ModalParentActivationV1 { .. }
+    ) || matches!(
+        &original.device_context,
+        DeviceContextWitness::ModalParentActivationV1 { .. }
+    );
+    let current_is_modal_parent = matches!(
+        &current.continuity.scope,
+        BindingProofScope::ModalParentActivationV1 { .. }
+    ) || matches!(
+        &current.device_context,
+        DeviceContextWitness::ModalParentActivationV1 { .. }
+    );
+    if original_is_modal_parent || current_is_modal_parent {
+        if !original_is_modal_parent
+            || !current_is_modal_parent
+            || !original.supports_window_activation()
+            || !current.supports_window_activation()
+            || original != current
+            || !matches!(
+                original.continuity.kind,
+                ObjectIdentityContinuity::ReadScoped
+            )
+            || !original.continuity.same_closure(&current.continuity)
+            || current.continuity.source_sequence != current_source_sequence
+        {
+            return Err(
+                "MODAL parent activation requires its exact same-read parent binding".into(),
+            );
+        }
+        let DeviceContextWitness::ModalParentActivationV1 { context } = &current.device_context
+        else {
+            return Err("MODAL parent activation current proof has the wrong witness".into());
+        };
+        if context.verified_source_sequence != current_source_sequence {
+            return Err(
+                "MODAL parent activation witness differs from its current Source sequence".into(),
+            );
+        }
+        return Ok(());
+    }
     if !original.supports_window_activation()
         || !current.supports_window_activation()
         || !matches!(
@@ -688,6 +1811,434 @@ fn validate_row_selection_continuity(
     {
         return Err("native row input requires the exact original/current Source read".into());
     }
+    Ok(())
+}
+
+/// A wheel search is scoped to the exact viewport census from the dispatch's
+/// Source read. It cannot reuse the row-selection witness or advance through a
+/// later notification-covered read.
+fn validate_row_viewport_scroll_continuity(
+    original: &BindingProof,
+    current: &BindingProof,
+    current_source_sequence: u64,
+) -> Result<(), String> {
+    original.validate()?;
+    current.validate()?;
+    if !original.supports_row_viewport_scroll()
+        || !current.supports_row_viewport_scroll()
+        || original.continuity.kind != ObjectIdentityContinuity::ReadScoped
+        || current.continuity.kind != ObjectIdentityContinuity::ReadScoped
+        || original.continuity.source_sequence != current_source_sequence
+        || current.continuity.source_sequence != current_source_sequence
+        || original.continuity != current.continuity
+        || original.snapshot_id != current.snapshot_id
+        || original != current
+    {
+        return Err("row viewport scrolling requires the exact same fresh ReadScoped proof".into());
+    }
+    let BindingProofScope::TableViewportScroll {
+        scroll_container_instance_ref,
+        ..
+    } = &original.continuity.scope
+    else {
+        return Err("row viewport scroll requires its dedicated table scope".into());
+    };
+    if &original.instance != scroll_container_instance_ref
+        || &current.instance != scroll_container_instance_ref
+    {
+        return Err(
+            "row viewport scroll proof is not bound to its exact scoped AXScrollArea".into(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_row_viewport_scroll_purpose(
+    context: &SubmitContext<'_>,
+    primitive: &Primitive,
+) -> Result<(), String> {
+    let intent = context.intent;
+    let evidence = &context.authority.evidence;
+    intent.validate_against_observation(evidence)?;
+    let original = intent
+        .binding_proof
+        .as_ref()
+        .ok_or("row viewport scroll needs an original table viewport proof")?;
+    let current = evidence
+        .binding_proof
+        .as_ref()
+        .ok_or("row viewport scroll needs current table viewport evidence")?;
+    let DeviceContextWitness::TableViewportScrollV1 {
+        viewport_frame,
+        target,
+        ..
+    } = &original.device_context
+    else {
+        return Err("row viewport scroll needs its dedicated value-only witness".into());
+    };
+    let Primitive::Scroll { dx, dy } = primitive else {
+        return Err("row viewport scroll purpose permits only one vertical wheel primitive".into());
+    };
+    if evidence.purpose != ObservationPurpose::RowViewportScroll
+        || evidence.execution_domain != ExecutionDomain::ForegroundNative
+        || intent.execution_domain != ExecutionDomain::ForegroundNative
+        || intent.coordinate_space != CoordinateSpace::DisplayPoints
+        || *dx != 0
+        || !(-120..=-1).contains(dy)
+        || intent.attempt_id.as_deref().is_none_or(str::is_empty)
+        || intent.task_revision == 0
+        || intent.root_epoch == 0
+        || intent.owned_document_proof.is_some()
+        || evidence.owned_document_proof.is_some()
+        || intent.steps.len() != 1
+        || intent.steps[0].offset_ms != 0
+        || &intent.steps[0].primitive != primitive
+        || original.menu_scope.is_some()
+        || original.focus_scope.is_some()
+        || current.menu_scope.is_some()
+        || current.focus_scope.is_some()
+        || !original.supports_row_viewport_scroll()
+        || !current.supports_row_viewport_scroll()
+    {
+        return Err(
+            "row viewport scroll purpose, active attempt, witness, or bounded wheel differs".into(),
+        );
+    }
+    let (x, y) = original
+        .row_viewport_scroll_point()
+        .ok_or("row viewport scroll has no valid viewport-center point")?;
+    if !viewport_frame.contains(x, y)
+        || !target.object.frame.contains(x, y)
+        || original.fingerprint.role != "AXScrollArea"
+    {
+        return Err("row viewport scroll center is outside its exact AXScrollArea".into());
+    }
+    Ok(())
+}
+
+fn validate_row_viewport_scroll_prepare_purpose(
+    context: &SubmitContext<'_>,
+    primitive: &Primitive,
+) -> Result<(), String> {
+    let intent = context.intent;
+    let evidence = &context.authority.evidence;
+    intent.validate_against_observation(evidence)?;
+    let original = intent
+        .binding_proof
+        .as_ref()
+        .ok_or("row viewport preparation needs an original table viewport proof")?;
+    let current = evidence
+        .binding_proof
+        .as_ref()
+        .ok_or("row viewport preparation needs current table viewport evidence")?;
+    let Primitive::PointerPosition { x, y } = primitive else {
+        return Err("row viewport preparation permits only a bounded pointer position".into());
+    };
+    if evidence.purpose != ObservationPurpose::RowViewportScrollPrepare
+        || evidence.execution_domain != ExecutionDomain::ForegroundNative
+        || intent.execution_domain != ExecutionDomain::ForegroundNative
+        || intent.coordinate_space != CoordinateSpace::DisplayPoints
+        || intent.attempt_id.as_deref().is_none_or(str::is_empty)
+        || intent.task_revision == 0
+        || intent.root_epoch == 0
+        || intent.owned_document_proof.is_some()
+        || evidence.owned_document_proof.is_some()
+        || intent.steps.len() != 1
+        || intent.steps[0].offset_ms != 0
+        || &intent.steps[0].primitive != primitive
+        || original.menu_scope.is_some()
+        || original.focus_scope.is_some()
+        || current.menu_scope.is_some()
+        || current.focus_scope.is_some()
+        || !original.supports_row_viewport_scroll()
+        || !current.supports_row_viewport_scroll()
+        || original.row_viewport_scroll_target_semantic() != Some(intent.target_ref.as_str())
+    {
+        return Err(
+            "row viewport preparation purpose, active attempt, witness, or semantic target differs"
+                .into(),
+        );
+    }
+    let (expected_x, expected_y) = original
+        .row_viewport_scroll_prepare_point()
+        .ok_or("row viewport preparation has no exact visible center")?;
+    let DeviceContextWitness::TableViewportScrollV1 {
+        viewport_frame,
+        target,
+        ..
+    } = &original.device_context
+    else {
+        return Err("row viewport preparation needs its dedicated value-only witness".into());
+    };
+    if (*x, *y) != (expected_x, expected_y)
+        || !viewport_frame.contains(f64::from(*x), f64::from(*y))
+        || !target.object.frame.contains(f64::from(*x), f64::from(*y))
+        || !original
+            .display_frame
+            .contains(f64::from(*x), f64::from(*y))
+    {
+        return Err("row viewport preparation point differs from its exact visible center".into());
+    }
+    Ok(())
+}
+
+fn validate_row_popup_edit_continuity(
+    original: &BindingProof,
+    current: &BindingProof,
+    current_source_sequence: u64,
+    opener: bool,
+) -> Result<(), String> {
+    original.validate()?;
+    current.validate()?;
+    let stage_supported = if opener {
+        original.supports_row_popup_edit_open() && current.supports_row_popup_edit_open()
+    } else {
+        original.supports_row_popup_edit_choice() && current.supports_row_popup_edit_choice()
+    };
+    if !stage_supported
+        || original != current
+        || original.continuity.kind != ObjectIdentityContinuity::ReadScoped
+        || current.continuity.kind != ObjectIdentityContinuity::ReadScoped
+        || original.continuity.source_sequence != current_source_sequence
+        || current.continuity.source_sequence != current_source_sequence
+        || original.binding != current.binding
+        || original.instance != current.instance
+        || original.fingerprint != current.fingerprint
+        || original.display_frame != current.display_frame
+    {
+        return Err("LIST-04 requires one exact same-read ReadScoped proof and stage".into());
+    }
+    Ok(())
+}
+
+fn validate_row_popup_edit_purpose(
+    context: &SubmitContext<'_>,
+    primitive: &Primitive,
+    opener: bool,
+) -> Result<(), String> {
+    let intent = context.intent;
+    let evidence = &context.authority.evidence;
+    intent.validate_against_observation(evidence)?;
+    let purpose = observation_purpose_name(evidence.purpose);
+    let expected_purpose = if opener {
+        "row_popup_edit_open"
+    } else {
+        "row_popup_edit_choice"
+    };
+    let original = intent
+        .binding_proof
+        .as_ref()
+        .ok_or("LIST-04 action needs its dedicated row-popup proof")?;
+    let current = evidence
+        .binding_proof
+        .as_ref()
+        .ok_or("LIST-04 action needs current row-popup evidence")?;
+    let attempt = intent
+        .attempt_id
+        .as_deref()
+        .filter(|attempt| !attempt.is_empty())
+        .ok_or("LIST-04 action must correlate to a nonempty active attempt")?;
+    let mut expected_dependencies: std::collections::BTreeSet<&str> =
+        ["authorization", "binding", "focus", "geometry", "layer"]
+            .into_iter()
+            .collect();
+    if !opener {
+        expected_dependencies.insert("menu");
+    }
+    let dependencies: std::collections::BTreeSet<&str> =
+        evidence.dependencies.keys().map(String::as_str).collect();
+    if purpose.as_deref() != Some(expected_purpose)
+        || evidence.execution_domain != ExecutionDomain::ForegroundNative
+        || intent.execution_domain != ExecutionDomain::ForegroundNative
+        || intent.coordinate_space != CoordinateSpace::DisplayPoints
+        || intent.owned_document_proof.is_some()
+        || evidence.owned_document_proof.is_some()
+        || evidence.freshness != SourceFreshness::Verified
+        || intent.session_epoch != evidence.session_epoch
+        || intent.surface != evidence.surface
+        || intent.target_ref != original.binding.as_str()
+        || original.row_popup_edit_target_semantic() != Some(intent.target_ref.as_str())
+        || intent.binding_proof.as_ref() != Some(current)
+        || intent.dependencies != evidence.dependencies
+        || dependencies != expected_dependencies
+        || dependencies.len() != evidence.dependencies.len()
+        || evidence
+            .dependencies
+            .values()
+            .any(|revision| *revision == 0)
+        || intent.steps.len() != 1
+        || intent.steps[0].offset_ms != 0
+        || original.menu_scope.is_some()
+        || original.focus_scope.is_some()
+    {
+        return Err("LIST-04 purpose, target, proof or exact dependencies differ".into());
+    }
+
+    let deadline = original
+        .row_popup_scope
+        .as_ref()
+        .ok_or("LIST-04 proof has no opener or choice correlation")?
+        .attempt_deadline_ms();
+    if intent.latest_start_ms < evidence.observed_ms
+        || intent
+            .latest_start_ms
+            .checked_add(intent.duration_ms)
+            .is_none_or(|end| end > deadline || end > evidence.valid_until_ms)
+        || context.authority.command_end_ms > deadline
+        || evidence.valid_until_ms > deadline
+    {
+        return Err("LIST-04 action exceeds its active attempt or evidence deadline".into());
+    }
+
+    if opener {
+        if !matches!(
+            original.row_popup_scope.as_ref(),
+            Some(RowPopupBindingScope::Opener { .. })
+        ) || !matches!(
+            primitive,
+            Primitive::AxAction {
+                action: AxActionKind::ShowMenu
+            }
+        ) || &intent.steps[0].primitive != primitive
+        {
+            return Err("LIST-04 opener permits only one exact ShowMenu action".into());
+        }
+    } else {
+        let RowPopupBindingScope::Item { opened_by, .. } = original
+            .row_popup_scope
+            .as_ref()
+            .ok_or("LIST-04 choice proof has no anchored menu stage")?
+        else {
+            return Err("LIST-04 choice requires its exact item-stage context".into());
+        };
+        if opened_by.attempt_id.as_str() != attempt
+            || opened_by.intent_id == intent.intent_id
+            || !matches!(
+                primitive,
+                Primitive::AxAction {
+                    action: AxActionKind::Press
+                }
+            )
+            || &intent.steps[0].primitive != primitive
+        {
+            return Err(
+                "LIST-04 choice requires one Press after its opener in the same attempt".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_row_revisit_navigation_continuity(
+    original: &BindingProof,
+    current: &BindingProof,
+    current_source_sequence: u64,
+) -> Result<(), String> {
+    original.validate()?;
+    current.validate()?;
+    if original != current
+        || !original.supports_row_revisit_navigation()
+        || !current.supports_row_revisit_navigation()
+        || !matches!(
+            original.continuity.kind,
+            ObjectIdentityContinuity::ReadScoped
+        )
+        || !original.continuity.same_closure(&current.continuity)
+        || current.continuity.source_sequence != current_source_sequence
+    {
+        return Err("LIST-01 navigation requires one exact same-read proof".into());
+    }
+    let DeviceContextWitness::RowRevisitNavigationV1 { source, .. } = &current.device_context
+    else {
+        return Err("LIST-01 navigation requires its dedicated current window witness".into());
+    };
+    if source.verified_source_sequence != current_source_sequence {
+        return Err("LIST-01 navigation witness differs from its current Source sequence".into());
+    }
+    Ok(())
+}
+
+fn validate_row_revisit_navigation_purpose(
+    context: &SubmitContext<'_>,
+    primitive: &Primitive,
+) -> Result<(), String> {
+    let intent = context.intent;
+    let evidence = &context.authority.evidence;
+    let original = intent
+        .binding_proof
+        .as_ref()
+        .ok_or("LIST-01 navigation needs its original same-read proof")?;
+    let current = evidence
+        .binding_proof
+        .as_ref()
+        .ok_or("LIST-01 navigation needs its current same-read proof")?;
+    let expected_dependencies = std::collections::BTreeSet::from([
+        "authorization",
+        "binding",
+        "focus",
+        "geometry",
+        "layer",
+    ]);
+    let dependencies = evidence
+        .dependencies
+        .keys()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    if evidence.purpose != ObservationPurpose::RowRevisitNavigation
+        || evidence.freshness != SourceFreshness::Verified
+        || evidence.execution_domain != ExecutionDomain::ForegroundNative
+        || intent.execution_domain != ExecutionDomain::ForegroundNative
+        || intent.coordinate_space != CoordinateSpace::DisplayPoints
+        || intent.owned_document_proof.is_some()
+        || evidence.owned_document_proof.is_some()
+        || intent.attempt_id.as_deref().is_none_or(str::is_empty)
+        || intent.session_epoch != evidence.session_epoch
+        || intent.surface != evidence.surface
+        || intent.target_ref != evidence.target_ref
+        || intent.target_ref != original.binding.as_str()
+        || intent.target_ref != current.binding.as_str()
+        || original != current
+        || intent.binding_proof.as_ref() != Some(current)
+        || intent.dependencies != evidence.dependencies
+        || dependencies != expected_dependencies
+        || evidence
+            .dependencies
+            .values()
+            .any(|revision| *revision == 0)
+        || original.row_revisit_navigation_target_semantic() != Some(intent.target_ref.as_str())
+        || original.menu_scope.is_some()
+        || original.focus_scope.is_some()
+        || original.row_popup_scope.is_some()
+        || original.modal_scope.is_some()
+        || !matches!(
+            primitive,
+            Primitive::AxAction {
+                action: AxActionKind::Press
+            }
+        )
+        || intent.steps.len() != 1
+        || intent.steps[0].offset_ms != 0
+        || &intent.steps[0].primitive != primitive
+    {
+        return Err("LIST-01 purpose, target, proof or exact dependencies differ".into());
+    }
+    let DeviceContextWitness::RowRevisitNavigationV1 { source, .. } = &original.device_context
+    else {
+        return Err("LIST-01 navigation proof has no direct-child window witness".into());
+    };
+    if source.session_epoch != evidence.session_epoch
+        || source.verified_source_sequence != evidence.source_sequence
+        || source.verified_observed_ms != evidence.observed_ms
+        || intent.latest_start_ms < evidence.observed_ms
+        || intent
+            .latest_start_ms
+            .checked_add(intent.duration_ms)
+            .is_none_or(|end| end > evidence.valid_until_ms)
+        || context.authority.command_end_ms > evidence.valid_until_ms
+    {
+        return Err("LIST-01 navigation exceeds its exact current Source read".into());
+    }
+    intent.validate_against_observation(evidence)?;
     Ok(())
 }
 
@@ -916,9 +2467,10 @@ impl NativeProbeResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::submission::NativeSubmitResponse;
     use execution_core::backend::SubmissionAuthority;
     use interaction_contracts::desktop::{
-        device::{ActionIntent, ExecutionIntent, ExecutionObservation},
+        device::{ActionIntent, CoordinateSpace, ExecutionIntent, ExecutionObservation},
         ids::ObjectRef,
         message::Message,
         samples,
@@ -938,6 +2490,441 @@ mod tests {
             label: fingerprint.label.clone(),
             sibling_index: fingerprint.sibling_index,
             frame: fingerprint.frame,
+        }
+    }
+
+    fn row_popup_request(stage: &str) -> NativeProbeRequest {
+        use serde_json::json;
+
+        let app = "com.lingxi.computer-user.mvp-fixture";
+        let pid = 42;
+        let window_id = "window-7";
+        let rect = |x, y, width, height| json!({"x": x, "y": y, "width": width, "height": height});
+        let popup_frame = rect(1000.0, 300.0, 160.0, 30.0);
+        let popup_fingerprint = json!({
+            "app": app,
+            "app_pid": pid,
+            "window_id": window_id,
+            "ancestor_roles": ["AXWindow", "AXScrollArea"],
+            "group": null,
+            "role": "AXPopUpButton",
+            "subrole": null,
+            "label": "status",
+            "sibling_index": 1,
+            "frame": [1000, 300, 160, 30],
+            "scroll_container": "preferences content"
+        });
+        let anchor = json!({
+            "anchor_id": "row-popup-anchor-1",
+            "source_session_id": "native-watch-1",
+            "anchor_revision": 1,
+            "process": {"pid": pid, "start_seconds": 100, "start_micros": 0},
+            "origin_window_id": window_id,
+            "origin_window_frame": rect(0.0, 0.0, 1200.0, 800.0),
+            "popup_fingerprint": popup_fingerprint,
+            "popup_frame": popup_frame,
+            "verified_source_sequence": 8,
+            "verified_observed_ms": 200,
+            "continuity": "observed_lifetime"
+        });
+        let target = json!({
+            "table_scope": {
+                "scroll_path": [
+                    {"role": "ax_scroll_area", "label": "Preferences content"},
+                    {"role": "ax_scroll_area", "label": "Records"}
+                ],
+                "column_headers": ["Record", "Status", "Updated"]
+            },
+            "conditions": [{
+                "column_name": "Record",
+                "value": {"type": "text", "value": "North team record 03"}
+            }]
+        });
+        let static_scope = json!({
+            "kind": "row_popup_edit",
+            "application": "Interaction Fixture",
+            "profile_id": "list04-record-status-en-v1",
+            "target": target,
+            "value_column": "Status",
+            "editor_semantic": "record-status-en",
+            "editor_label": "Status",
+            "allowed_choices": ["Open", "Reviewed"],
+            "desired_choice": "Reviewed",
+            "no_unrelated_rows": true,
+            "no_unrelated_controls": true
+        });
+
+        let menu_frame = rect(995.0, 330.0, 180.0, 70.0);
+        let menu_fingerprint = json!({
+            "app": app,
+            "app_pid": pid,
+            "window_id": window_id,
+            "ancestor_roles": ["AXWindow", "AXScrollArea", "AXPopUpButton"],
+            "group": null,
+            "role": "AXMenu",
+            "subrole": null,
+            "label": "",
+            "sibling_index": 0,
+            "frame": [995, 330, 180, 70],
+            "scroll_container": null
+        });
+        let menu_context = json!({
+            "context_id": "row-popup-menu-1",
+            "source_session_id": "native-watch-1",
+            "opener": anchor,
+            "menu_fingerprint": menu_fingerprint,
+            "menu_frame": menu_frame,
+            "drawing_window": {
+                "window_id": 101,
+                "owner_pid": pid,
+                "layer": 101,
+                "frame": menu_frame
+            }
+        });
+        let row_popup_scope = if stage == "opener" {
+            json!({"kind": "opener", "anchor": anchor, "attempt_deadline_ms": 2500})
+        } else {
+            json!({
+                "kind": "item",
+                "context": menu_context,
+                "opened_by": {
+                    "attempt_id": "attempt-1",
+                    "intent_id": "list04-open-1",
+                    "attempt_deadline_ms": 2500
+                }
+            })
+        };
+        let (source_sequence, fingerprint, display_frame, row_popup_purpose, action, x, y) =
+            if stage == "opener" {
+                (
+                    8,
+                    popup_fingerprint.clone(),
+                    popup_frame.clone(),
+                    "row_popup_edit_open",
+                    "ax_show_menu",
+                    1080.0,
+                    315.0,
+                )
+            } else {
+                (
+                    9,
+                    json!({
+                        "app": app,
+                        "app_pid": pid,
+                        "window_id": window_id,
+                        "ancestor_roles": [
+                            "AXWindow", "AXScrollArea", "AXPopUpButton", "AXMenu"
+                        ],
+                        "group": null,
+                        "role": "AXMenuItem",
+                        "subrole": null,
+                        "label": "reviewed",
+                        "sibling_index": 1,
+                        "frame": [1000, 366, 170, 30],
+                        "scroll_container": null
+                    }),
+                    rect(1000.0, 366.0, 170.0, 30.0),
+                    "row_popup_edit_choice",
+                    "ax_menu_press",
+                    1085.0,
+                    381.0,
+                )
+            };
+        let row_popup_stage = if stage == "opener" {
+            json!({"kind": "opener"})
+        } else {
+            json!({
+                "kind": "choice",
+                "menu_fingerprint": {
+                    "app": app,
+                    "app_pid": pid,
+                    "window_id": window_id,
+                    "ancestor_roles": ["AXWindow", "AXScrollArea", "AXPopUpButton"],
+                    "group": null,
+                    "role": "AXMenu",
+                    "subrole": null,
+                    "label": "",
+                    "sibling_index": 0,
+                    "frame": [995, 330, 180, 70]
+                },
+                "menu_frame": menu_frame,
+                "drawing_window": {
+                    "window_id": 101,
+                    "owner_pid": pid,
+                    "layer": 101,
+                    "frame": menu_frame
+                },
+                "items": [
+                    {
+                        "fingerprint": {
+                            "app": app,
+                            "app_pid": pid,
+                            "window_id": window_id,
+                            "ancestor_roles": [
+                                "AXWindow", "AXScrollArea", "AXPopUpButton", "AXMenu"
+                            ],
+                            "group": null,
+                            "role": "AXMenuItem",
+                            "subrole": null,
+                            "label": "open",
+                            "sibling_index": 0,
+                            "frame": [1000, 330, 170, 30]
+                        },
+                        "frame": rect(1000.0, 330.0, 170.0, 30.0),
+                        "label": "Open",
+                        "direct_child": true,
+                        "enabled": true,
+                        "in_view": true
+                    },
+                    {
+                        "fingerprint": {
+                            "app": app,
+                            "app_pid": pid,
+                            "window_id": window_id,
+                            "ancestor_roles": [
+                                "AXWindow", "AXScrollArea", "AXPopUpButton", "AXMenu"
+                            ],
+                            "group": null,
+                            "role": "AXMenuItem",
+                            "subrole": null,
+                            "label": "reviewed",
+                            "sibling_index": 1,
+                            "frame": [1000, 366, 170, 30]
+                        },
+                        "frame": rect(1000.0, 366.0, 170.0, 30.0),
+                        "label": "Reviewed",
+                        "direct_child": true,
+                        "enabled": true,
+                        "in_view": true
+                    }
+                ]
+            })
+        };
+        let row_values = [
+            "South team record",
+            "West team record",
+            "North team record 03",
+            "East team record",
+            "Central team record",
+        ];
+        let visible_rows: Vec<_> = row_values
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                json!({
+                    "ax_index": index,
+                    "frame": rect(220.0, 300.0 + index as f64 * 30.0, 780.0, 25.0),
+                    "selected": index == 2,
+                    "selector_values": [{"type": "text", "value": label}]
+                })
+            })
+            .collect();
+        let columns: Vec<_> = ["Record", "Status", "Updated"]
+            .iter()
+            .enumerate()
+            .map(|(index, header)| {
+                json!({
+                    "ax_index": index,
+                    "header": header,
+                    "frame": rect(220.0 + index as f64 * 260.0, 270.0, 260.0, 1500.0)
+                })
+            })
+            .collect();
+        let witness: DeviceContextWitness = serde_json::from_value(json!({
+            "scope": "row_popup_edit_v1",
+            "stage": row_popup_stage,
+            "app": {"bundle_id": app, "pid": pid},
+            "window": {
+                "window_id": window_id,
+                "title": "interaction fixture",
+                "frame": rect(0.0, 0.0, 1200.0, 800.0),
+                "kind": "window",
+                "modal": false,
+                "owner_bundle_id": app
+            },
+            "table": {
+                "role": "AXTable",
+                "subrole": null,
+                "label": "",
+                "frame": rect(220.0, 270.0, 780.0, 1500.0)
+            },
+            "scroll_path": [
+                {
+                    "role": "AXScrollArea",
+                    "subrole": null,
+                    "label": "preferences content",
+                    "frame": rect(180.0, 120.0, 1000.0, 650.0)
+                },
+                {
+                    "role": "AXScrollArea",
+                    "subrole": null,
+                    "label": "records",
+                    "frame": rect(210.0, 240.0, 800.0, 500.0)
+                }
+            ],
+            "viewport_frame": rect(220.0, 270.0, 780.0, 180.0),
+            "table_scope": target["table_scope"].clone(),
+            "ordered_columns": columns,
+            "selector_columns": [{
+                "ax_index": 0,
+                "header": "Record",
+                "expected_value": {"type": "text", "value": "North team record 03"}
+            }],
+            "visible_rows": visible_rows,
+            "status_cell": {
+                "row_ax_index": 2,
+                "column_ax_index": 1,
+                "header": "Status",
+                "frame": rect(480.0, 360.0, 260.0, 25.0),
+                "value": {"type": "text", "value": "Open"}
+            },
+            "popup": {
+                "fingerprint": {
+                    "app": app,
+                    "app_pid": pid,
+                    "window_id": window_id,
+                    "ancestor_roles": ["AXWindow", "AXScrollArea"],
+                    "group": null,
+                    "role": "AXPopUpButton",
+                    "subrole": null,
+                    "label": "status",
+                    "sibling_index": 1,
+                    "frame": [1000, 300, 160, 30]
+                },
+                "frame": popup_frame,
+                "enabled": true,
+                "in_view": true,
+                "show_menu_action_available": true,
+                "nearest_scroll_container": "preferences content",
+                "current_value": {"type": "text", "value": "Open"}
+            }
+        }))
+        .expect("valid bounded LIST-04 value-only witness");
+        let source_proof: BindingProof = serde_json::from_value(json!({
+            "binding": "record-status-en",
+            "instance": "row-popup-target-instance",
+            "snapshot_id": "row-popup-source-read",
+            "environment_revision": 1,
+            "layer_revision": 1,
+            "fingerprint": fingerprint,
+            "display_frame": display_frame,
+            "continuity": {
+                "kind": "read_scoped",
+                "source_sequence": source_sequence,
+                "context_digest": format!("bc1:{}", "a".repeat(64)),
+                "scope": static_scope
+            },
+            "device_context": witness,
+            "menu_scope": null,
+            "focus_scope": null,
+            "row_popup_scope": row_popup_scope
+        }))
+        .expect("valid LIST-04 proof DTO");
+        let purpose: ObservationPurpose = serde_json::from_value(json!(row_popup_purpose))
+            .expect("LIST-04 observation purpose is registered");
+        NativeProbeRequest {
+            request_id: "row-popup-request-1".into(),
+            intent_id: if stage == "opener" {
+                "list04-open-1".into()
+            } else {
+                "list04-choice-1".into()
+            },
+            attempt_id: Some("attempt-1".into()),
+            task_id: "root-list04".into(),
+            task_revision: 1,
+            root_epoch: 1,
+            permit: PermitRef {
+                id: "permit-1".into(),
+                generation: 1,
+            },
+            stop_seq: 1,
+            guard_revision: 10,
+            clock_domain: "macos/1/wall".into(),
+            surface: SurfaceRef {
+                id: "main".into(),
+                epoch: 1,
+            },
+            evidence_id: "row-popup-evidence-1".into(),
+            intent_evidence_id: "row-popup-evidence-1".into(),
+            source_sequence,
+            observed_ms: if stage == "opener" { 200 } else { 300 },
+            valid_until_ms: 600,
+            command_end_ms: 450,
+            started_ms: 350,
+            duration_ms: 100,
+            latest_start_ms: 350,
+            original_proof: source_proof.clone(),
+            current_proof: source_proof.clone(),
+            context_witness: source_proof.device_context.clone(),
+            coordinate_space: None,
+            execution_domain: None,
+            purpose: Some(purpose),
+            binding_digest: source_proof.fingerprint.digest(),
+            dependencies: ["authorization", "binding", "focus", "geometry", "layer"]
+                .into_iter()
+                .chain((stage != "opener").then_some("menu"))
+                .map(|key| (key.to_owned(), 1))
+                .collect(),
+            action,
+            x,
+            y,
+            value: None,
+            mouse: None,
+            scroll: None,
+            key: None,
+        }
+    }
+
+    #[test]
+    fn row_popup_native_requests_serialize_one_full_proof_under_the_8k_cap() {
+        for stage in ["opener", "choice"] {
+            let request = row_popup_request(stage);
+            assert!(
+                request.context_witness.validate().is_ok(),
+                "{stage}: {:?}",
+                request.context_witness.validate()
+            );
+            assert!(
+                request.validate_wire_budget().is_ok(),
+                "{stage}: {:?}",
+                request.validate_wire_budget()
+            );
+            assert_eq!(request.original_proof, request.current_proof);
+
+            let bytes = serde_json::to_vec(&request).unwrap();
+            assert!(
+                bytes.len() <= MAX_NATIVE_PROBE_REQUEST_BYTES,
+                "{stage} LIST-04 request is {} bytes",
+                bytes.len()
+            );
+            let atomic_submit =
+                crate::guard::bounded_native_probe_command(&request, 7, "atomic_submit")
+                    .expect("full LIST-04 atomic_submit envelope fits the guard record limit");
+            let mut ndjson_line = serde_json::to_vec(&atomic_submit).unwrap();
+            ndjson_line.push(b'\n');
+            println!(
+                "LIST-04 {stage}: witness={} bytes, probe={} bytes, atomic_submit NDJSON={} bytes including newline",
+                serde_json::to_vec(&request.context_witness).unwrap().len(),
+                bytes.len(),
+                ndjson_line.len()
+            );
+            assert!(
+                ndjson_line.len() as u64 <= crate::guard::RECORD_LIMIT,
+                "{stage} LIST-04 atomic_submit line is {} bytes including newline",
+                ndjson_line.len()
+            );
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(value.get("row_popup_proof").is_some());
+            assert!(value.get("original_proof").is_none());
+            assert!(value.get("current_proof").is_none());
+            assert_eq!(
+                value["context_witness"],
+                serde_json::to_value(&request.current_proof.device_context).unwrap()
+            );
+
+            let mut changed = request.clone();
+            changed.current_proof.row_popup_scope = None;
+            assert!(serde_json::to_vec(&changed).is_err());
         }
     }
 
@@ -1165,6 +3152,11 @@ mod tests {
         let origin_window_frame = match &proof.device_context {
             DeviceContextWitness::WholeStructureV1 { window, .. } => window.frame,
             DeviceContextWitness::TableViewportV1 { window, .. } => window.frame,
+            DeviceContextWitness::TableViewportScrollV1 { window, .. } => window.frame,
+            DeviceContextWitness::RowPopupEditV1 { window, .. } => window.frame,
+            DeviceContextWitness::RowRevisitNavigationV1 { window, .. } => window.frame,
+            DeviceContextWitness::ModalParentActivationV1 { context } => context.parent.frame,
+            DeviceContextWitness::ModalSheetV1 { context } => context.sheet.window.frame,
             DeviceContextWitness::WindowRootV1 { window, .. } => window.frame,
             DeviceContextWitness::BackgroundAxV1 { source, .. } => {
                 source.window.origin_window_frame
@@ -2066,6 +4058,369 @@ mod tests {
         (intent, authority, primitive)
     }
 
+    fn modal_compiler_fixture_entries() -> Vec<serde_json::Value> {
+        serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/desktop-v1/native-binding/modal-fixtures.json"
+        )))
+        .expect("the eight frozen modal compiler proofs are valid JSON")
+    }
+
+    fn modal_probe_from_compiler_fixture(
+        index: usize,
+    ) -> (
+        NativeProbeRequest,
+        ActionIntent,
+        SubmissionAuthority,
+        Primitive,
+        u64,
+        serde_json::Value,
+    ) {
+        use interaction_contracts::desktop::device::CoordinateSpace;
+
+        let compiler_fixture = modal_compiler_fixture_entries()
+            .get(index)
+            .cloned()
+            .expect("modal compiler fixture index is in range");
+        let proof: interaction_contracts::desktop::binding::BindingProof =
+            serde_json::from_value(compiler_fixture["proof"].clone())
+                .expect("modal fixture contains its actual compiler BindingProof");
+        proof.validate().expect("compiler proof validates");
+        let purpose: ObservationPurpose =
+            serde_json::from_value(compiler_fixture["purpose"].clone())
+                .expect("modal fixture purpose is a closed device purpose");
+        let target_ref = compiler_fixture["target_ref"]
+            .as_str()
+            .expect("modal fixture target reference")
+            .to_owned();
+        let source_sequence = compiler_fixture["source_sequence"]
+            .as_u64()
+            .expect("modal fixture source sequence");
+        let observed_ms = compiler_fixture["source_observed_ms"]
+            .as_u64()
+            .expect("modal fixture observation time");
+        let task_id = compiler_fixture["profile"]["task_id"]
+            .as_str()
+            .expect("modal fixture frozen task id")
+            .to_owned();
+        let primitive = match purpose {
+            ObservationPurpose::ModalButton | ObservationPurpose::ModalCategoryChoice => {
+                Primitive::AxAction {
+                    action: AxActionKind::Press,
+                }
+            }
+            ObservationPurpose::ModalCategoryOpen => Primitive::AxAction {
+                action: AxActionKind::ShowMenu,
+            },
+            _ => panic!("unexpected purpose in the frozen MODAL fixture: {purpose:?}"),
+        };
+        let attempt_id = match proof.modal_scope.as_ref() {
+            Some(ModalBindingScope::CategoryChoice { opened_by, .. }) => {
+                opened_by.attempt_id.as_str().to_owned()
+            }
+            _ => format!("modal-attempt-{index}"),
+        };
+        let dependency_names: &[&str] = if purpose == ObservationPurpose::ModalCategoryChoice {
+            &[
+                "authorization",
+                "binding",
+                "focus",
+                "geometry",
+                "layer",
+                "menu",
+            ]
+        } else {
+            &["authorization", "binding", "focus", "geometry", "layer"]
+        };
+        let dependencies: BTreeMap<String, u64> = dependency_names
+            .iter()
+            .map(|name| ((*name).to_owned(), 1))
+            .collect();
+
+        let (mut intent, mut authority, _) = fixture();
+        // The compiler fixtures' Source session is epoch 2. Category stages
+        // carry that provenance in their immutable popup anchor; button
+        // stages intentionally do not, so use the fixture's declared session
+        // epoch rather than the generic sample's epoch 7.
+        let session_epoch = match proof.modal_scope.as_ref() {
+            Some(ModalBindingScope::CategoryOpener { anchor, .. }) => anchor.session_epoch,
+            Some(ModalBindingScope::CategoryChoice { context, .. }) => context.opener.session_epoch,
+            Some(ModalBindingScope::Button) => 2,
+            None => panic!("MODAL compiler proof must carry its dedicated scope"),
+        };
+        intent.session_epoch = session_epoch;
+        intent.surface.epoch = session_epoch;
+        intent.intent_id = format!("modal-native-intent-{index}");
+        intent.attempt_id = Some(attempt_id);
+        intent.task_id = task_id;
+        intent.task_revision = 1;
+        intent.root_epoch = 1;
+        intent.execution_domain = ExecutionDomain::ForegroundNative;
+        intent.coordinate_space = CoordinateSpace::DisplayPoints;
+        intent.target_ref = target_ref.clone();
+        intent.binding_proof = Some(proof.clone());
+        intent.binding_fingerprint = Some(proof.fingerprint.digest());
+        intent.dependencies = dependencies.clone();
+        intent.evidence_id = format!("modal-native-evidence-{index}");
+        intent.latest_start_ms = observed_ms + 20;
+        intent.duration_ms = 10;
+        assert!(!intent.steps.is_empty(), "sample intent has a native step");
+        intent.steps.truncate(1);
+        intent.steps[0].offset_ms = 0;
+        intent.steps[0].primitive = primitive.clone();
+
+        let evidence = &mut authority.evidence;
+        evidence.observation_id = intent.evidence_id.clone();
+        evidence.session_epoch = intent.session_epoch;
+        evidence.surface = intent.surface.clone();
+        evidence.target_ref = target_ref;
+        evidence.clock_domain = format!("macos/{}/wall", intent.session_epoch);
+        evidence.source_sequence = source_sequence;
+        evidence.observed_ms = observed_ms;
+        evidence.valid_until_ms = observed_ms + 100;
+        evidence.freshness = SourceFreshness::Verified;
+        evidence.execution_domain = ExecutionDomain::ForegroundNative;
+        evidence.purpose = purpose;
+        evidence.binding_proof = Some(proof);
+        evidence.owned_document_proof = None;
+        evidence.dependencies = dependencies;
+        authority.permit = intent.permit.clone();
+        authority.valid_until_ms = observed_ms + 25;
+        authority.command_end_ms = observed_ms + 25;
+
+        let now_ms = observed_ms + 16;
+        let request = NativeProbeRequest::build(
+            format!("modal-native-request-{index}"),
+            &SubmitContext {
+                intent: &intent,
+                authority: authority.clone(),
+            },
+            &primitive,
+            7,
+            now_ms,
+            intent.session_epoch,
+        )
+        .unwrap_or_else(|error| panic!("compiled MODAL fixture {index} did not build: {error}"));
+        (
+            request,
+            intent,
+            authority,
+            primitive,
+            now_ms,
+            compiler_fixture,
+        )
+    }
+
+    #[test]
+    fn all_eight_compiled_modal_proofs_use_one_compact_proof_and_fit_atomic_submit() {
+        use serde_json::Value;
+
+        let fixtures = modal_compiler_fixture_entries();
+        assert_eq!(
+            fixtures.len(),
+            8,
+            "the frozen MODAL denominator has eight stages"
+        );
+        let expected = [
+            ("MODAL-01", "button", "modal_button"),
+            ("MODAL-01", "button", "modal_button"),
+            ("MODAL-02", "category_open", "modal_category_open"),
+            ("MODAL-02", "category_choice", "modal_category_choice"),
+            ("MODAL-02", "category_open", "modal_category_open"),
+            ("MODAL-02", "category_choice", "modal_category_choice"),
+            ("MODAL-03", "button", "modal_button"),
+            ("MODAL-03", "button", "modal_button"),
+        ];
+
+        for (index, (fixture, (task_id, stage, purpose))) in
+            fixtures.iter().zip(expected).enumerate()
+        {
+            assert_eq!(fixture["profile"]["task_id"], task_id);
+            assert_eq!(fixture["stage"], stage);
+            assert_eq!(fixture["purpose"], purpose);
+            let (request, intent, _, _, _, compiler_fixture) =
+                modal_probe_from_compiler_fixture(index);
+            assert!(request.modal_shape_valid(), "fixture {index}");
+            request
+                .validate_wire_budget()
+                .unwrap_or_else(|error| panic!("fixture {index}: {error}"));
+            assert_eq!(request.original_proof, request.current_proof);
+            assert_eq!(
+                request.purpose,
+                Some(serde_json::from_value(compiler_fixture["purpose"].clone()).unwrap())
+            );
+            assert_eq!(
+                request.source_sequence,
+                compiler_fixture["source_sequence"].as_u64().unwrap()
+            );
+            assert_eq!(
+                request.observed_ms,
+                compiler_fixture["source_observed_ms"].as_u64().unwrap()
+            );
+            assert_eq!(
+                request.original_proof.binding.as_str(),
+                compiler_fixture["target_ref"].as_str().unwrap()
+            );
+            assert_eq!(
+                request.original_proof.modal_target_semantic(),
+                compiler_fixture["target_ref"].as_str()
+            );
+            assert_eq!(
+                intent.target_ref,
+                compiler_fixture["target_ref"].as_str().unwrap()
+            );
+            assert_eq!(
+                intent.task_id,
+                compiler_fixture["profile"]["task_id"].as_str().unwrap()
+            );
+            assert_eq!(
+                request.original_proof.device_context,
+                serde_json::from_value(compiler_fixture["proof"]["device_context"].clone())
+                    .expect("compiler DeviceContextWitness")
+            );
+            assert_eq!(
+                request.action,
+                match purpose {
+                    "modal_button" => "ax_press",
+                    "modal_category_open" => "ax_show_menu",
+                    "modal_category_choice" => "ax_menu_press",
+                    _ => unreachable!(),
+                }
+            );
+
+            let bytes = serde_json::to_vec(&request).unwrap();
+            assert!(
+                bytes.len() <= MAX_NATIVE_PROBE_REQUEST_BYTES,
+                "fixture {index} native probe is {} bytes",
+                bytes.len()
+            );
+            let atomic_submit =
+                crate::guard::bounded_native_probe_command(&request, 7, "atomic_submit")
+                    .expect("the compact modal request fits a full atomic_submit record");
+            let envelope_probe = atomic_submit
+                .get("probe")
+                .expect("atomic_submit retains the validated compact probe");
+            assert!(envelope_probe.get("modal_proof").is_some());
+            assert!(envelope_probe.get("original_proof").is_none());
+            assert!(envelope_probe.get("current_proof").is_none());
+            assert_eq!(
+                envelope_probe["context_witness"],
+                serde_json::to_value(&request.context_witness).unwrap()
+            );
+            let mut ndjson_line = serde_json::to_vec(&atomic_submit).unwrap();
+            ndjson_line.push(b'\n');
+            assert!(
+                ndjson_line.len() <= MAX_NATIVE_PROBE_REQUEST_BYTES,
+                "fixture {index} atomic_submit NDJSON is {} bytes including newline",
+                ndjson_line.len()
+            );
+            assert!(ndjson_line.len() as u64 <= crate::guard::RECORD_LIMIT);
+
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(value.get("modal_proof").is_some(), "fixture {index}");
+            assert!(value.get("context_witness").is_some(), "fixture {index}");
+            assert!(value.get("original_proof").is_none(), "fixture {index}");
+            assert!(value.get("current_proof").is_none(), "fixture {index}");
+            assert!(
+                value.get("row_selection_proof").is_none(),
+                "fixture {index}"
+            );
+            assert!(value.get("row_popup_proof").is_none(), "fixture {index}");
+            for key in [
+                "binding",
+                "instance",
+                "snapshot_id",
+                "environment_revision",
+                "layer_revision",
+                "fingerprint",
+                "display_frame",
+                "continuity",
+                "menu_scope",
+                "focus_scope",
+                "modal_scope",
+            ] {
+                assert!(
+                    value["modal_proof"].get(key).is_some(),
+                    "fixture {index} compact modal proof omitted {key}"
+                );
+            }
+            assert_eq!(
+                value["modal_proof"]["binding"],
+                compiler_fixture["proof"]["binding"]
+            );
+            assert_eq!(
+                value["modal_proof"]["modal_scope"],
+                compiler_fixture["proof"]["modal_scope"]
+            );
+            assert_eq!(
+                value["context_witness"],
+                compiler_fixture["proof"]["device_context"]
+            );
+            let serialized = String::from_utf8(bytes).unwrap();
+            assert_eq!(serialized.matches("\"modal_proof\"").count(), 1);
+            assert_eq!(serialized.matches("\"context_witness\"").count(), 1);
+        }
+    }
+
+    #[test]
+    fn modal_compact_wire_rejects_stage_purpose_attempt_and_current_proof_mismatch() {
+        let (mut wrong_stage, button_intent, button_authority, _, button_now, _) =
+            modal_probe_from_compiler_fixture(0);
+        wrong_stage.purpose = Some(ObservationPurpose::ModalCategoryOpen);
+        assert!(!wrong_stage.modal_shape_valid());
+        assert!(serde_json::to_vec(&wrong_stage).is_err());
+        let wrong_stage_build = NativeProbeRequest::build(
+            "modal-wrong-stage".into(),
+            &SubmitContext {
+                intent: &button_intent,
+                authority: {
+                    let mut mismatched = button_authority;
+                    mismatched.evidence.purpose = ObservationPurpose::ModalCategoryOpen;
+                    mismatched
+                },
+            },
+            &Primitive::AxAction {
+                action: AxActionKind::ShowMenu,
+            },
+            7,
+            button_now,
+            button_intent.session_epoch,
+        );
+        assert!(wrong_stage_build.is_err());
+
+        let (mut wrong_attempt, intent, authority, primitive, now_ms, _) =
+            modal_probe_from_compiler_fixture(3);
+        wrong_attempt.attempt_id = Some("different-modal-attempt".into());
+        assert!(!wrong_attempt.modal_shape_valid());
+        assert!(serde_json::to_vec(&wrong_attempt).is_err());
+
+        let mut mismatched_intent = intent;
+        mismatched_intent.attempt_id = Some("different-modal-attempt".into());
+        let result = NativeProbeRequest::build(
+            "modal-wrong-attempt".into(),
+            &SubmitContext {
+                intent: &mismatched_intent,
+                authority,
+            },
+            &primitive,
+            7,
+            now_ms,
+            mismatched_intent.session_epoch,
+        );
+        assert!(
+            result.is_err(),
+            "choice action must match its opener attempt"
+        );
+
+        let (mut wrong_current, _, _, _, _, _) = modal_probe_from_compiler_fixture(0);
+        let (other_compiled_proof, ..) = modal_probe_from_compiler_fixture(1);
+        wrong_current.current_proof = other_compiled_proof.current_proof.clone();
+        wrong_current.context_witness = wrong_current.current_proof.device_context.clone();
+        assert_ne!(wrong_current.original_proof, wrong_current.current_proof);
+        assert!(!wrong_current.modal_shape_valid());
+        assert!(serde_json::to_vec(&wrong_current).is_err());
+    }
+
     fn window_root_fixture() -> (ActionIntent, SubmissionAuthority, Primitive) {
         use interaction_contracts::desktop::binding::{
             derive_window_root_binding_evidence, instance_fingerprint,
@@ -2128,6 +4483,667 @@ mod tests {
         intent.validate().unwrap();
         authority.evidence.validate().unwrap();
         (intent, authority, primitive)
+    }
+
+    fn modal_parent_activation_fixture() -> (ActionIntent, SubmissionAuthority, Primitive) {
+        use interaction_contracts::desktop::{
+            binding::{DeviceContextApp, InstanceFingerprint},
+            ids::{BindingRef, RequestId},
+            modal::{MODAL_FIXTURE_BUNDLE_ID, ModalAxModalState},
+            modal_activation::ModalActivationCensus,
+            modal_activation_binding::{
+                DeviceContextModalActivationParent, DeviceContextModalActivationSheet,
+                DeviceContextModalParentActivationV1, ModalParentActivationBindingEvidence,
+                ModalParentActivationBindingScope, modal_parent_activation_context_digest,
+            },
+            source::{KernelProcessIdentity, LayerKind, ObjectIdentityContinuity, Rect},
+            task::{AllowedModalScope, ModalBackgroundPolicy},
+        };
+
+        let parent_frame = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let scope = ModalParentActivationBindingScope {
+            allowed_scope: AllowedModalScope::DismissNotice {
+                application: "Interaction Fixture".into(),
+                modal: "Important Notice".into(),
+                control: "OK".into(),
+                background: ModalBackgroundPolicy::Unchanged,
+                no_unrelated_controls: true,
+            },
+            parent_window_id: "window-7".into(),
+        };
+        let device_context = DeviceContextModalParentActivationV1 {
+            app: DeviceContextApp {
+                bundle_id: MODAL_FIXTURE_BUNDLE_ID.into(),
+                pid: 42,
+            },
+            source_session_id: "modal-source-session".into(),
+            session_epoch: 7,
+            process: KernelProcessIdentity {
+                pid: 42,
+                start_seconds: 100,
+                start_micros: 0,
+            },
+            parent: DeviceContextModalActivationParent {
+                window_id: "window-7".into(),
+                frame: parent_frame,
+                z_index: 1,
+                kind: LayerKind::Window,
+                modal: false,
+            },
+            sheet: DeviceContextModalActivationSheet {
+                window_id: "window-8".into(),
+                parent_window_id: "window-7".into(),
+                frame: Rect {
+                    x: 200.0,
+                    y: 200.0,
+                    width: 400.0,
+                    height: 300.0,
+                },
+                z_index: 0,
+                kind: LayerKind::Sheet,
+                modal: true,
+                ax_modal: ModalAxModalState::False,
+            },
+            census: ModalActivationCensus {
+                complete: true,
+                scanned_nodes: 2,
+                interactive_controls: 1,
+                matching_scope_controls: 1,
+                secure_nodes: 0,
+            },
+            verified_source_sequence: 8,
+            verified_observed_ms: 200,
+        };
+        let mut evidence = ModalParentActivationBindingEvidence {
+            binding: BindingRef::new("native-window").unwrap(),
+            instance: ObjectRef::new("modal-parent-instance").unwrap(),
+            fingerprint: InstanceFingerprint {
+                app: MODAL_FIXTURE_BUNDLE_ID.into(),
+                app_pid: 42,
+                window_id: "window-7".into(),
+                ancestor_roles: Vec::new(),
+                group: None,
+                role: "AXWindow".into(),
+                subrole: Some("AXStandardWindow".into()),
+                label: String::new(),
+                sibling_index: 0,
+                frame: [10, 20, 800, 600],
+                scroll_container: None,
+            },
+            display_frame: parent_frame,
+            snapshot_id: RequestId::new("modal-parent-snapshot").unwrap(),
+            source_sequence: 8,
+            identity_continuity: ObjectIdentityContinuity::ReadScoped,
+            scope,
+            device_context,
+            context_digest: String::new(),
+        };
+        evidence.context_digest = modal_parent_activation_context_digest(&evidence).unwrap();
+        evidence.validate().unwrap();
+        let proof = evidence
+            .to_binding_proof(BindingRef::new("modal-parent").unwrap(), 1, 1)
+            .unwrap();
+
+        let (mut intent, mut authority, _) = fixture();
+        let primitive = Primitive::ActivateWindow {
+            app: MODAL_FIXTURE_BUNDLE_ID.into(),
+        };
+        intent.intent_id = "modal-parent-activation-intent".into();
+        intent.attempt_id = Some("modal-parent-activation-attempt".into());
+        intent.root_epoch = 1;
+        intent.session_epoch = 7;
+        intent.execution_domain = ExecutionDomain::ForegroundNative;
+        intent.surface.epoch = 7;
+        intent.target_ref = "modal-parent".into();
+        intent.binding_proof = Some(proof.clone());
+        intent.binding_fingerprint = Some(proof.fingerprint.digest());
+        intent.coordinate_space = CoordinateSpace::DisplayPoints;
+        intent.dependencies = BTreeMap::from([("authorization".into(), 1), ("window".into(), 1)]);
+        intent.evidence_id = "modal-parent-activation-evidence".into();
+        intent.latest_start_ms = 210;
+        intent.duration_ms = 10;
+        intent.steps.truncate(1);
+        intent.steps[0].offset_ms = 0;
+        intent.steps[0].primitive = primitive.clone();
+
+        let observation = &mut authority.evidence;
+        observation.binding_proof = Some(proof);
+        observation.target_ref = intent.target_ref.clone();
+        observation.observation_id = intent.evidence_id.clone();
+        observation.session_epoch = 7;
+        observation.surface = intent.surface.clone();
+        observation.clock_domain = "macos/7/wall".into();
+        observation.source_sequence = 8;
+        observation.observed_ms = 200;
+        observation.valid_until_ms = 400;
+        observation.freshness = SourceFreshness::Verified;
+        observation.purpose = ObservationPurpose::WindowActivation;
+        observation.execution_domain = ExecutionDomain::ForegroundNative;
+        observation.dependencies = intent.dependencies.clone();
+        authority.valid_until_ms = 210;
+        authority.command_end_ms = 210;
+        intent.validate().unwrap();
+        authority.evidence.validate().unwrap();
+        (intent, authority, primitive)
+    }
+
+    fn row_revisit_navigation_fixture() -> (ActionIntent, SubmissionAuthority, Primitive) {
+        use interaction_contracts::desktop::{
+            binding::{
+                RowRevisitNavigationBindingScope, derive_row_revisit_navigation_binding_evidence,
+            },
+            row_revisit::{
+                RowRevisitNavigationCensus, RowRevisitPage, RowRevisitReadIdentity,
+                RowRevisitScope, RowRevisitSourceProjection,
+            },
+            source::StructureSnapshot,
+            task::{
+                ExpectedValue, RowColumnConditionSpec, RowContainerRole, RowContainerScope,
+                RowTableScope, RowTargetSpec,
+            },
+        };
+
+        let mut snapshot_wire: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/desktop-v1/native-binding/scoped-window-synthetic.json"
+        )))
+        .unwrap();
+        snapshot_wire["table_scope_search"]["requested_scope"]["scroll_path"][1]["label"] =
+            serde_json::Value::String("已保存视图".into());
+        snapshot_wire["table_scope_search"]["requested_scope"]["column_headers"] =
+            serde_json::json!(["条目"]);
+        snapshot_wire["table_scope_search"]["candidates"][0]["scroll_path"][1]["label"] =
+            serde_json::Value::String("已保存视图".into());
+        snapshot_wire["table_scope_search"]["candidates"][0]["column_headers"] =
+            serde_json::json!(["条目"]);
+        for object in snapshot_wire["objects"].as_array_mut().unwrap() {
+            if object["role"] == "AXScrollArea" && object["description"] == "归档" {
+                object["description"] = serde_json::Value::String("已保存视图".into());
+            }
+        }
+        let viewport = &mut snapshot_wire["table_viewports"][0];
+        viewport["columns"][0]["header"] = serde_json::Value::String("条目".into());
+        for (index, row) in viewport["visible_rows"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            row["selected"] = serde_json::Value::Bool(index == 0);
+            for cell in row["cells"].as_array_mut().unwrap() {
+                cell["column_header"] = serde_json::Value::String("条目".into());
+                if index == 0 {
+                    cell["value"] = serde_json::json!({
+                        "type": "text", "value": "季度回顾 01"
+                    });
+                }
+            }
+        }
+        let snapshot: StructureSnapshot = serde_json::from_value(snapshot_wire).unwrap();
+        let target = RowTargetSpec {
+            table_scope: RowTableScope {
+                scroll_path: vec![
+                    RowContainerScope {
+                        role: RowContainerRole::AxScrollArea,
+                        label: "偏好设置内容".into(),
+                    },
+                    RowContainerScope {
+                        role: RowContainerRole::AxScrollArea,
+                        label: "已保存视图".into(),
+                    },
+                ],
+                column_headers: vec!["条目".into()],
+            },
+            conditions: vec![RowColumnConditionSpec {
+                column_name: "条目".into(),
+                value: ExpectedValue::Text {
+                    value: "季度回顾 01".into(),
+                },
+            }],
+        };
+        let revisit_scope = RowRevisitScope::list01_saved_views_zh(target.clone()).unwrap();
+        let window = snapshot.window_context.clone().unwrap();
+        let home = snapshot
+            .objects
+            .iter()
+            .find(|object| object.title.as_deref() == Some("设置"))
+            .unwrap();
+        let away = snapshot
+            .objects
+            .iter()
+            .find(|object| object.title.as_deref() == Some("概览"))
+            .unwrap();
+        let window_root = home.parent.as_ref().unwrap();
+        let direct_child_count = snapshot
+            .objects
+            .iter()
+            .filter(|object| {
+                object.window_id == window.origin_window_id
+                    && object.parent.as_ref() == Some(window_root)
+            })
+            .count();
+        let projection = RowRevisitSourceProjection {
+            profile_id: revisit_scope.profile_id.clone(),
+            target: revisit_scope.target.clone(),
+            read: RowRevisitReadIdentity {
+                snapshot_id: snapshot.snapshot_id.clone(),
+                session_epoch: snapshot.session_epoch,
+                surface: snapshot.surface.clone(),
+                clock_domain: snapshot.clock_domain.clone(),
+                source_sequence: snapshot.source_sequence,
+                observed_ms: snapshot.observed_ms,
+                identity_boundary: snapshot.identity_boundary.clone().unwrap(),
+                window,
+            },
+            navigation_census: RowRevisitNavigationCensus {
+                complete: true,
+                scanned_nodes: u8::try_from(direct_child_count).unwrap(),
+                matching_home: 1,
+                matching_away: 1,
+                radio_controls: 2,
+                secure_nodes: 0,
+            },
+            home_instance_ref: home.instance_ref.clone(),
+            away_instance_ref: away.instance_ref.clone(),
+            current_page: RowRevisitPage::Home,
+        };
+        let navigation_proof = projection
+            .transition_for_current_page(&revisit_scope, &snapshot)
+            .unwrap();
+        let navigation_scope =
+            RowRevisitNavigationBindingScope::from_navigation_proof(&navigation_proof).unwrap();
+        let binding_evidence = derive_row_revisit_navigation_binding_evidence(
+            &snapshot,
+            &projection,
+            &navigation_proof,
+            &navigation_scope,
+            snapshot.observed_ms + 1,
+            2_000,
+        )
+        .unwrap();
+        let proof = binding_evidence.to_binding_proof(1, 1).unwrap();
+        proof.validate().unwrap();
+        let primitive = Primitive::AxAction {
+            action: AxActionKind::Press,
+        };
+        let (mut intent, mut authority, _) = fixture();
+        intent.intent_id = "row-revisit-navigation-intent".into();
+        intent.attempt_id = Some("row-revisit-navigation-attempt".into());
+        intent.task_id = "LIST-01".into();
+        intent.task_revision = 1;
+        intent.root_epoch = 1;
+        intent.session_epoch = snapshot.session_epoch;
+        intent.surface = snapshot.surface.clone();
+        intent.target_ref = proof.binding.as_str().into();
+        intent.binding_fingerprint = Some(proof.fingerprint.digest());
+        intent.binding_proof = Some(proof.clone());
+        intent.execution_domain = ExecutionDomain::ForegroundNative;
+        intent.coordinate_space = CoordinateSpace::DisplayPoints;
+        intent.dependencies = BTreeMap::from([
+            ("authorization".into(), 1),
+            ("binding".into(), 1),
+            ("focus".into(), 1),
+            ("geometry".into(), 1),
+            ("layer".into(), 1),
+        ]);
+        intent.evidence_id = "row-revisit-navigation-evidence".into();
+        intent.latest_start_ms = snapshot.observed_ms + 10;
+        intent.duration_ms = 10;
+        intent.steps.truncate(1);
+        intent.steps[0].offset_ms = 0;
+        intent.steps[0].primitive = primitive.clone();
+
+        let observation = &mut authority.evidence;
+        observation.binding_proof = Some(proof);
+        observation.target_ref = intent.target_ref.clone();
+        observation.observation_id = intent.evidence_id.clone();
+        observation.session_epoch = snapshot.session_epoch;
+        observation.surface = snapshot.surface.clone();
+        observation.clock_domain = snapshot.clock_domain.clone();
+        observation.source_sequence = snapshot.source_sequence;
+        observation.observed_ms = snapshot.observed_ms;
+        observation.valid_until_ms = snapshot.observed_ms + 100;
+        observation.freshness = SourceFreshness::Verified;
+        observation.purpose = ObservationPurpose::RowRevisitNavigation;
+        observation.execution_domain = ExecutionDomain::ForegroundNative;
+        observation.dependencies = intent.dependencies.clone();
+        authority.valid_until_ms = snapshot.observed_ms + 10;
+        authority.command_end_ms = snapshot.observed_ms + 10;
+        intent.validate().unwrap();
+        authority.evidence.validate().unwrap();
+        (intent, authority, primitive)
+    }
+
+    #[test]
+    fn row_revisit_navigation_compacts_one_proof_and_rejects_stale_or_unpinned_requests() {
+        let (intent, authority, primitive) = row_revisit_navigation_fixture();
+        let request = NativeProbeRequest::build(
+            "row-revisit-navigation-request".into(),
+            &SubmitContext {
+                intent: &intent,
+                authority: authority.clone(),
+            },
+            &primitive,
+            1,
+            authority.evidence.observed_ms,
+            intent.session_epoch,
+        )
+        .unwrap();
+        assert!(request.row_revisit_navigation_shape_valid());
+        assert_eq!(request.action, "ax_press");
+        assert_eq!(
+            request.purpose,
+            Some(ObservationPurpose::RowRevisitNavigation)
+        );
+        assert_eq!((request.x, request.y), (0.0, 0.0));
+        assert!(
+            serde_json::to_vec(&request.context_witness).unwrap().len()
+                <= MAX_ROW_REVISIT_NAVIGATION_WITNESS_BYTES
+        );
+        assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_NATIVE_PROBE_REQUEST_BYTES);
+        let wire = serde_json::to_value(&request).unwrap();
+        assert!(wire.get("row_revisit_proof").is_some());
+        assert!(wire.get("original_proof").is_none());
+        assert!(wire.get("current_proof").is_none());
+        assert_eq!(wire["row_revisit_proof"]["binding"], "page-overview-zh");
+        assert_eq!(wire["purpose"], "row_revisit_navigation");
+        assert_eq!(
+            wire["context_witness"]["scope"],
+            "row_revisit_navigation_v1"
+        );
+
+        let receipt = NativeSubmitResponse {
+            protocol_version: 1,
+            kind: "atomic_submit".into(),
+            session_epoch: intent.session_epoch,
+            request_id: request.request_id.clone(),
+            outcome: "applied".into(),
+            reason: "ok".into(),
+            submitted: true,
+            committed_ms: Some(request.started_ms),
+            returned_ms: Some(request.started_ms + 1),
+            binding_digest: Some(request.binding_digest.clone()),
+            row_trace: None,
+            ax_trace: Some(crate::guard::submission::NativeAxTrace {
+                primitive: crate::guard::submission::NativeAxTracePrimitive::AxPress,
+                ax_call_count: 1,
+                ax_error_code: Some(0),
+                clock_domain:
+                    crate::guard::submission::NativeAxTraceClockDomain::DispatchTimeUptime,
+                call_started_uptime_ns: Some(100),
+                call_finished_uptime_ns: Some(101),
+            }),
+            background_ax_trace: None,
+        };
+        assert!(receipt.valid_for(&request, intent.session_epoch));
+        let mut missing_press_trace = receipt.clone();
+        missing_press_trace.ax_trace = None;
+        assert!(!missing_press_trace.valid_for(&request, intent.session_epoch));
+        let mut repeated_press_trace = receipt.clone();
+        repeated_press_trace
+            .ax_trace
+            .as_mut()
+            .unwrap()
+            .ax_call_count = 2;
+        assert!(!repeated_press_trace.valid_for(&request, intent.session_epoch));
+
+        let mut wrong_purpose = authority.clone();
+        wrong_purpose.evidence.purpose = ObservationPurpose::TargetInput;
+        assert!(
+            NativeProbeRequest::build(
+                "row-revisit-wrong-purpose".into(),
+                &SubmitContext {
+                    intent: &intent,
+                    authority: wrong_purpose,
+                },
+                &primitive,
+                1,
+                authority.evidence.observed_ms,
+                intent.session_epoch,
+            )
+            .is_err()
+        );
+
+        let mut missing_attempt = intent.clone();
+        missing_attempt.attempt_id = None;
+        assert!(
+            NativeProbeRequest::build(
+                "row-revisit-missing-attempt".into(),
+                &SubmitContext {
+                    intent: &missing_attempt,
+                    authority: authority.clone(),
+                },
+                &primitive,
+                1,
+                authority.evidence.observed_ms,
+                intent.session_epoch,
+            )
+            .is_err()
+        );
+
+        let mut empty_attempt = intent.clone();
+        empty_attempt.attempt_id = Some(String::new());
+        assert!(
+            NativeProbeRequest::build(
+                "row-revisit-empty-attempt".into(),
+                &SubmitContext {
+                    intent: &empty_attempt,
+                    authority: authority.clone(),
+                },
+                &primitive,
+                1,
+                authority.evidence.observed_ms,
+                intent.session_epoch,
+            )
+            .is_err()
+        );
+
+        let mut stale = authority.clone();
+        stale.evidence.observed_ms += 1;
+        assert!(
+            NativeProbeRequest::build(
+                "row-revisit-stale-read".into(),
+                &SubmitContext {
+                    intent: &intent,
+                    authority: stale,
+                },
+                &primitive,
+                1,
+                authority.evidence.observed_ms + 1,
+                intent.session_epoch,
+            )
+            .is_err()
+        );
+
+        let proof = intent.binding_proof.as_ref().unwrap();
+        let configured_target = (proof.fingerprint.app_pid, proof.fingerprint.app.clone());
+        let configured_window = proof.fingerprint.window_id.as_str();
+        assert!(
+            crate::backend::native::row_revisit_navigation_matches_configured_target(
+                proof,
+                &configured_target,
+                configured_window,
+            )
+        );
+        assert!(
+            !crate::backend::native::row_revisit_navigation_matches_configured_target(
+                proof,
+                &configured_target,
+                "window-foreign",
+            )
+        );
+        assert!(
+            !crate::backend::native::row_revisit_navigation_matches_configured_target(
+                proof,
+                &(configured_target.0 + 1, configured_target.1.clone()),
+                configured_window,
+            )
+        );
+
+        let mut wrong_purpose_wire = request.clone();
+        wrong_purpose_wire.purpose = None;
+        assert!(serde_json::to_vec(&wrong_purpose_wire).is_err());
+        let mut wrong_dependency = request.clone();
+        wrong_dependency.dependencies.insert("menu".into(), 1);
+        assert!(serde_json::to_vec(&wrong_dependency).is_err());
+        let mut changed_digest = request.clone();
+        changed_digest.binding_digest.push('0');
+        assert!(serde_json::to_vec(&changed_digest).is_err());
+        let mut changed_current = request;
+        changed_current.current_proof.continuity.source_sequence += 1;
+        assert!(serde_json::to_vec(&changed_current).is_err());
+    }
+
+    #[test]
+    fn modal_parent_activation_compacts_one_exact_parent_proof_and_rejects_bad_scope() {
+        let (intent, authority, primitive) = modal_parent_activation_fixture();
+        let request = NativeProbeRequest::build(
+            "modal-parent-activation-request".into(),
+            &SubmitContext {
+                intent: &intent,
+                authority: authority.clone(),
+            },
+            &primitive,
+            1,
+            authority.evidence.observed_ms,
+            intent.session_epoch,
+        )
+        .unwrap();
+        assert!(request.modal_parent_activation_shape_valid());
+        assert_eq!(request.action, "activate_window");
+        assert_eq!((request.x, request.y), (410.0, 320.0));
+        let wire = serde_json::to_value(&request).unwrap();
+        assert!(
+            serde_json::to_vec(&request.context_witness).unwrap().len()
+                <= MAX_MODAL_PARENT_ACTIVATION_WITNESS_BYTES
+        );
+        assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_NATIVE_PROBE_REQUEST_BYTES);
+        assert!(wire.get("modal_parent_activation_proof").is_some());
+        assert!(wire.get("original_proof").is_none());
+        assert!(wire.get("current_proof").is_none());
+        assert!(wire.get("modal_proof").is_none());
+        assert_eq!(wire["purpose"], "window_activation");
+        assert_eq!(
+            wire["context_witness"]["scope"],
+            "modal_parent_activation_v1"
+        );
+        assert!(
+            wire["modal_parent_activation_proof"]
+                .get("modal_scope")
+                .is_none()
+        );
+        let mut wrong_purpose_wire = request.clone();
+        wrong_purpose_wire.purpose = Some(ObservationPurpose::TargetInput);
+        assert!(serde_json::to_vec(&wrong_purpose_wire).is_err());
+
+        let mut wrong_purpose = authority.clone();
+        wrong_purpose.evidence.purpose = ObservationPurpose::TargetInput;
+        assert!(
+            NativeProbeRequest::build(
+                "wrong-parent-activation-purpose".into(),
+                &SubmitContext {
+                    intent: &intent,
+                    authority: wrong_purpose,
+                },
+                &primitive,
+                1,
+                authority.evidence.observed_ms,
+                intent.session_epoch,
+            )
+            .is_err()
+        );
+
+        let mut missing_attempt = intent.clone();
+        missing_attempt.attempt_id = None;
+        assert!(
+            NativeProbeRequest::build(
+                "parent-activation-without-attempt".into(),
+                &SubmitContext {
+                    intent: &missing_attempt,
+                    authority: authority.clone(),
+                },
+                &primitive,
+                1,
+                authority.evidence.observed_ms,
+                intent.session_epoch,
+            )
+            .is_err()
+        );
+
+        let mut stale = authority.clone();
+        stale.evidence.observed_ms += 1;
+        assert!(
+            NativeProbeRequest::build(
+                "stale-parent-activation".into(),
+                &SubmitContext {
+                    intent: &intent,
+                    authority: stale,
+                },
+                &primitive,
+                1,
+                authority.evidence.observed_ms + 1,
+                intent.session_epoch,
+            )
+            .is_err()
+        );
+
+        let proof = intent.binding_proof.as_ref().unwrap();
+        assert!(
+            crate::backend::native::modal_parent_activation_matches_configured_target(
+                proof,
+                &(42, "com.lingxi.computer-user.mvp-fixture".into()),
+                "window-7",
+            )
+        );
+        assert!(
+            !crate::backend::native::modal_parent_activation_matches_configured_target(
+                proof,
+                &(42, "com.lingxi.computer-user.mvp-fixture".into()),
+                "window-foreign",
+            )
+        );
+
+        let mut digest_changed = intent.clone();
+        let proof = digest_changed.binding_proof.as_mut().unwrap();
+        proof.continuity.context_digest.push('0');
+        digest_changed.binding_fingerprint = Some(proof.fingerprint.digest());
+        assert!(
+            NativeProbeRequest::build(
+                "tampered-parent-activation-digest".into(),
+                &SubmitContext {
+                    intent: &digest_changed,
+                    authority: authority.clone(),
+                },
+                &primitive,
+                1,
+                authority.evidence.observed_ms,
+                intent.session_epoch,
+            )
+            .is_err()
+        );
+
+        let mut mismatched_current = authority;
+        let proof = mismatched_current.evidence.binding_proof.as_mut().unwrap();
+        proof.continuity.source_sequence += 1;
+        assert!(
+            NativeProbeRequest::build(
+                "changed-parent-activation-proof".into(),
+                &SubmitContext {
+                    intent: &intent,
+                    authority: mismatched_current,
+                },
+                &primitive,
+                1,
+                200,
+                intent.session_epoch,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2461,6 +5477,666 @@ mod tests {
         (intent, authority, primitive)
     }
 
+    fn list03_row_selection_fixture() -> (ActionIntent, SubmissionAuthority, Primitive) {
+        use interaction_contracts::desktop::binding::{
+            BindingProofScope, DeviceContextObject, DeviceContextPoint,
+            DeviceContextRowSelectorColumn, DeviceContextTableColumn, DeviceContextTarget,
+            DeviceContextVisibleRow, DeviceContextWitness,
+        };
+        use interaction_contracts::desktop::ids::{BindingRef, ObjectRef, RequestId};
+        use interaction_contracts::desktop::source::{AxEnabledObservation, Rect, UiValue};
+
+        let (mut intent, mut authority, primitive) = row_selection_fixture();
+        let source_sequence = authority.evidence.source_sequence;
+        let proof = intent.binding_proof.as_mut().unwrap();
+        let app = "com.lingxi.computer-user.mvp-fixture";
+        let window_id = "window-7";
+        let window_frame = Rect {
+            x: 286.0,
+            y: 92.0,
+            width: 940.0,
+            height: 728.0,
+        };
+        let outer_scroll_frame = Rect {
+            x: 304.0,
+            y: 165.0,
+            width: 904.0,
+            height: 637.0,
+        };
+        let viewport_frame = Rect {
+            x: 322.0,
+            y: 259.0,
+            width: 670.0,
+            height: 500.0,
+        };
+        let table_frame = Rect {
+            x: 322.0,
+            y: 287.0,
+            width: 655.0,
+            height: 472.0,
+        };
+        let target_ax_index: u32 = 101;
+        let target_row_offset = target_ax_index - 92;
+        let row_frame = Rect {
+            x: 323.0,
+            y: 288.0 + f64::from(target_row_offset) * 22.0,
+            width: 653.0,
+            height: 22.0,
+        };
+        let window_title = "interaction fixture";
+        let row_label = format!("Archived item {target_ax_index}");
+
+        proof.binding = BindingRef::new("archive-row").unwrap();
+        proof.instance = ObjectRef::new("archive-row-101").unwrap();
+        proof.snapshot_id = RequestId::new("list03-source-read").unwrap();
+        proof.display_frame = row_frame;
+        proof.fingerprint.app = app.into();
+        proof.fingerprint.app_pid = 42;
+        proof.fingerprint.window_id = window_id.into();
+        proof.fingerprint.ancestor_roles = vec![
+            "AXWindow".into(),
+            "AXScrollArea".into(),
+            "AXScrollArea".into(),
+            "AXTable".into(),
+        ];
+        proof.fingerprint.role = "AXRow".into();
+        proof.fingerprint.label.clear();
+        proof.fingerprint.sibling_index = target_ax_index;
+        proof.fingerprint.frame = [323, row_frame.y.round() as i64, 653, 22];
+        proof.fingerprint.scroll_container = None;
+        proof.continuity.kind = ObjectIdentityContinuity::ReadScoped;
+        proof.continuity.source_sequence = source_sequence;
+        proof.continuity.context_digest = format!("bc1:{source_sequence:064x}");
+        proof.continuity.scope = BindingProofScope::TableViewport {
+            table_instance_ref: ObjectRef::new("list03-table").unwrap(),
+            scroll_container_instance_ref: ObjectRef::new("list03-archive-scroll").unwrap(),
+            viewport_frame,
+            visible_rows_complete: true,
+            columns_complete: true,
+        };
+        proof.menu_scope = None;
+        proof.focus_scope = None;
+        proof.device_context = DeviceContextWitness::TableViewportV1 {
+            table_ax_enabled: AxEnabledObservation::Enabled,
+            target_ax_enabled: AxEnabledObservation::AttributeUnsupported,
+            app: Box::new(interaction_contracts::desktop::binding::DeviceContextApp {
+                bundle_id: app.into(),
+                pid: 42,
+            }),
+            window: Box::new(
+                interaction_contracts::desktop::binding::DeviceContextWindow {
+                    window_id: window_id.into(),
+                    title: Some(window_title.into()),
+                    frame: window_frame,
+                    kind: interaction_contracts::desktop::source::LayerKind::Window,
+                    modal: false,
+                    owner_bundle_id: app.into(),
+                },
+            ),
+            table: DeviceContextObject {
+                role: "AXTable".into(),
+                subrole: None,
+                label: "Archive".into(),
+                frame: table_frame,
+            },
+            target: Box::new(DeviceContextTarget {
+                object: DeviceContextObject {
+                    role: "AXRow".into(),
+                    subrole: None,
+                    label: String::new(),
+                    frame: row_frame,
+                },
+                group: None,
+                scroll: None,
+            }),
+            scroll_path: vec![
+                DeviceContextObject {
+                    role: "AXScrollArea".into(),
+                    subrole: None,
+                    label: "Preferences content".into(),
+                    frame: outer_scroll_frame,
+                },
+                DeviceContextObject {
+                    role: "AXScrollArea".into(),
+                    subrole: None,
+                    label: "Archive".into(),
+                    frame: viewport_frame,
+                },
+            ],
+            viewport_frame,
+            ordered_columns: vec![DeviceContextTableColumn {
+                ax_index: 0,
+                header: "Archive item".into(),
+                frame: Rect {
+                    x: 323.0,
+                    y: 288.0,
+                    width: 653.0,
+                    height: 470.0,
+                },
+            }],
+            selector_columns: vec![DeviceContextRowSelectorColumn {
+                ax_index: 0,
+                header: "Archive item".into(),
+                expected_value: UiValue::Text(row_label.clone()),
+            }],
+            visible_rows: (92..112)
+                .map(|ax_index| DeviceContextVisibleRow {
+                    ax_index,
+                    frame: Rect {
+                        x: 323.0,
+                        y: 288.0 + f64::from(ax_index - 92) * 22.0,
+                        width: 653.0,
+                        height: 22.0,
+                    },
+                    selector_values: vec![UiValue::Text(format!("Archived item {ax_index}"))],
+                })
+                .collect(),
+            target_row_ax_index: target_ax_index,
+            target_selected: false,
+            target_ax_selected_settable: true,
+            hit_point: DeviceContextPoint {
+                x: 330.0,
+                y: row_frame.y + 4.0,
+            },
+        };
+        let source_proof = proof.clone();
+        intent.binding_fingerprint = Some(source_proof.fingerprint.digest());
+        intent.target_ref = "archive-row".into();
+        authority.evidence.binding_proof = Some(source_proof);
+        authority.evidence.target_ref = intent.target_ref.clone();
+        (intent, authority, primitive)
+    }
+
+    fn row_viewport_scroll_fixture() -> (ActionIntent, SubmissionAuthority, Primitive) {
+        use interaction_contracts::desktop::binding::{
+            BindingProof, derive_row_viewport_scroll_binding_evidence, instance_fingerprint,
+        };
+        use interaction_contracts::desktop::device::ObservationPurpose;
+        use interaction_contracts::desktop::source::{
+            AppIdentity, GlobalFocusObservation, ObservationFact, StructureSnapshot,
+        };
+        use interaction_contracts::desktop::task::{
+            ExpectedValue, RowColumnConditionSpec, RowTargetSpec,
+        };
+
+        let (mut intent, mut authority, _) = fixture();
+        let mut snapshot: StructureSnapshot = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/desktop-v1/native-binding/scoped-window-synthetic.json"
+        )))
+        .unwrap();
+        let source_sequence = authority.evidence.source_sequence;
+        let observed_ms = authority.evidence.observed_ms;
+        snapshot.snapshot_id = interaction_contracts::desktop::ids::RequestId::new(format!(
+            "archive-scroll-read-{source_sequence}"
+        ))
+        .unwrap();
+        snapshot.session_epoch = intent.session_epoch;
+        snapshot.surface = intent.surface.clone();
+        snapshot.clock_domain = authority.evidence.clock_domain.clone();
+        snapshot.source_sequence = source_sequence;
+        snapshot.observed_ms = observed_ms;
+        let window_id = snapshot
+            .window_context
+            .as_ref()
+            .unwrap()
+            .origin_window_id
+            .clone();
+        let app = AppIdentity {
+            bundle_id: snapshot.app.bundle_id.clone(),
+            name: snapshot.app.name.clone(),
+            pid: snapshot.app.pid,
+        };
+        snapshot.global_focus = GlobalFocusObservation {
+            app: ObservationFact::Known { value: app },
+            window_id: ObservationFact::Known { value: window_id },
+        };
+        let window_context = snapshot.window_context.as_mut().unwrap();
+        window_context.session_epoch = intent.session_epoch;
+        window_context.verified_source_sequence = source_sequence;
+        window_context.verified_observed_ms = observed_ms;
+
+        let row_target = RowTargetSpec {
+            table_scope: snapshot
+                .table_scope_search
+                .as_ref()
+                .unwrap()
+                .requested_scope
+                .clone(),
+            conditions: vec![RowColumnConditionSpec {
+                column_name: "归档项目".into(),
+                value: ExpectedValue::Text {
+                    value: "已归档项目 101".into(),
+                },
+            }],
+        };
+        let scroll_ref = snapshot
+            .table_scope_search
+            .as_ref()
+            .unwrap()
+            .unique_candidate()
+            .unwrap()
+            .scroll_container_instance_ref
+            .clone();
+        let scroll = snapshot
+            .objects
+            .iter()
+            .find(|object| object.instance_ref == scroll_ref)
+            .unwrap();
+        let evidence = derive_row_viewport_scroll_binding_evidence(
+            &snapshot,
+            &row_target,
+            &scroll_ref,
+            observed_ms,
+            5_000,
+        )
+        .unwrap();
+        let proof = BindingProof {
+            binding: interaction_contracts::desktop::ids::BindingRef::new("scroll-archive-zh")
+                .unwrap(),
+            instance: scroll_ref,
+            snapshot_id: snapshot.snapshot_id.clone(),
+            environment_revision: 1,
+            layer_revision: 1,
+            fingerprint: instance_fingerprint(&snapshot, scroll),
+            display_frame: scroll.frame,
+            continuity: evidence.continuity,
+            device_context: evidence.device_context,
+            menu_scope: None,
+            focus_scope: None,
+            row_popup_scope: None,
+            modal_scope: None,
+        };
+
+        intent.attempt_id = Some("archive-scroll-attempt".into());
+        intent.task_id = "root".into();
+        intent.task_revision = 1;
+        intent.root_epoch = 1;
+        intent.session_epoch = snapshot.session_epoch;
+        intent.surface = snapshot.surface.clone();
+        intent.execution_domain = ExecutionDomain::ForegroundNative;
+        intent.target_ref = proof.binding.as_str().to_owned();
+        intent.evidence_id = "archive-scroll-observation".into();
+        intent.latest_start_ms = observed_ms;
+        intent.duration_ms = 100;
+        intent.dependencies = ["focus", "layer", "binding", "authorization", "geometry"]
+            .into_iter()
+            .map(|name| (name.to_string(), 1))
+            .collect();
+        intent.binding_fingerprint = Some(proof.fingerprint.digest());
+        intent.binding_proof = Some(proof.clone());
+        let primitive = Primitive::Scroll { dx: 0, dy: -120 };
+        intent.steps = vec![interaction_contracts::desktop::device::ScheduledPrimitive {
+            offset_ms: 0,
+            primitive: primitive.clone(),
+        }];
+        authority.evidence.observation_id = intent.evidence_id.clone();
+        authority.evidence.session_epoch = intent.session_epoch;
+        authority.evidence.surface = intent.surface.clone();
+        authority.evidence.target_ref = intent.target_ref.clone();
+        authority.evidence.source_sequence = source_sequence;
+        authority.evidence.observed_ms = observed_ms;
+        authority.evidence.valid_until_ms = observed_ms + 1_000;
+        authority.evidence.execution_domain = ExecutionDomain::ForegroundNative;
+        authority.evidence.dependencies = intent.dependencies.clone();
+        authority.evidence.purpose = ObservationPurpose::RowViewportScroll;
+        authority.evidence.binding_proof = Some(proof);
+        authority.valid_until_ms = observed_ms + 100;
+        authority.command_end_ms = observed_ms + 100;
+        (intent, authority, primitive)
+    }
+
+    fn row_viewport_scroll_prepare_fixture() -> (ActionIntent, SubmissionAuthority, Primitive) {
+        let (mut intent, mut authority, _) = row_viewport_scroll_fixture();
+        let proof = intent.binding_proof.as_ref().unwrap();
+        let (x, y) = proof.row_viewport_scroll_prepare_point().unwrap();
+        intent.intent_id = "archive-scroll-prepare-intent".into();
+        intent.evidence_id = "archive-scroll-prepare-observation".into();
+        let primitive = Primitive::PointerPosition { x, y };
+        intent.steps[0].primitive = primitive.clone();
+        authority.evidence.observation_id = intent.evidence_id.clone();
+        authority.evidence.purpose = ObservationPurpose::RowViewportScrollPrepare;
+        (intent, authority, primitive)
+    }
+
+    #[test]
+    fn row_viewport_scroll_emits_only_a_bound_downward_wheel_at_the_viewport_center() {
+        for dy in [-120, -1] {
+            let (mut intent, authority, _) = row_viewport_scroll_fixture();
+            let primitive = Primitive::Scroll { dx: 0, dy };
+            intent.steps[0].primitive = primitive.clone();
+            let request = NativeProbeRequest::build(
+                format!("archive-scroll-{dy}"),
+                &SubmitContext {
+                    intent: &intent,
+                    authority,
+                },
+                &primitive,
+                0,
+                100,
+                7,
+            )
+            .unwrap();
+            let witness_bytes = serde_json::to_vec(&request.context_witness).unwrap();
+            assert!(witness_bytes.len() > MAX_DEVICE_CONTEXT_WITNESS_BYTES);
+            assert!(witness_bytes.len() <= MAX_TABLE_VIEWPORT_SCROLL_WITNESS_BYTES);
+            let request_bytes = serde_json::to_vec(&request).unwrap();
+            assert!(request_bytes.len() <= MAX_NATIVE_PROBE_REQUEST_BYTES);
+            let guard_record = serde_json::to_vec(&serde_json::json!({
+                "protocol_version": 1,
+                "session_epoch": request.surface.epoch,
+                "command": "atomic_submit",
+                "probe": &request,
+            }))
+            .unwrap();
+            assert!(guard_record.len() < 8192);
+            let DeviceContextWitness::TableViewportScrollV1 { viewport_frame, .. } =
+                &request.context_witness
+            else {
+                panic!("row scroll must retain its typed table viewport witness");
+            };
+            let (center_x, center_y) = viewport_frame.center();
+            assert_eq!(request.action, "scroll");
+            assert_eq!(request.purpose, Some(ObservationPurpose::RowViewportScroll));
+            assert_eq!((request.x, request.y), (center_x.round(), center_y.round()));
+            assert_eq!(
+                request.scroll.as_ref().map(|scroll| (scroll.dx, scroll.dy)),
+                Some((0, dy))
+            );
+            assert!(request.matches_row_viewport_scroll_lane());
+
+            let response: NativeSubmitResponse = serde_json::from_value(serde_json::json!({
+                "protocol_version": 1,
+                "kind": "atomic_submit",
+                "session_epoch": 7,
+                "request_id": request.request_id.clone(),
+                "outcome": "applied",
+                "reason": "ok",
+                "submitted": true,
+                "committed_ms": request.started_ms,
+                "returned_ms": request.started_ms + 1,
+                "binding_digest": request.binding_digest.clone(),
+            }))
+            .unwrap();
+            assert!(response.valid_for(&request, 7));
+        }
+    }
+
+    #[test]
+    fn row_viewport_scroll_prepare_is_only_the_exact_center_position_action() {
+        let (intent, authority, primitive) = row_viewport_scroll_prepare_fixture();
+        let request = NativeProbeRequest::build(
+            "archive-scroll-prepare".into(),
+            &SubmitContext {
+                intent: &intent,
+                authority,
+            },
+            &primitive,
+            0,
+            100,
+            7,
+        )
+        .unwrap();
+        let witness_bytes = serde_json::to_vec(&request.context_witness).unwrap();
+        assert!(witness_bytes.len() > MAX_DEVICE_CONTEXT_WITNESS_BYTES);
+        assert!(witness_bytes.len() <= MAX_ROW_SELECTION_WITNESS_BYTES);
+        let request_bytes = serde_json::to_vec(&request).unwrap();
+        assert!(request_bytes.len() <= MAX_NATIVE_PROBE_REQUEST_BYTES);
+        let guard_record = serde_json::to_vec(&serde_json::json!({
+            "protocol_version": 1,
+            "session_epoch": request.surface.epoch,
+            "command": "atomic_submit",
+            "probe": &request,
+        }))
+        .unwrap();
+        assert!(guard_record.len() < 8192);
+
+        assert_eq!(request.action, "row_viewport_scroll_prepare");
+        assert_eq!(
+            request.purpose,
+            Some(ObservationPurpose::RowViewportScrollPrepare)
+        );
+        let expected = request
+            .original_proof
+            .row_viewport_scroll_prepare_point()
+            .unwrap();
+        assert_eq!(
+            (request.x, request.y),
+            (f64::from(expected.0), f64::from(expected.1))
+        );
+        assert!(request.scroll.is_none());
+        assert!(request.matches_row_viewport_scroll_prepare_lane());
+
+        let response: NativeSubmitResponse = serde_json::from_value(serde_json::json!({
+            "protocol_version": 1,
+            "kind": "atomic_submit",
+            "session_epoch": 7,
+            "request_id": request.request_id.clone(),
+            "outcome": "applied",
+            "reason": "ok",
+            "submitted": true,
+            "committed_ms": request.started_ms,
+            "returned_ms": request.started_ms + 1,
+            "binding_digest": request.binding_digest.clone(),
+        }))
+        .unwrap();
+        assert!(response.valid_for(&request, 7));
+
+        let mut downgraded = request;
+        downgraded.action = "pointer_move";
+        assert!(!downgraded.matches_row_viewport_scroll_prepare_lane());
+        assert!(!response.valid_for(&downgraded, 7));
+
+        let (mut wrong_point_intent, wrong_point_authority, _) =
+            row_viewport_scroll_prepare_fixture();
+        let Primitive::PointerPosition { x, .. } = &mut wrong_point_intent.steps[0].primitive
+        else {
+            unreachable!();
+        };
+        *x += 1;
+        let wrong_point = wrong_point_intent.steps[0].primitive.clone();
+        assert!(
+            NativeProbeRequest::build(
+                "wrong-prepare-point".into(),
+                &SubmitContext {
+                    intent: &wrong_point_intent,
+                    authority: wrong_point_authority,
+                },
+                &wrong_point,
+                0,
+                100,
+                7,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn row_viewport_scroll_rejects_other_directions_oversize_and_non_scroll_steps() {
+        for (dx, dy) in [(0, 0), (1, -1), (0, 1), (0, -121), (1, -120)] {
+            let (mut intent, authority, _) = row_viewport_scroll_fixture();
+            let primitive = Primitive::Scroll { dx, dy };
+            intent.steps[0].primitive = primitive.clone();
+            assert!(
+                NativeProbeRequest::build(
+                    "bad-wheel".into(),
+                    &SubmitContext {
+                        intent: &intent,
+                        authority,
+                    },
+                    &primitive,
+                    0,
+                    100,
+                    7,
+                )
+                .is_err(),
+                "accepted {dx}/{dy}"
+            );
+        }
+
+        let (mut intent, authority, _) = row_viewport_scroll_fixture();
+        let second_step = intent.steps[0].clone();
+        intent.steps.push(second_step);
+        assert!(
+            NativeProbeRequest::build(
+                "two-wheel-steps".into(),
+                &SubmitContext {
+                    intent: &intent,
+                    authority,
+                },
+                &intent.steps[0].primitive,
+                0,
+                100,
+                7,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn row_viewport_scroll_rejects_missing_attempt_wrong_purpose_and_stale_or_changed_scope() {
+        let (mut intent, authority, primitive) = row_viewport_scroll_fixture();
+        intent.attempt_id = None;
+        assert!(
+            NativeProbeRequest::build(
+                "missing-attempt".into(),
+                &SubmitContext {
+                    intent: &intent,
+                    authority,
+                },
+                &primitive,
+                0,
+                100,
+                7,
+            )
+            .is_err()
+        );
+
+        let (intent, mut authority, primitive) = row_viewport_scroll_fixture();
+        authority.evidence.purpose = ObservationPurpose::TargetInput;
+        assert!(
+            NativeProbeRequest::build(
+                "wrong-purpose".into(),
+                &SubmitContext {
+                    intent: &intent,
+                    authority,
+                },
+                &primitive,
+                0,
+                100,
+                7,
+            )
+            .is_err()
+        );
+
+        let (intent, mut authority, primitive) = row_viewport_scroll_fixture();
+        authority.evidence.source_sequence += 1;
+        assert!(
+            NativeProbeRequest::build(
+                "stale-source".into(),
+                &SubmitContext {
+                    intent: &intent,
+                    authority,
+                },
+                &primitive,
+                0,
+                100,
+                7,
+            )
+            .is_err()
+        );
+
+        let (intent, mut authority, primitive) = row_viewport_scroll_fixture();
+        let current = authority.evidence.binding_proof.as_mut().unwrap();
+        current.fingerprint.app_pid += 1;
+        assert!(
+            NativeProbeRequest::build(
+                "changed-process".into(),
+                &SubmitContext {
+                    intent: &intent,
+                    authority,
+                },
+                &primitive,
+                0,
+                100,
+                7,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn row_viewport_scroll_rejects_a_changed_witness_and_cannot_be_downgraded() {
+        let (intent, mut authority, primitive) = row_viewport_scroll_fixture();
+        let current = authority.evidence.binding_proof.as_mut().unwrap();
+        let DeviceContextWitness::TableViewportScrollV1 { visible_rows, .. } =
+            &mut current.device_context
+        else {
+            panic!("fixture must use the dedicated witness");
+        };
+        visible_rows[0].selector_values[0] =
+            interaction_contracts::desktop::source::UiValue::Text("已归档项目 101".into());
+        assert!(
+            NativeProbeRequest::build(
+                "visible-target".into(),
+                &SubmitContext {
+                    intent: &intent,
+                    authority,
+                },
+                &primitive,
+                0,
+                100,
+                7,
+            )
+            .is_err()
+        );
+
+        let (intent, authority, primitive) = row_viewport_scroll_fixture();
+        let mut request = NativeProbeRequest::build(
+            "row-scroll-response".into(),
+            &SubmitContext {
+                intent: &intent,
+                authority,
+            },
+            &primitive,
+            0,
+            100,
+            7,
+        )
+        .unwrap();
+        request.purpose = None;
+        let response: NativeSubmitResponse = serde_json::from_value(serde_json::json!({
+            "protocol_version": 1,
+            "kind": "atomic_submit",
+            "session_epoch": 7,
+            "request_id": request.request_id.clone(),
+            "outcome": "applied",
+            "reason": "ok",
+            "submitted": true,
+            "committed_ms": request.started_ms,
+            "returned_ms": request.started_ms + 1,
+            "binding_digest": request.binding_digest.clone(),
+        }))
+        .unwrap();
+        assert!(!response.valid_for(&request, 7));
+
+        let (intent, authority, primitive) = row_viewport_scroll_fixture();
+        let mut request = NativeProbeRequest::build(
+            "row-scroll-correlation".into(),
+            &SubmitContext {
+                intent: &intent,
+                authority,
+            },
+            &primitive,
+            0,
+            100,
+            7,
+        )
+        .unwrap();
+        request.intent_evidence_id.push_str("-alias");
+        assert!(!request.matches_row_viewport_scroll_lane());
+    }
+
     #[test]
     fn row_selection_emits_only_its_proof_bound_point_and_ax_set_selected_true() {
         let (intent, authority, primitive) = row_selection_fixture();
@@ -2506,11 +6182,90 @@ mod tests {
     }
 
     #[test]
+    fn list03_archive_census_uses_one_proof_and_fits_the_full_atomic_submit_record() {
+        use interaction_contracts::desktop::device::ObservationPurpose;
+
+        let (intent, authority, primitive) = list03_row_selection_fixture();
+        let request = NativeProbeRequest::build(
+            "list03-row-select".into(),
+            &SubmitContext {
+                intent: &intent,
+                authority,
+            },
+            &primitive,
+            3,
+            100,
+            7,
+        )
+        .unwrap();
+        assert_eq!(request.action, "ax_set_selected_true");
+        assert_eq!(request.purpose, Some(ObservationPurpose::RowSelection));
+
+        let witness_bytes = serde_json::to_vec(&request.context_witness).unwrap();
+        assert!(witness_bytes.len() > MAX_DEVICE_CONTEXT_WITNESS_BYTES);
+        assert!(witness_bytes.len() <= MAX_ROW_SELECTION_WITNESS_BYTES);
+        let request_bytes = serde_json::to_vec(&request).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&request_bytes).unwrap();
+        assert!(wire.get("row_selection_proof").is_some());
+        assert!(wire.get("original_proof").is_none());
+        assert!(wire.get("current_proof").is_none());
+        assert!(wire.get("row_popup_proof").is_none());
+        assert_eq!(wire["row_selection_proof"]["binding"], "archive-row");
+        assert_eq!(
+            wire["context_witness"],
+            serde_json::to_value(&request.context_witness).unwrap()
+        );
+        assert_eq!(
+            wire["context_witness"]["visible_rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            20,
+            "LIST-03 carries the complete visible Archive viewport census"
+        );
+        assert_eq!(
+            wire["context_witness"]["selector_columns"][0]["expected_value"]["value"],
+            "Archived item 101"
+        );
+
+        let atomic_submit =
+            crate::guard::bounded_native_probe_command(&request, 7, "atomic_submit")
+                .expect("the complete compact LIST-03 command must fit the native record");
+        let mut ndjson_line = serde_json::to_vec(&atomic_submit).unwrap();
+        ndjson_line.push(b'\n');
+        println!(
+            "LIST-03 selection: witness={} bytes, probe={} bytes, atomic_submit NDJSON={} bytes including newline",
+            witness_bytes.len(),
+            request_bytes.len(),
+            ndjson_line.len()
+        );
+        println!(
+            "LIST-03 compact atomic_submit fixture: {}",
+            String::from_utf8_lossy(&ndjson_line[..ndjson_line.len() - 1])
+        );
+        assert!(
+            ndjson_line.len() as u64 <= crate::guard::RECORD_LIMIT,
+            "full LIST-01 atomic_submit line is {} bytes including newline",
+            ndjson_line.len()
+        );
+
+        let mut changed = request.clone();
+        changed.current_proof.environment_revision += 1;
+        assert!(serde_json::to_vec(&changed).is_err());
+
+        let mut wrong_purpose = request;
+        wrong_purpose.purpose = Some(ObservationPurpose::TargetInput);
+        assert!(serde_json::to_vec(&wrong_purpose).is_err());
+    }
+
+    #[test]
     fn row_trace_requires_the_real_row_submit_and_single_recorded_ax_call() {
         use crate::guard::submission::{
             NativeRowTrace, NativeRowTraceClockDomain, NativeRowTracePrimitive,
             NativeSubmitResponse,
         };
+        use interaction_contracts::desktop::binding::BindingProofScope;
+        use interaction_contracts::desktop::device::ObservationPurpose;
 
         let (intent, authority, primitive) = row_selection_fixture();
         let request = NativeProbeRequest::build(
@@ -2541,13 +6296,74 @@ mod tests {
             outcome: "applied".into(),
             reason: "atomic input call returned; effect unverified".into(),
             submitted: true,
-            committed_ms: Some(110),
-            returned_ms: Some(210),
+            committed_ms: Some(request.started_ms),
+            returned_ms: Some(request.command_end_ms),
             binding_digest: Some(request.binding_digest.clone()),
             row_trace: Some(trace.clone()),
             ax_trace: None,
             background_ax_trace: None,
         };
+        assert_eq!(request.purpose, Some(ObservationPurpose::RowSelection));
+        assert_eq!(request.action, "ax_set_selected_true");
+        assert!(
+            serde_json::to_vec(&request).is_ok(),
+            "frozen compact row request should serialize"
+        );
+        assert!(receipt.valid_for(&request, 7));
+
+        let mut purpose_downgrade = request.clone();
+        purpose_downgrade.purpose = Some(ObservationPurpose::TargetInput);
+        assert!(serde_json::to_vec(&purpose_downgrade).is_err());
+        assert!(!receipt.valid_for(&purpose_downgrade, 7));
+
+        let mut missing_purpose = request.clone();
+        missing_purpose.purpose = None;
+        assert!(serde_json::to_vec(&missing_purpose).is_err());
+        assert!(!receipt.valid_for(&missing_purpose, 7));
+
+        let mut extra_lane_field = request.clone();
+        extra_lane_field.coordinate_space = Some(CoordinateSpace::DisplayPoints);
+        assert!(serde_json::to_vec(&extra_lane_field).is_err());
+        assert!(!receipt.valid_for(&extra_lane_field, 7));
+
+        let mut wrong_scope = request.clone();
+        wrong_scope.original_proof.continuity.scope = BindingProofScope::WholeStructure;
+        wrong_scope.current_proof.continuity.scope = BindingProofScope::WholeStructure;
+        assert!(serde_json::to_vec(&wrong_scope).is_err());
+        assert!(!receipt.valid_for(&wrong_scope, 7));
+
+        let (generic_intent, generic_authority, generic_primitive) = fixture();
+        let generic_request = NativeProbeRequest::build(
+            "row-trace-wrong-witness".into(),
+            &SubmitContext {
+                intent: &generic_intent,
+                authority: generic_authority,
+            },
+            &generic_primitive,
+            3,
+            100,
+            7,
+        )
+        .unwrap();
+        let mut wrong_witness = request.clone();
+        wrong_witness.context_witness = generic_request.context_witness;
+        assert!(serde_json::to_vec(&wrong_witness).is_err());
+        assert!(!receipt.valid_for(&wrong_witness, 7));
+
+        assert!(request.started_ms > 0);
+        let valid_returned_ms = receipt.returned_ms;
+        receipt.committed_ms = Some(request.started_ms - 1);
+        assert!(
+            !receipt.valid_for(&request, 7),
+            "commit before request start must remain invalid"
+        );
+        receipt.committed_ms = Some(request.started_ms);
+        receipt.returned_ms = Some(request.valid_until_ms.saturating_add(501));
+        assert!(
+            !receipt.valid_for(&request, 7),
+            "late receipt must remain invalid"
+        );
+        receipt.returned_ms = valid_returned_ms;
         assert!(receipt.valid_for(&request, 7));
 
         // AX success can still be unknown to the Core clock; the native trace
@@ -2594,8 +6410,8 @@ mod tests {
         receipt.request_id = non_row_request.request_id.clone();
         receipt.submitted = true;
         receipt.outcome = "applied".into();
-        receipt.committed_ms = Some(110);
-        receipt.returned_ms = Some(210);
+        receipt.committed_ms = Some(non_row_request.started_ms);
+        receipt.returned_ms = Some(non_row_request.command_end_ms);
         receipt.binding_digest = Some(non_row_request.binding_digest.clone());
         assert!(!receipt.valid_for(&non_row_request, 7));
         receipt.row_trace = None;

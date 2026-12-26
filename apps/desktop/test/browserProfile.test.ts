@@ -5,7 +5,10 @@ import { test } from 'node:test';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { fixtureBackgroundOptionSupervisorOptions } from '../src/main/browserProfile.js';
+import {
+  fixtureBackgroundOptionSupervisorOptions,
+  fixtureTextInputSupervisorOptions,
+} from '../src/main/browserProfile.js';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -24,6 +27,23 @@ test('the fixture profile resolves only fixed Chrome and local fixture paths', (
       chromeExecutable: '/Users/operator/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
       fixturePath: join(repoRoot, 'fixtures', 'headless', 'readonly-page.html'),
     },
+  });
+});
+
+test('the text-input profile shares the same fixed local fixture and Chrome executable', () => {
+  const runtime = {
+    isPackaged: false,
+    resourcesPath: '/app/resources',
+    moduleDirectory: join(repoRoot, 'apps/desktop/out/main'),
+    platform: 'darwin' as const,
+    homeDirectory: '/Users/operator',
+    exists: (path: string) => path === '/Users/operator/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  };
+  const checkbox = fixtureBackgroundOptionSupervisorOptions(runtime);
+  const textInput = fixtureTextInputSupervisorOptions(runtime);
+  assert.deepEqual(textInput, {
+    browserPageProfile: { kind: 'fixture_text_input' },
+    browserSource: checkbox.browserSource,
   });
 });
 

@@ -6,18 +6,26 @@
 //! checked against the frozen goal exactly like the first one.
 
 use interaction_contracts::desktop::ids::RootTaskId;
+use interaction_contracts::desktop::operator::OperatorCommand;
+use interaction_contracts::desktop::owned_file_scope::AllowedOwnedDocumentScope;
 use interaction_contracts::desktop::planning::{
     PlanBundle, PlannerOutput, PlanningContext, PlanningReason,
 };
-use interaction_contracts::desktop::task::{AllowedControlScope, FrozenTaskProfile};
+use interaction_contracts::desktop::task::{
+    AllowedControlScope, AllowedModalScope, AllowedRowEditScope, AllowedRowScope, ExpectedValue,
+    FrozenTaskProfile,
+};
 
-use super::{Engine, EngineError, Output, Step};
+use super::{Engine, EngineError, Output, Step, TaskAdmissionOutcome, TaskAdmissionResult};
 use crate::deliberation::accounting::PlanningRequestAttribution;
 use crate::deliberation::{Arrival, StaleReason};
 use crate::environment::pack::AppPack;
 use crate::reaction::skills::Skill;
-use crate::tasks::goal::resolve_allowed_scope_app;
-use crate::tasks::{CreateOutcome, DraftError, PlanInstallError, runtime::QueuedTask};
+use crate::tasks::goal::{
+    resolve_allowed_modal_scope_app, resolve_allowed_row_edit_scope_app,
+    resolve_allowed_row_scope_app, resolve_allowed_scope_app,
+};
+use crate::tasks::{CreateOutcome, DraftError, PlanInstallError, TaskError, runtime::QueuedTask};
 
 fn scoped_native_planning_note(
     scope: &AllowedControlScope,
@@ -109,7 +117,136 @@ fn scoped_native_planning_note(
     }
 }
 
+fn frozen_row_planning_note(
+    scope: &AllowedRowScope,
+    profile: &FrozenTaskProfile,
+    app: &str,
+) -> String {
+    let semantic = match profile.task_id.as_str() {
+        "LIST-01" => "saved-view-row",
+        "LIST-02" => "project-row",
+        "LIST-03" => "archive-row",
+        _ => "unsupported-frozen-row",
+    };
+    let target =
+        serde_json::to_string(&scope.target).expect("validated frozen row scope serializes");
+    if profile.task_id == "LIST-03" {
+        let localized = scope
+            .target
+            .table_scope
+            .column_headers
+            .first()
+            .is_some_and(|header| header == "归档项目");
+        let (container_semantic, container_label) = if localized {
+            ("scroll-archive-zh", "归档")
+        } else {
+            ("scroll-archive", "Archive")
+        };
+        return format!(
+            "Trusted Host profile selects the foreground native LIST-03 archive-row task for {app}. Preserve this exact row selector in GoalDraft.target.row: {target}. Use target.semantic_target=archive-row, target.label equal to the primary frozen text condition, target.role_hint=AXRow, target.group=null, desired=true, confirmation_scope=ui_revisit, and max_effect_class=navigation. Propose exactly four subgoals in this order and use these exact IDs: search, select, revisit, restore-view. Require the dependency chain search→select→revisit→restore-view. The search step is ui.scroll_to for archive-row with scroll.container exactly semantic {container_semantic}, label {container_label}, role AXScrollArea, direction down, pixels 120, and max_actions 16. Then use ui.select_row and ui.revisit for that same archive-row. The final restore-view step is another ui.scroll_to for the same archive-row with an exactly identical scroll spec, so the returned page can freshly bind a row after its viewport was reset. Do not add another action, row, container, or recovery branch, and do not change the frozen conditions. Each scroll is bounded separately to at most 16 wheel actions; if search does not observe the row within its registered bound, terminate with search_complete=false and do not claim that the row is absent. The Host rejects any GoalDraft or plan that changes this frozen selector or four-step chain."
+        );
+    }
+    format!(
+        "Trusted Host profile selects the foreground native {} row task for {app}. Preserve this exact row selector in GoalDraft.target.row: {target}. Use target.semantic_target={semantic}, target.label equal to the primary frozen text condition, target.role_hint=AXRow, target.group=null, desired=true, confirmation_scope=ui_revisit, and max_effect_class=navigation. Propose exactly one ui.select_row step followed by one dependent ui.revisit step for that same target. Do not scroll, select another row, add, remove, or change conditions, use pointer/AXPress fallback, or propose another action. The Host rejects any GoalDraft that changes the frozen selector.",
+        profile.task_id,
+    )
+}
+
+fn frozen_row_edit_planning_note(
+    scope: &AllowedRowEditScope,
+    profile: &FrozenTaskProfile,
+    app: &str,
+    packs: &[AppPack],
+) -> String {
+    let semantic = "record-row";
+    let Some(pack) = packs.iter().find(|pack| pack.bundle_id == app) else {
+        return "The Host-frozen LIST-04 row editor has no registered application pack; do not propose a row goal.".into();
+    };
+    let semantic_target = interaction_contracts::desktop::ids::SemanticTargetRef::new(semantic)
+        .expect("fixed LIST-04 semantic is valid");
+    let Some(operation) = pack.row_edit_operation(
+        &semantic_target,
+        &scope.target,
+        scope
+            .target
+            .conditions
+            .first()
+            .and_then(|condition| match &condition.value {
+                interaction_contracts::desktop::task::ExpectedValue::Text { value } => {
+                    Some(value.as_str())
+                }
+                _ => None,
+            })
+            .unwrap_or_default(),
+        &scope.editor,
+        &scope.desired,
+    ) else {
+        return "The Host-frozen LIST-04 row editor does not match its registered app pack; do not propose a row goal.".into();
+    };
+    let choices =
+        serde_json::to_string(&operation.choices).expect("trusted row editor choices serialize");
+    let scope_json =
+        serde_json::to_string(scope).expect("validated frozen row edit scope serializes");
+    format!(
+        "Trusted Host profile selects the foreground native LIST-04 row-edit task for {app} (seed {}). The exact immutable Main selector and editor boundary is {scope_json}; preserve it. Draft `target.semantic_target=record-row`, `target.label` equal to its one Record condition, `target.role_hint=AXRow`, `target.group=null`, `target.row` exactly equal to the frozen selector, `desired` as Text exactly `{}`, `confirmation_scope=ui_revisit`, and `max_effect_class=reversible_edit`. Propose exactly three steps in this order: `select-row` (`ui.select_row` for `record-row`), `choose-status` (`ui.select_by_label` for `{}` with `select.choice_label` exactly `{}`), then `revisit` (`ui.revisit` for `record-row`). Require dependencies select-row→choose-status→revisit. The registered popup is an AXPopUpButton in the same Preferences content as the Records table, not a child of an AXCell. Current Source must independently rebind the unique selected Record row, exact Status cell, and standalone popup before opening; after the menu opens, rebind the same public row selector and popup from a newer Source read and press only the exact desired menu item. Never use generic menu authority, AXSetValue, text entry, a stale Source object reference, or a page transition between selection and choice. The finite registered popup values are {choices}; the Host-frozen desired value must be one of those and exactly Reviewed/已审核. The Host rejects any goal or plan that changes this boundary or the three-step order.",
+        profile.seed, scope.desired, operation.editor_semantic, scope.desired,
+    )
+}
+
+fn frozen_modal_planning_note(
+    scope: &AllowedModalScope,
+    profile: &FrozenTaskProfile,
+    app: &str,
+    packs: &[AppPack],
+) -> String {
+    let Some(pack) = packs.iter().find(|pack| pack.bundle_id == app) else {
+        return "The Host-frozen MODAL scope has no registered application pack; do not propose a modal goal.".into();
+    };
+    let Some(operation) = pack.modal_operation_for_scope(scope, profile) else {
+        return "The Host-frozen MODAL scope does not match its registered operation; do not propose a modal goal.".into();
+    };
+    let scope_json = serde_json::to_string(scope).expect("validated MODAL scope serializes");
+    let desired = match scope {
+        AllowedModalScope::SetReminderCategory { desired, .. } => {
+            serde_json::to_string(desired).expect("frozen modal choice serializes")
+        }
+        AllowedModalScope::DismissNotice { .. } | AllowedModalScope::KeepPreferences { .. } => {
+            "true".into()
+        }
+    };
+    let max_effect = match operation.kind {
+        crate::environment::pack::ModalOperationKind::SetReminderCategory => "reversible_edit",
+        crate::environment::pack::ModalOperationKind::DismissNotice
+        | crate::environment::pack::ModalOperationKind::KeepPreferences => "navigation",
+    };
+    format!(
+        "Trusted Host profile selects the exact foreground native MODAL operation for {app}. Preserve this immutable scope exactly: {scope_json}. Draft `target.semantic_target={}`, `target.label` equal to the frozen control, `target.group` equal to the frozen modal label, `target.role_hint={}`, `target.row=null`, `desired` exactly {desired}, `confirmation_scope=modal_completion`, and `max_effect_class={max_effect}. Propose exactly one subgoal with id `handle-modal`, skill `ui.handle_modal`, and target `{}`; add no other subgoals, dependencies, or recovery branches. The typed handler derives the action exclusively from the frozen scope: a button is pressed once; a category popup uses ShowMenu, a fresh same-watch Source read, and only the exact desired menu item Press within the same attempt and deadline. It requires the exact current modal Source proof and does not fall back to generic window activation; if the required focused-window proof is absent, stop without input. Do not use generic menu/input skills, split category stages into separate attempts, change the background policy, or infer completion from control value. Unknown or cancelled input is never replayed.",
+        operation.control_semantic, operation.control_role, operation.control_semantic,
+    )
+}
+
+fn frozen_owned_document_planning_note(scope: &AllowedOwnedDocumentScope) -> String {
+    format!(
+        "Trusted Host profile selects the foreground native first-save task {} for {}. Draft `GoalDraft.app=com.apple.TextEdit`, `target.semantic_target=owned-textedit-document`, `target.label` exactly {}, `target.group=null`, `target.role_hint=AXTextArea`, and `target.row=null`. Set `desired` to the exact requested plain-text contents from the user objective, `confirmation_scope=ui_revisit`, and `max_effect_class=reversible_edit`. Propose exactly one subgoal with id `first-save`, skill `ui.owned_first_save`, target `owned-textedit-document`, and expects [`owned_first_save`]. Add no other subgoals, dependencies, recovery branches, scopes, or file paths. The Host verifies the desired UTF-8 bytes against its private startup pin before confirmation; the typed runtime performs the fixed five-stage Save As transaction and never routes through generic text input or Save.",
+        scope.task_id, scope.application.name, scope.file_name,
+    )
+}
+
 fn allowed_skills(engine: &Engine) -> Vec<String> {
+    if engine
+        .tasks
+        .active()
+        .is_some_and(|active| active.row.allowed_owned_document_scope.is_some())
+    {
+        return vec!["ui.owned_first_save".into()];
+    }
+    if engine
+        .tasks
+        .active()
+        .is_some_and(|active| active.row.allowed_modal_scope.is_some())
+    {
+        return vec!["ui.handle_modal".into()];
+    }
     Skill::IMPLEMENTED
         .into_iter()
         .filter(|skill| engine.cfg.allow_owned_document_save || *skill != "ui.save_document")
@@ -118,6 +255,262 @@ fn allowed_skills(engine: &Engine) -> Vec<String> {
 }
 
 impl Engine {
+    fn frozen_row_task_native_profile_available(&self) -> bool {
+        if self.cfg.browser_page_profile.is_some() {
+            return false;
+        }
+        self.device.manifest().is_some_and(|manifest| {
+            manifest.execution_domain
+                == interaction_contracts::desktop::domain::ExecutionDomain::ForegroundNative
+                && manifest.validate().is_ok()
+                && self.device.execution_domain_available()
+        })
+    }
+
+    /// Admit exactly one Host-correlated task request. Unlike `handle`, this
+    /// returns the root from TaskRuntime's direct Started outcome, so a stale
+    /// projection or a queued task cannot be mistaken for this request.
+    pub fn admit_task(&mut self, now_ms: u64, command: OperatorCommand) -> TaskAdmissionResult {
+        self.now_ms = self.now_ms.max(now_ms);
+        if self.faulted.is_some() || self.tasks.active().is_some() || self.tasks.queue_len() != 0 {
+            return TaskAdmissionResult {
+                outcome: TaskAdmissionOutcome::Rejected,
+                outputs: Vec::new(),
+            };
+        }
+
+        let queued = match command {
+            OperatorCommand::CreateTask { text } => QueuedTask {
+                text,
+                allowed_scope: None,
+                allowed_scope_app: None,
+                allowed_row_scope: None,
+                allowed_row_edit_scope: None,
+                allowed_modal_scope: None,
+                allowed_owned_document_scope: None,
+                frozen_profile: None,
+            },
+            OperatorCommand::CreateScopedTask {
+                objective,
+                allowed_scope,
+            } => {
+                let allowed_scope_app = match resolve_allowed_scope_app(
+                    &allowed_scope,
+                    &self.tasks.config().packs,
+                    self.cfg.browser_page_profile,
+                ) {
+                    Ok(app) => app,
+                    Err(_) => {
+                        return TaskAdmissionResult {
+                            outcome: TaskAdmissionOutcome::Rejected,
+                            outputs: Vec::new(),
+                        };
+                    }
+                };
+                QueuedTask {
+                    text: objective,
+                    allowed_scope: Some(allowed_scope),
+                    allowed_scope_app: Some(allowed_scope_app),
+                    allowed_row_scope: None,
+                    allowed_row_edit_scope: None,
+                    allowed_modal_scope: None,
+                    allowed_owned_document_scope: None,
+                    frozen_profile: None,
+                }
+            }
+            OperatorCommand::CreateFrozenTask {
+                objective,
+                allowed_scope,
+                profile,
+            } => {
+                let allowed_scope_app = match resolve_allowed_scope_app(
+                    &allowed_scope,
+                    &self.tasks.config().packs,
+                    self.cfg.browser_page_profile,
+                ) {
+                    Ok(app) => app,
+                    Err(_) => {
+                        return TaskAdmissionResult {
+                            outcome: TaskAdmissionOutcome::Rejected,
+                            outputs: Vec::new(),
+                        };
+                    }
+                };
+                QueuedTask {
+                    text: objective,
+                    allowed_scope: Some(allowed_scope),
+                    allowed_scope_app: Some(allowed_scope_app),
+                    allowed_row_scope: None,
+                    allowed_row_edit_scope: None,
+                    allowed_modal_scope: None,
+                    allowed_owned_document_scope: None,
+                    frozen_profile: Some(profile),
+                }
+            }
+            OperatorCommand::CreateFrozenRowTask {
+                objective,
+                allowed_row_scope,
+                profile,
+            } => {
+                if !self.frozen_row_task_native_profile_available()
+                    || resolve_allowed_row_scope_app(
+                        &allowed_row_scope,
+                        &profile,
+                        &self.tasks.config().packs,
+                    )
+                    .is_err()
+                {
+                    return TaskAdmissionResult {
+                        outcome: TaskAdmissionOutcome::Rejected,
+                        outputs: Vec::new(),
+                    };
+                }
+                QueuedTask {
+                    text: objective,
+                    allowed_scope: None,
+                    allowed_scope_app: None,
+                    allowed_row_scope: Some(allowed_row_scope),
+                    allowed_row_edit_scope: None,
+                    allowed_modal_scope: None,
+                    allowed_owned_document_scope: None,
+                    frozen_profile: Some(profile),
+                }
+            }
+            OperatorCommand::CreateFrozenRowEditTask {
+                objective,
+                allowed_row_edit_scope,
+                profile,
+            } => {
+                if !self.frozen_row_task_native_profile_available()
+                    || resolve_allowed_row_edit_scope_app(
+                        &allowed_row_edit_scope,
+                        &profile,
+                        &self.tasks.config().packs,
+                    )
+                    .is_err()
+                {
+                    return TaskAdmissionResult {
+                        outcome: TaskAdmissionOutcome::Rejected,
+                        outputs: Vec::new(),
+                    };
+                }
+                QueuedTask {
+                    text: objective,
+                    allowed_scope: None,
+                    allowed_scope_app: None,
+                    allowed_row_scope: None,
+                    allowed_row_edit_scope: Some(allowed_row_edit_scope),
+                    allowed_modal_scope: None,
+                    allowed_owned_document_scope: None,
+                    frozen_profile: Some(profile),
+                }
+            }
+            OperatorCommand::CreateFrozenModalTask {
+                objective,
+                allowed_modal_scope,
+                profile,
+            } => {
+                if !self.frozen_row_task_native_profile_available()
+                    || resolve_allowed_modal_scope_app(
+                        &allowed_modal_scope,
+                        &profile,
+                        &self.tasks.config().packs,
+                    )
+                    .is_err()
+                {
+                    return TaskAdmissionResult {
+                        outcome: TaskAdmissionOutcome::Rejected,
+                        outputs: Vec::new(),
+                    };
+                }
+                QueuedTask {
+                    text: objective,
+                    allowed_scope: None,
+                    allowed_scope_app: None,
+                    allowed_row_scope: None,
+                    allowed_row_edit_scope: None,
+                    allowed_modal_scope: Some(allowed_modal_scope),
+                    allowed_owned_document_scope: None,
+                    frozen_profile: Some(profile),
+                }
+            }
+            OperatorCommand::CreateFrozenOwnedDocumentTask {
+                objective,
+                allowed_owned_document_scope,
+                profile,
+            } => {
+                if self
+                    .validate_owned_first_save_admission(&allowed_owned_document_scope, &profile)
+                    .is_err()
+                {
+                    return TaskAdmissionResult {
+                        outcome: TaskAdmissionOutcome::Rejected,
+                        outputs: Vec::new(),
+                    };
+                }
+                QueuedTask {
+                    text: objective,
+                    allowed_scope: None,
+                    allowed_scope_app: None,
+                    allowed_row_scope: None,
+                    allowed_row_edit_scope: None,
+                    allowed_modal_scope: None,
+                    allowed_owned_document_scope: Some(allowed_owned_document_scope),
+                    frozen_profile: Some(profile),
+                }
+            }
+            _ => {
+                return TaskAdmissionResult {
+                    outcome: TaskAdmissionOutcome::Rejected,
+                    outputs: Vec::new(),
+                };
+            }
+        };
+
+        let text = queued.text.clone();
+        let admitted_owned_first_save = queued.allowed_owned_document_scope.is_some();
+        match self
+            .tasks
+            .create_root_from_request(&mut self.storage, self.now_ms, queued)
+        {
+            Ok(CreateOutcome::Started(root)) => {
+                if admitted_owned_first_save {
+                    self.owned_first_save_task_admitted = true;
+                }
+                self.clear_confirmed_stop();
+                self.note(format!("task {root} is being compiled into a goal"));
+                self.request_goal_compile(&root, &text);
+                self.reconcile_computer_scope();
+                self.pump();
+                self.refresh_ui();
+                TaskAdmissionResult {
+                    outcome: TaskAdmissionOutcome::Accepted(root),
+                    outputs: std::mem::take(&mut self.outputs),
+                }
+            }
+            Ok(CreateOutcome::Queued) => {
+                // The active/queue precheck and this synchronous Engine call
+                // make this unreachable. Do not remove any queue item here:
+                // the Host must treat this as unknown and close its channel.
+                TaskAdmissionResult {
+                    outcome: TaskAdmissionOutcome::Unknown,
+                    outputs: std::mem::take(&mut self.outputs),
+                }
+            }
+            Err(TaskError::Invalid(_)) => TaskAdmissionResult {
+                outcome: TaskAdmissionOutcome::Rejected,
+                outputs: Vec::new(),
+            },
+            Err(error) => {
+                self.fail_closed(EngineError::Task(error));
+                TaskAdmissionResult {
+                    outcome: TaskAdmissionOutcome::Unknown,
+                    outputs: std::mem::take(&mut self.outputs),
+                }
+            }
+        }
+    }
+
     /// The shell must durably admit accounting before it starts the provider
     /// request. This grants no execution authority or task changes.
     pub fn model_call_started(
@@ -192,6 +585,10 @@ impl Engine {
             text: text.to_string(),
             allowed_scope: None,
             allowed_scope_app: None,
+            allowed_row_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
             frozen_profile: None,
         })
     }
@@ -215,6 +612,106 @@ impl Engine {
             return Ok(());
         }
         self.start_scoped_task_with_profile(objective, allowed_scope, Some(profile))
+    }
+
+    pub(super) fn start_frozen_row_task(
+        &mut self,
+        objective: &str,
+        allowed_row_scope: AllowedRowScope,
+        profile: FrozenTaskProfile,
+    ) -> Result<(), EngineError> {
+        if let Err(reason) = profile.validate() {
+            self.note(format!("frozen row task was refused: {reason}"));
+            return Ok(());
+        }
+        if !self.frozen_row_task_native_profile_available() {
+            self.note("frozen LIST row tasks require an available foreground native profile");
+            return Ok(());
+        }
+        if let Err(error) =
+            resolve_allowed_row_scope_app(&allowed_row_scope, &profile, &self.tasks.config().packs)
+        {
+            self.note(format!("frozen row task was refused: {error}"));
+            return Ok(());
+        }
+        self.start_queued_task(QueuedTask {
+            text: objective.to_string(),
+            allowed_scope: None,
+            allowed_scope_app: None,
+            allowed_row_scope: Some(allowed_row_scope),
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
+            frozen_profile: Some(profile),
+        })
+    }
+
+    pub(super) fn start_frozen_row_edit_task(
+        &mut self,
+        objective: &str,
+        allowed_row_edit_scope: AllowedRowEditScope,
+        profile: FrozenTaskProfile,
+    ) -> Result<(), EngineError> {
+        if let Err(reason) = profile.validate() {
+            self.note(format!("frozen row-edit task was refused: {reason}"));
+            return Ok(());
+        }
+        if !self.frozen_row_task_native_profile_available() {
+            self.note("frozen LIST-04 row edits require an available foreground native profile");
+            return Ok(());
+        }
+        if let Err(error) = resolve_allowed_row_edit_scope_app(
+            &allowed_row_edit_scope,
+            &profile,
+            &self.tasks.config().packs,
+        ) {
+            self.note(format!("frozen LIST-04 row edit was refused: {error}"));
+            return Ok(());
+        }
+        self.start_queued_task(QueuedTask {
+            text: objective.to_string(),
+            allowed_scope: None,
+            allowed_scope_app: None,
+            allowed_row_scope: None,
+            allowed_row_edit_scope: Some(allowed_row_edit_scope),
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
+            frozen_profile: Some(profile),
+        })
+    }
+
+    pub(super) fn start_frozen_modal_task(
+        &mut self,
+        objective: &str,
+        allowed_modal_scope: AllowedModalScope,
+        profile: FrozenTaskProfile,
+    ) -> Result<(), EngineError> {
+        if let Err(reason) = profile.validate() {
+            self.note(format!("frozen MODAL task was refused: {reason}"));
+            return Ok(());
+        }
+        if !self.frozen_row_task_native_profile_available() {
+            self.note("frozen MODAL tasks require an available foreground native profile");
+            return Ok(());
+        }
+        if let Err(error) = resolve_allowed_modal_scope_app(
+            &allowed_modal_scope,
+            &profile,
+            &self.tasks.config().packs,
+        ) {
+            self.note(format!("frozen MODAL task was refused: {error}"));
+            return Ok(());
+        }
+        self.start_queued_task(QueuedTask {
+            text: objective.to_string(),
+            allowed_scope: None,
+            allowed_scope_app: None,
+            allowed_row_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: Some(allowed_modal_scope),
+            allowed_owned_document_scope: None,
+            frozen_profile: Some(profile),
+        })
     }
 
     fn start_scoped_task_with_profile(
@@ -242,17 +739,100 @@ impl Engine {
             text: objective.to_string(),
             allowed_scope: Some(allowed_scope),
             allowed_scope_app: Some(allowed_scope_app),
+            allowed_row_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
             frozen_profile,
         })
     }
 
+    pub(super) fn start_frozen_owned_document_task(
+        &mut self,
+        objective: &str,
+        allowed_owned_document_scope: AllowedOwnedDocumentScope,
+        profile: FrozenTaskProfile,
+    ) -> Result<(), EngineError> {
+        if let Err(error) =
+            self.validate_owned_first_save_admission(&allowed_owned_document_scope, &profile)
+        {
+            self.note(format!(
+                "frozen TextEdit first-save task was refused: {error}"
+            ));
+            return Ok(());
+        }
+        if let Err(error) = interaction_contracts::desktop::task::validate_user_text(objective) {
+            self.note(format!(
+                "frozen TextEdit first-save task was refused: {error}"
+            ));
+            return Ok(());
+        }
+        self.start_queued_task(QueuedTask {
+            text: objective.to_string(),
+            allowed_scope: None,
+            allowed_scope_app: None,
+            allowed_row_scope: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: Some(allowed_owned_document_scope),
+            frozen_profile: Some(profile),
+        })
+    }
+
+    fn validate_owned_first_save_admission(
+        &self,
+        scope: &AllowedOwnedDocumentScope,
+        profile: &FrozenTaskProfile,
+    ) -> Result<(), String> {
+        if self.owned_first_save_task_admitted {
+            return Err("the private first-save registration already has an admitted Root".into());
+        }
+        profile.validate()?;
+        if !self.frozen_row_task_native_profile_available() {
+            return Err("first-save requires the available foreground TextEdit device".into());
+        }
+        if self.cfg.allow_owned_document_save || self.cfg.owned_document_registration.is_some() {
+            return Err("first-save cannot share an existing file-backed authority".into());
+        }
+        let bootstrap = self
+            .cfg
+            .owned_first_save_bootstrap
+            .as_deref()
+            .ok_or_else(|| "Main did not install a private first-save registration".to_owned())?;
+        bootstrap.validate()?;
+        let registration = self
+            .cfg
+            .owned_untitled_document_registration
+            .as_deref()
+            .ok_or_else(|| "Main did not install an untitled TextEdit registration".to_owned())?;
+        if bootstrap.registration.as_ref() != registration
+            || registration.task_id != profile.task_id
+            || scope.task_id != profile.task_id
+        {
+            return Err("first-save scope differs from Main's pinned task registration".into());
+        }
+        scope.validate_for_profile(profile, &registration.output_directory)?;
+
+        let mut matching_packs = self.tasks.config().packs.iter().filter(|pack| {
+            pack.bundle_id == scope.application.bundle_id && pack.name == scope.application.name
+        });
+        if matching_packs.next().is_none() || matching_packs.next().is_some() {
+            return Err("first-save scope has no unique registered TextEdit pack".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn start_queued_task(&mut self, queued: QueuedTask) -> Result<(), EngineError> {
         let text = queued.text.clone();
+        let admitted_owned_first_save = queued.allowed_owned_document_scope.is_some();
         let outcome =
             self.tasks
                 .create_root_from_request(&mut self.storage, self.now_ms, queued)?;
         match outcome {
             CreateOutcome::Started(root) => {
+                if admitted_owned_first_save {
+                    self.owned_first_save_task_admitted = true;
+                }
                 self.clear_confirmed_stop();
                 self.note(format!("task {root} is being compiled into a goal"));
                 self.request_goal_compile(&root, &text);
@@ -270,7 +850,65 @@ impl Engine {
                 }
                 interaction_contracts::desktop::domain::ExecutionDomain::ForegroundNative => {
                     let active = self.tasks.active();
-                    if let Some(scope) = active.and_then(|active| active.row.allowed_scope.as_ref()) {
+                    if let Some(scope) = active.and_then(|active| active.row.allowed_modal_scope.as_ref()) {
+                        let profile = active.and_then(|active| active.row.frozen_profile.as_ref());
+                        match profile.and_then(|profile| {
+                            resolve_allowed_modal_scope_app(
+                                scope,
+                                profile,
+                                &self.tasks.config().packs,
+                            )
+                            .ok()
+                            .map(|app| (profile, app))
+                        }) {
+                            Some((profile, app)) => frozen_modal_planning_note(
+                                scope,
+                                profile,
+                                &app,
+                                &self.tasks.config().packs,
+                            ),
+                            None => "The Host-frozen MODAL operation is invalid; do not propose a modal goal.".to_string(),
+                        }
+                    } else if let Some(scope) = active
+                        .and_then(|active| active.row.allowed_row_edit_scope.as_ref())
+                    {
+                        let profile = active.and_then(|active| active.row.frozen_profile.as_ref());
+                        match profile.and_then(|profile| {
+                            resolve_allowed_row_edit_scope_app(
+                                scope,
+                                profile,
+                                &self.tasks.config().packs,
+                            )
+                            .ok()
+                            .map(|app| (profile, app))
+                        }) {
+                            Some((profile, app)) => frozen_row_edit_planning_note(
+                                scope,
+                                profile,
+                                &app,
+                                &self.tasks.config().packs,
+                            ),
+                            None => "The Host-frozen LIST-04 row editor is invalid; do not propose a row edit.".to_string(),
+                        }
+                    } else if let Some(scope) = active.and_then(|active| active.row.allowed_row_scope.as_ref()) {
+                        let profile = active.and_then(|active| active.row.frozen_profile.as_ref());
+                        match profile.and_then(|profile| {
+                            resolve_allowed_row_scope_app(
+                                scope,
+                                profile,
+                                &self.tasks.config().packs,
+                            )
+                            .ok()
+                            .map(|app| (profile, app))
+                        }) {
+                            Some((profile, app)) => frozen_row_planning_note(scope, profile, &app),
+                            None => "The Host-frozen row selector is invalid; do not propose a row goal.".to_string(),
+                        }
+                    } else if let Some(scope) = active
+                        .and_then(|active| active.row.allowed_owned_document_scope.as_ref())
+                    {
+                        frozen_owned_document_planning_note(scope)
+                    } else if let Some(scope) = active.and_then(|active| active.row.allowed_scope.as_ref()) {
                         scoped_native_planning_note(
                             scope,
                             active.and_then(|active| active.row.allowed_scope_app.as_deref()),
@@ -283,12 +921,18 @@ impl Engine {
                 interaction_contracts::desktop::domain::ExecutionDomain::Simulated => {
                     "Trusted host profile selects Simulated. Preserve the ordinary UI revisit or commit confirmation scope; the host freezes the execution domain independently of this draft.".to_string()
                 }
-                interaction_contracts::desktop::domain::ExecutionDomain::HeadlessBrowser
-                    if self.cfg.browser_page_profile.is_some() => {
-                    "Trusted host profile selects the fixed local browser checkbox fixture. Draft exactly one ui.ensure_value step for the registered checkbox with a boolean desired value and current_ui confirmation. The page profile and execution domain are frozen by the Host, never by this draft.".to_string()
+                interaction_contracts::desktop::domain::ExecutionDomain::HeadlessBrowser => {
+                    match self.cfg.browser_page_profile {
+                        Some(profile) if profile.is_text_input() => {
+                            "Trusted host profile selects the fixed local browser text input. Draft exactly one ui.ensure_value step for the registered native text input with a desired text value no longer than 2048 UTF-8 bytes and current_ui confirmation. The page profile and execution domain are frozen by the Host, never by this draft.".to_string()
+                        }
+                        Some(_) => {
+                            "Trusted host profile selects the fixed local browser checkbox fixture. Draft exactly one ui.ensure_value step for the registered checkbox with a boolean desired value and current_ui confirmation. The page profile and execution domain are frozen by the Host, never by this draft.".to_string()
+                        }
+                        None => "The selected trusted execution profile is not implemented; do not invent a supported confirmation scope.".to_string(),
+                    }
                 }
-                interaction_contracts::desktop::domain::ExecutionDomain::HeadlessBrowser
-                | interaction_contracts::desktop::domain::ExecutionDomain::AppIntegration => {
+                interaction_contracts::desktop::domain::ExecutionDomain::AppIntegration => {
                     "The selected trusted execution profile is not implemented; do not invent a supported confirmation scope.".to_string()
                 }
             }
@@ -299,6 +943,14 @@ impl Engine {
                 .tasks
                 .active()
                 .and_then(|active| active.row.allowed_scope.clone()),
+            allowed_row_edit_scope: self
+                .tasks
+                .active()
+                .and_then(|active| active.row.allowed_row_edit_scope.clone()),
+            allowed_modal_scope: self
+                .tasks
+                .active()
+                .and_then(|active| active.row.allowed_modal_scope.clone()),
             unknown_items: vec![],
             allowed_skills: allowed_skills(self),
             recent_failures: vec![],
@@ -416,6 +1068,29 @@ impl Engine {
             )?;
             return Ok(());
         }
+        if self
+            .tasks
+            .active()
+            .is_some_and(|active| active.row.allowed_owned_document_scope.is_some())
+        {
+            let pinned_contents = self
+                .cfg
+                .owned_first_save_bootstrap
+                .as_deref()
+                .map(|bootstrap| bootstrap.requested_contents.as_str());
+            let draft_matches_pin = matches!(
+                (&draft.desired, pinned_contents),
+                (ExpectedValue::Text { value }, Some(pinned)) if value == pinned
+            );
+            if !draft_matches_pin {
+                self.tasks.fail_compile(
+                    &mut self.storage,
+                    self.now_ms,
+                    "the planner's TextEdit contents differ from Main's private startup pin",
+                )?;
+                return Ok(());
+            }
+        }
         let Some(manifest) = self.device.manifest() else {
             self.tasks.fail_compile(
                 &mut self.storage,
@@ -491,6 +1166,14 @@ impl Engine {
                     .run
                     .as_ref()
                     .and_then(|run| run.goal.allowed_scope.clone()),
+                allowed_row_edit_scope: self
+                    .run
+                    .as_ref()
+                    .and_then(|run| run.goal.allowed_row_edit_scope.clone()),
+                allowed_modal_scope: self
+                    .run
+                    .as_ref()
+                    .and_then(|run| run.goal.allowed_modal_scope.clone()),
                 unknown_items: vec![reason.to_string()],
                 allowed_skills: allowed_skills(self),
                 recent_failures: recent,
@@ -608,7 +1291,7 @@ impl Engine {
         let Some(expired) = self.planning.expired(self.now_ms) else {
             return Ok(());
         };
-        self.emit(Output::CancelPlan(expired.clone()));
+        self.emit(Output::CancelPlan(Box::new(expired.clone())));
         self.note(format!(
             "the planner did not answer in time ({:?})",
             expired.reason
@@ -663,7 +1346,11 @@ mod model_call_accounting_tests {
     use crate::tasks::{TaskConfig, store::TaskStore};
     use interaction_contracts::desktop::browser::BrowserPageProfile;
     use interaction_contracts::desktop::operator::OperatorCommand;
-    use interaction_contracts::desktop::task::{AllowedControlScope, AllowedControlTarget};
+    use interaction_contracts::desktop::task::{
+        AllowedControlScope, AllowedControlTarget, AllowedModalScope, AllowedRowScope,
+        ExpectedValue, FrozenTaskProfile, ModalBackgroundPolicy, RowColumnConditionSpec,
+        RowContainerRole, RowContainerScope, RowTableScope, RowTargetSpec,
+    };
 
     #[test]
     fn scoped_save_planning_uses_only_the_exact_trusted_persistence_registration() {
@@ -936,7 +1623,7 @@ mod model_call_accounting_tests {
         let request = engine
             .handle(
                 100,
-                Input::Operator(OperatorCommand::CreateTask {
+                Input::operator(OperatorCommand::CreateTask {
                     text: "inspect".into(),
                 }),
             )
@@ -1003,7 +1690,7 @@ mod model_call_accounting_tests {
         unknown_application.application = "Unknown application".into();
         let rejected = engine.handle(
             99,
-            Input::Operator(OperatorCommand::CreateScopedTask {
+            Input::operator(OperatorCommand::CreateScopedTask {
                 objective: "turn off the background option".into(),
                 allowed_scope: unknown_application,
             }),
@@ -1019,7 +1706,7 @@ mod model_call_accounting_tests {
         let request = engine
             .handle(
                 100,
-                Input::Operator(OperatorCommand::CreateScopedTask {
+                Input::operator(OperatorCommand::CreateScopedTask {
                     objective: "turn off the background option".into(),
                     allowed_scope: allowed_scope.clone(),
                 }),
@@ -1048,7 +1735,7 @@ mod model_call_accounting_tests {
         );
         let output = engine.handle(
             100,
-            Input::Operator(OperatorCommand::CreateTask {
+            Input::operator(OperatorCommand::CreateTask {
                 text: "inspect the current settings".into(),
             }),
         );
@@ -1067,7 +1754,7 @@ mod model_call_accounting_tests {
 
         let rejected = engine.handle(
             101,
-            Input::Operator(OperatorCommand::CreateScopedTask {
+            Input::operator(OperatorCommand::CreateScopedTask {
                 objective: "do something".into(),
                 allowed_scope: AllowedControlScope {
                     application: "Unregistered app".into(),
@@ -1095,6 +1782,69 @@ mod model_call_accounting_tests {
             Some(active_root)
         );
         assert_eq!(engine.tasks.queue_len(), 0);
+    }
+
+    #[test]
+    fn modal_command_is_refused_without_a_foreground_native_profile() {
+        let mut engine = Engine::new(
+            EngineConfig::new(TaskConfig::new(vec![
+                AppPack::registered_native("com.lingxi.computer-user.mvp-fixture").unwrap(),
+            ])),
+            Storage::open_in_memory().unwrap(),
+        );
+        let command = OperatorCommand::CreateFrozenModalTask {
+            objective: "Dismiss the known Session notice without changing the page behind it."
+                .into(),
+            allowed_modal_scope: AllowedModalScope::DismissNotice {
+                application: "Interaction Fixture".into(),
+                modal: "Session notice".into(),
+                control: "Continue".into(),
+                background: ModalBackgroundPolicy::Unchanged,
+                no_unrelated_controls: true,
+            },
+            profile: FrozenTaskProfile {
+                catalog_id: "a".repeat(64),
+                selector: "b".repeat(64),
+                source_freeze_sha256: "c".repeat(64),
+                source_request_sha256: "d".repeat(64),
+                goals_sha256: "e".repeat(64),
+                suite: "fixture".into(),
+                task_id: "MODAL-01".into(),
+                seed: 2,
+            },
+        };
+
+        let outputs = engine.handle(1, Input::operator(command.clone()));
+        assert!(outputs.iter().any(|output| matches!(
+            output,
+            Output::Ui(projection)
+                if projection.timeline.iter().any(|entry| {
+                    entry
+                        .text
+                        .contains("require an available foreground native profile")
+                })
+        )));
+        assert!(
+            outputs
+                .iter()
+                .all(|output| !matches!(output, Output::Plan(_) | Output::Device { .. }))
+        );
+        assert!(engine.faulted().is_none());
+        assert!(engine.tasks.active().is_none());
+        assert_eq!(engine.tasks.queue_len(), 0);
+        assert!(engine.root_state().is_none());
+
+        let admission = engine.admit_task(2, command);
+        assert_eq!(admission.outcome, TaskAdmissionOutcome::Rejected);
+        assert!(admission.outputs.is_empty());
+        assert!(engine.tasks.active().is_none());
+        assert_eq!(engine.tasks.queue_len(), 0);
+        let roots: i64 = engine
+            .storage()
+            .read()
+            .query_row("SELECT COUNT(*) FROM root_tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(roots, 0);
     }
 
     #[test]
@@ -1131,7 +1881,7 @@ mod model_call_accounting_tests {
             engine
                 .handle(
                     1,
-                    Input::Operator(OperatorCommand::CreateFrozenTask {
+                    Input::operator(OperatorCommand::CreateFrozenTask {
                         objective: "Turn off the background option".into(),
                         allowed_scope: scope.clone(),
                         profile: invalid
@@ -1145,7 +1895,7 @@ mod model_call_accounting_tests {
         let request = engine
             .handle(
                 2,
-                Input::Operator(OperatorCommand::CreateFrozenTask {
+                Input::operator(OperatorCommand::CreateFrozenTask {
                     objective: "Turn off the background option".into(),
                     allowed_scope: scope.clone(),
                     profile: frozen.clone(),
@@ -1175,5 +1925,236 @@ mod model_call_accounting_tests {
             .unwrap()
             .unwrap();
         assert_eq!(row.frozen_profile, Some(frozen));
+    }
+
+    #[test]
+    fn task_admission_rejects_invalid_requests_without_poisoning_the_next_admission() {
+        let mut config = EngineConfig::new(TaskConfig::new(vec![
+            crate::environment::pack::AppPack::browser_fixture(),
+        ]));
+        config.browser_page_profile = Some(BrowserPageProfile::FixtureBackgroundOption);
+        let mut engine = Engine::new(config, Storage::open_in_memory().unwrap());
+        let scope = AllowedControlScope {
+            application: "Browser fixture".into(),
+            targets: vec![AllowedControlTarget {
+                control: "Background option".into(),
+                group: None,
+                form: None,
+                disambiguator: None,
+            }],
+            no_unrelated_controls: true,
+        };
+        let frozen = FrozenTaskProfile {
+            catalog_id: "a".repeat(64),
+            selector: "b".repeat(64),
+            source_freeze_sha256: "c".repeat(64),
+            source_request_sha256: "d".repeat(64),
+            goals_sha256: "e".repeat(64),
+            suite: "fixture".into(),
+            task_id: "SET-02".into(),
+            seed: 1,
+        };
+        let mut unknown_scope = scope.clone();
+        unknown_scope.application = "Unknown application".into();
+        let mut invalid_profile = frozen;
+        invalid_profile.catalog_id = "A".repeat(64);
+
+        for command in [
+            OperatorCommand::CreateTask {
+                text: String::new(),
+            },
+            OperatorCommand::CreateScopedTask {
+                objective: "Turn off the background option".into(),
+                allowed_scope: unknown_scope,
+            },
+            OperatorCommand::CreateFrozenTask {
+                objective: "Turn off the background option".into(),
+                allowed_scope: scope.clone(),
+                profile: invalid_profile,
+            },
+        ] {
+            let result = engine.admit_task(1, command);
+            assert_eq!(result.outcome, TaskAdmissionOutcome::Rejected);
+            assert!(result.outputs.is_empty());
+            assert!(engine.tasks.active().is_none());
+            assert_eq!(engine.tasks.queue_len(), 0);
+        }
+
+        let result = engine.admit_task(
+            2,
+            OperatorCommand::CreateTask {
+                text: "inspect the settings".into(),
+            },
+        );
+        let TaskAdmissionOutcome::Accepted(root) = result.outcome else {
+            panic!("a valid request following rejected requests must be admitted");
+        };
+        assert_eq!(root.as_str(), "root-1");
+        assert!(result.outputs.iter().any(|output| matches!(
+            output,
+            Output::Ui(projection)
+                if projection.root.as_ref().is_some_and(|view| view.root_task_id == root)
+        )));
+        assert!(
+            result
+                .outputs
+                .iter()
+                .any(|output| matches!(output, Output::Plan(_)))
+        );
+        assert_eq!(engine.tasks.queue_len(), 0);
+    }
+
+    #[test]
+    fn task_admission_rejects_busy_and_faulted_engines_without_queueing() {
+        let mut engine = Engine::new(
+            EngineConfig::new(TaskConfig::new(vec![])),
+            Storage::open_in_memory().unwrap(),
+        );
+        let first = engine.admit_task(
+            1,
+            OperatorCommand::CreateTask {
+                text: "first task".into(),
+            },
+        );
+        let TaskAdmissionOutcome::Accepted(root) = first.outcome else {
+            panic!("the first task should be admitted");
+        };
+        let busy = engine.admit_task(
+            2,
+            OperatorCommand::CreateTask {
+                text: "second task".into(),
+            },
+        );
+        assert_eq!(busy.outcome, TaskAdmissionOutcome::Rejected);
+        assert!(busy.outputs.is_empty());
+        assert_eq!(engine.tasks.queue_len(), 0);
+        assert_eq!(
+            engine
+                .tasks
+                .active()
+                .map(|active| active.row.root_id.clone()),
+            Some(root)
+        );
+
+        let mut faulted_engine = Engine::new(
+            EngineConfig::new(TaskConfig::new(vec![])),
+            Storage::open_in_memory().unwrap(),
+        );
+        faulted_engine.faulted = Some("fixture fault".into());
+        let faulted = faulted_engine.admit_task(
+            3,
+            OperatorCommand::CreateTask {
+                text: "must not start".into(),
+            },
+        );
+        assert_eq!(faulted.outcome, TaskAdmissionOutcome::Rejected);
+        assert!(faulted.outputs.is_empty());
+        assert!(faulted_engine.root_state().is_none());
+        assert_eq!(faulted_engine.tasks.queue_len(), 0);
+    }
+
+    #[test]
+    fn task_admission_reports_unknown_when_root_commit_fails() {
+        let mut engine = Engine::new(
+            EngineConfig::new(TaskConfig::new(vec![])),
+            Storage::open_in_memory().unwrap(),
+        );
+        engine
+            .storage
+            .read()
+            .execute_batch(
+                "CREATE TRIGGER reject_root_insert BEFORE INSERT ON root_tasks
+                 BEGIN SELECT RAISE(ABORT, 'fixture admission failure'); END;",
+            )
+            .unwrap();
+
+        let result = engine.admit_task(
+            1,
+            OperatorCommand::CreateTask {
+                text: "cannot commit".into(),
+            },
+        );
+        assert_eq!(result.outcome, TaskAdmissionOutcome::Unknown);
+        assert!(engine.faulted().is_some());
+        assert!(engine.root_state().is_none());
+        assert_eq!(engine.tasks.queue_len(), 0);
+        let roots: i64 = engine
+            .storage()
+            .read()
+            .query_row("SELECT COUNT(*) FROM root_tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(roots, 0);
+    }
+
+    #[test]
+    fn list03_planning_note_prescribes_the_exact_search_revisit_restore_chain() {
+        let profile = FrozenTaskProfile {
+            catalog_id: "a".repeat(64),
+            selector: "b".repeat(64),
+            source_freeze_sha256: "c".repeat(64),
+            source_request_sha256: "d".repeat(64),
+            goals_sha256: "e".repeat(64),
+            suite: "fixture".into(),
+            task_id: "LIST-03".into(),
+            seed: 3,
+        };
+        for (parent, archive, header, row, scroll_semantic) in [
+            (
+                "Preferences content",
+                "Archive",
+                "Archive item",
+                "Archived item 103",
+                "scroll-archive",
+            ),
+            (
+                "偏好设置内容",
+                "归档",
+                "归档项目",
+                "已归档项目 103",
+                "scroll-archive-zh",
+            ),
+        ] {
+            let scope = AllowedRowScope {
+                application: "Interaction Fixture".into(),
+                target: RowTargetSpec {
+                    table_scope: RowTableScope {
+                        scroll_path: vec![
+                            RowContainerScope {
+                                role: RowContainerRole::AxScrollArea,
+                                label: parent.into(),
+                            },
+                            RowContainerScope {
+                                role: RowContainerRole::AxScrollArea,
+                                label: archive.into(),
+                            },
+                        ],
+                        column_headers: vec![header.into()],
+                    },
+                    conditions: vec![RowColumnConditionSpec {
+                        column_name: header.into(),
+                        value: ExpectedValue::Text { value: row.into() },
+                    }],
+                },
+                no_unrelated_rows: true,
+            };
+            let note =
+                frozen_row_planning_note(&scope, &profile, "com.lingxi.computer-user.mvp-fixture");
+            let selector = serde_json::to_string(&scope.target).unwrap();
+            assert!(note.contains(&selector));
+            assert!(note.contains("target.semantic_target=archive-row"));
+            assert!(note.contains("ui.scroll_to"));
+            assert!(note.contains(scroll_semantic));
+            assert!(note.contains("pixels 120"));
+            assert!(note.contains("max_actions 16"));
+            assert!(note.contains("ui.select_row"));
+            assert!(note.contains("ui.revisit"));
+            assert!(note.contains("four subgoals in this order"));
+            assert!(note.contains("search→select→revisit→restore-view"));
+            assert!(note.contains("exactly identical scroll spec"));
+            assert!(note.contains("search_complete=false"));
+            assert!(note.contains("do not claim that the row is absent"));
+            assert!(!note.contains("Do not scroll"));
+            assert!(!note.contains("ui.activate"));
+        }
     }
 }

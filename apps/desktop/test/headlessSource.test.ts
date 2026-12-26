@@ -27,9 +27,11 @@ import {
 } from '../src/main/headless/browserSource.js';
 import { browserControlAckError } from '../src/main/supervisor.js';
 import { HEADLESS_OBSERVATION_CLOCK_DOMAIN } from '../src/main/headless/pageSource.js';
+import { OwnedBrowserActionOutcomeUnknown } from '../src/main/headless/ownedBrowser.js';
 import type {
   OwnedBrowserCheckboxAction,
   OwnedBrowserCheckboxResult,
+  OwnedBrowserTextInputAction,
   OwnedBrowserLaunchOptions,
   OwnedBrowserSession,
 } from '../src/main/headless/ownedBrowser.js';
@@ -110,7 +112,7 @@ function observation(fixtureUrl: string, sequence: number, start: number, finish
         ignored: false,
         role: { type: 'role', value: 'RootWebArea' },
         name: { type: 'computedString', value: 'readonly fixture' },
-        childIds: ['checkbox-ax'],
+        childIds: ['checkbox-ax', 'text-entry-ax'],
         backendDOMNodeId: 1,
         frameId: 'main-frame',
       }, {
@@ -126,6 +128,17 @@ function observation(fixtureUrl: string, sequence: number, start: number, finish
           { name: 'checked', value: { type: 'boolean', value: false } },
           { name: 'disabled', value: { type: 'boolean', value: false } },
         ],
+      }, {
+        nodeId: 'text-entry-ax',
+        parentId: 'root-ax',
+        ignored: false,
+        role: { type: 'role', value: 'textbox' },
+        name: { type: 'computedString', value: 'Text entry' },
+        value: { type: 'string', value: '' },
+        childIds: [],
+        backendDOMNodeId: 18,
+        frameId: 'main-frame',
+        properties: [{ name: 'disabled', value: { type: 'boolean', value: false } }],
       }],
     },
     checkboxStates: [{
@@ -137,6 +150,18 @@ function observation(fixtureUrl: string, sequence: number, start: number, finish
       connected: true,
       topDocument: true,
       nativeCheckbox: true,
+      blockedByAriaOrInert: false,
+    }],
+    textInputStates: [{
+      backendDOMNodeId: 18,
+      kind: 'input_text',
+      value: '',
+      disabled: false,
+      readOnly: false,
+      documentUrl: fixtureUrl,
+      connected: true,
+      topDocument: true,
+      nativeTextInput: true,
       blockedByAriaOrInert: false,
     }],
     layoutMetrics: {},
@@ -160,6 +185,10 @@ class FakeOwnedBrowser implements OwnedBrowserSession {
   lastCheckboxAction: OwnedBrowserCheckboxAction | null = null;
   checkboxResult: OwnedBrowserCheckboxResult | null = null;
   checkboxError: HeadlessBrowserError | null = null;
+  textInputCalls = 0;
+  lastTextInputAction: OwnedBrowserTextInputAction | null = null;
+  textInputResult: OwnedBrowserCheckboxResult | null = null;
+  textInputError: Error | null = null;
   readonly observeStarted = new Map<number, Deferred>();
   readonly readGates = new Map<number, Deferred>();
 
@@ -203,6 +232,13 @@ class FakeOwnedBrowser implements OwnedBrowserSession {
     this.lastCheckboxAction = action;
     if (this.checkboxError) throw this.checkboxError;
     return this.checkboxResult ?? { outcome: 'rejected', failureCode: 'source_invalid' };
+  }
+
+  async setText(action: OwnedBrowserTextInputAction): Promise<OwnedBrowserCheckboxResult> {
+    this.textInputCalls += 1;
+    this.lastTextInputAction = action;
+    if (this.textInputError) throw this.textInputError;
+    return this.textInputResult ?? { outcome: 'rejected', failureCode: 'source_invalid' };
   }
 
   retireNow(): void { this.retireNowCount += 1; }
@@ -273,19 +309,22 @@ function submissionFor(
   evidence.scope = structuredClone(scope);
   evidence.binding_ref = `browser-bind-${snapshot.snapshot_id}`;
   evidence.binding = {
-    snapshot_id: snapshot.snapshot_id,
-    source_sequence: snapshot.source_sequence,
-    observed_ms: snapshot.observed_ms,
-    read_finished_ms: snapshot.read_finished_ms,
-    clock_domain: snapshot.clock_domain,
-    context: structuredClone(snapshot.context),
-    target_context_hash: snapshot.target_context_hash,
-    ax_node_id: node.ax_node_id,
-    backend_dom_node_id: node.backend_dom_node_id,
-    role: node.role,
-    name: node.name,
-    disabled: node.disabled,
-    checked: node.checked === 'true',
+    kind: 'checkbox',
+    proof: {
+      snapshot_id: snapshot.snapshot_id,
+      source_sequence: snapshot.source_sequence,
+      observed_ms: snapshot.observed_ms,
+      read_finished_ms: snapshot.read_finished_ms,
+      clock_domain: snapshot.clock_domain,
+      context: structuredClone(snapshot.context),
+      target_context_hash: snapshot.target_context_hash,
+      ax_node_id: node.ax_node_id,
+      backend_dom_node_id: node.backend_dom_node_id,
+      role: node.role,
+      name: node.name,
+      disabled: node.disabled,
+      checked: node.checked === 'true',
+    },
   };
   evidence.valid_until_ms = commandEndMs;
   evidence.dependencies = { browser_scope: scope.generation };
@@ -305,6 +344,40 @@ function submissionFor(
   return submit;
 }
 
+function textSubmissionFor(
+  scope: BrowserReadScope,
+  snapshot: BrowserPageSnapshot,
+  currentMs: number,
+  value: string,
+): BrowserControlSubmit {
+  const submit = submissionFor(scope, snapshot, currentMs);
+  const node = snapshot.nodes.find((candidate) => candidate.role === 'textbox' && candidate.name === 'Text entry');
+  if (!node || typeof node.backend_dom_node_id !== 'number' || !node.text_input) {
+    throw new Error('source snapshot did not contain the registered text input');
+  }
+  const proof = {
+    snapshot_id: snapshot.snapshot_id,
+    source_sequence: snapshot.source_sequence,
+    observed_ms: snapshot.observed_ms,
+    read_finished_ms: snapshot.read_finished_ms,
+    clock_domain: snapshot.clock_domain,
+    context: structuredClone(snapshot.context),
+    target_context_hash: snapshot.target_context_hash,
+    ax_node_id: node.ax_node_id,
+    backend_dom_node_id: node.backend_dom_node_id,
+    role: 'textbox',
+    name: node.name!,
+    disabled: node.disabled,
+    text_input: structuredClone(node.text_input),
+  };
+  const evidence = structuredClone(submit.intent.evidence);
+  evidence.binding = { kind: 'text_input', proof };
+  submit.intent.action = { type: 'set_text', value };
+  submit.intent.evidence = evidence;
+  submit.authority_evidence = structuredClone(evidence);
+  return submit;
+}
+
 test('start pins one fixture, installs scope, then publishes only the fresh read in the same identity', async (t) => {
   const fixture = temporaryFixture(t);
   const clock = testClock();
@@ -319,6 +392,18 @@ test('start pins one fixture, installs scope, then publishes only the fresh read
   assert.equal(snapshot.source_sequence, 2);
   assert.equal(snapshot.context.fixture_file_url, pathToFileURL(fixture.fixturePath).href);
   assert.equal(snapshot.context.session_epoch, 9);
+  assert.deepEqual(snapshot.nodes.find((node) => node.ax_node_id === 'text-entry-ax'), {
+    ax_node_id: 'text-entry-ax',
+    parent_ax_node_id: 'root-ax',
+    child_ax_node_ids: [],
+    role: 'textbox',
+    name: 'Text entry',
+    disabled: 'false',
+    checked: 'unknown',
+    ignored: false,
+    backend_dom_node_id: 18,
+    text_input: { kind: 'input_text', value: '', read_only: false },
+  }, 'the source publishes literal text only after the owned runtime supplies native DOM evidence');
   assert.equal(snapshot.clock_domain, 'headless/9/wall');
   const install = owned.sink.controls[0]!;
   assert.equal(install.kind, 'install');
@@ -359,6 +444,62 @@ test('action accepts its exact evidence snapshot with a real nonzero read interv
   assert.equal(reply.outcome, 'completed');
   assert.equal(owned.session.checkboxCalls, 1);
   assert.equal(owned.session.lastCheckboxAction?.expectedSourceSequence, snapshot.source_sequence);
+});
+
+test('text profile dispatches only its uniquely bound literal value and returns one completed receipt', async (t) => {
+  const fixture = temporaryFixture(t);
+  const clock = testClock();
+  const owned = controllerFor(fixture.fixturePath, fixture.profileParent, clock);
+  t.after(() => owned.controller.stop());
+
+  const snapshot = await owned.controller.start();
+  const install = owned.sink.controls.find((control) => control.kind === 'install');
+  assert.ok(install?.kind === 'install');
+  if (install?.kind !== 'install') throw new Error('source scope was not installed');
+  const submittedAt = clock.monotonic();
+  owned.session.textInputResult = {
+    outcome: 'completed',
+    submittedMonotonicMs: submittedAt,
+    inputEndMonotonicMs: submittedAt + 1,
+  };
+
+  const origin = clock.timeOriginUnixMs - 10_000;
+  const reply = await owned.controller.executeDeviceSubmission(textSubmissionFor(
+    install.scope, snapshot, clock.ports.wallNowMs() - origin, 'hello from a fixed fixture',
+  ));
+
+  assert.equal(reply.outcome, 'completed');
+  assert.equal(owned.session.textInputCalls, 1);
+  assert.equal(owned.session.checkboxCalls, 0);
+  assert.equal(owned.session.lastTextInputAction?.expectedValue, '');
+  assert.equal(owned.session.lastTextInputAction?.desiredValue, 'hello from a fixed fixture');
+  assert.equal(owned.session.lastTextInputAction?.expectedSourceSequence, snapshot.source_sequence);
+});
+
+test('an ambiguous text input receipt returns Unknown once, retires the session, and never replays', async (t) => {
+  const fixture = temporaryFixture(t);
+  const clock = testClock();
+  const owned = controllerFor(fixture.fixturePath, fixture.profileParent, clock);
+  t.after(() => owned.controller.stop());
+
+  const snapshot = await owned.controller.start();
+  const install = owned.sink.controls.find((control) => control.kind === 'install');
+  assert.ok(install?.kind === 'install');
+  if (install?.kind !== 'install') throw new Error('source scope was not installed');
+  owned.session.textInputError = new OwnedBrowserActionOutcomeUnknown(clock.monotonic(), clock.monotonic() + 1);
+  const submit = textSubmissionFor(install.scope, snapshot,
+    clock.ports.wallNowMs() - (clock.timeOriginUnixMs - 10_000), 'uncertain value');
+
+  const reply = await owned.controller.executeDeviceSubmission(submit);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  assert.equal(reply.outcome, 'unknown');
+  assert.equal(owned.session.textInputCalls, 1);
+  assert.equal(owned.session.checkboxCalls, 0);
+  assert.equal(owned.controller.getStatus().phase, 'failed');
+  assert.equal(owned.session.retireNowCount, 1);
+  assert.equal(owned.session.closeCount, 1);
+  assert.equal(owned.sink.controls.filter((control) => control.kind === 'invalidate').length, 1);
 });
 
 test('action rejects a newer read that starts before evidence finished or a reversed sequence', async (t) => {

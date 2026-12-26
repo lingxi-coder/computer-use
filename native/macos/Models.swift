@@ -116,6 +116,14 @@ struct NativeRequest: Decodable, Sendable {
     let clock_origin_unix_ms: UInt64?
     let text_policy: TextReadPolicy?
     let table_scope: TableScopeSearchRequest?
+    let row_popup_scope: RowPopupScopeRequest?
+    let row_revisit_scope: RowRevisitScopeRequest?
+    let modal_scope: ModalScopeRequest?
+    /// Private, digest-only identity for the scoped TextEdit first-save watch.
+    let owned_first_save_scope: OwnedFirstSaveScope?
+    /// Trusted Main configuration for the one permitted modal parent root.
+    /// This is not goal/model input and is paired exactly with modal_scope.
+    let modal_parent_window_id: String?
     let background_target: NativeBackgroundTarget?
     let session_epoch: UInt64?
     let watch_id: String?
@@ -137,7 +145,53 @@ struct NativeRequest: Decodable, Sendable {
     func validBackgroundTarget() -> Bool {
         guard let background_target else { return true }
         return command == "watch" && watchScope != nil && table_scope == nil
-            && text_policy == nil && background_target.valid(bundle: bundle_id, pid: pid)
+            && row_popup_scope == nil && row_revisit_scope == nil && modal_scope == nil && text_policy == nil
+            && background_target.valid(bundle: bundle_id, pid: pid)
+    }
+
+    func validRowPopupScope() -> Bool {
+        guard let row_popup_scope else { return true }
+        guard modal_scope == nil, row_revisit_scope == nil else { return false }
+        return row_popup_scope.valid(bundleID: bundle_id, pid: pid,
+            command: command, textPolicy: text_policy, tableScope: table_scope)
+    }
+
+    func validRowRevisitScope() -> Bool {
+        guard let row_revisit_scope else { return true }
+        guard modal_scope == nil, row_popup_scope == nil,
+              command == "watch", watchScope != nil,
+              let text_policy, text_policy.valid(bundle: bundle_id, pid: pid),
+              let table_scope, table_scope == row_revisit_scope.tableScope,
+              background_target == nil,
+              let bundle_id, let pid, pid > 0 else { return false }
+        return row_revisit_scope.valid
+            && bundle_id == "com.lingxi.computer-user.mvp-fixture"
+            && pid <= UInt32(Int32.max)
+            && text_policy.window_id.hasPrefix("window-")
+    }
+
+    func validModalScope() -> Bool {
+        guard let modal_scope else { return modal_parent_window_id == nil }
+        guard command == "watch", watchScope != nil,
+              table_scope == nil, row_popup_scope == nil, row_revisit_scope == nil,
+              background_target == nil, text_policy == nil,
+              let modal_parent_window_id,
+              modalWindowReferenceIsValid(modal_parent_window_id),
+              let bundle_id, let pid, pid > 0,
+              let profile = ModalSourceProfile.resolve(modal_scope) else { return false }
+        return profile.bundle_id == bundle_id && profile.application == modal_scope.application
+    }
+
+    func validOwnedFirstSaveScope() -> Bool {
+        guard let owned_first_save_scope else { return true }
+        guard command == "watch", watchScope != nil,
+              bundle_id == "com.apple.TextEdit",
+              let pid, pid == owned_first_save_scope.owner_process.pid,
+              row_popup_scope == nil, row_revisit_scope == nil, modal_scope == nil,
+              modal_parent_window_id == nil, background_target == nil,
+              table_scope == nil, text_policy == nil,
+              owned_first_save_scope.valid else { return false }
+        return true
     }
 }
 
@@ -369,6 +423,18 @@ struct Structure: Encodable, Sendable {
     var table_viewports: [TableViewport] = []
     /// A scoped census is independent evidence and never upgrades whole-tree completeness.
     var table_scope_search: TableScopeSearchResult?
+    /// Dedicated LIST-04 source proof. Its cross-read fields contain no AX refs.
+    var row_popup_edit: RowPopupEditProjection?
+    /// Same-read fixed LIST-01 direct-child census; populated only after the
+    /// AXSession confirms the current normal window Source context.
+    var row_revisit: RowRevisitRawProjection?
+    /// Dedicated MODAL Source proof; generic focus/window evidence remains nil.
+    var modal_context: ModalSourceContext?
+    /// Read-only current outcome proof for modal dismissal or category readback.
+    var modal_completion_context: ModalCompletionContext?
+    /// Read-only same-read parent/sheet certificate used only for activation
+    /// while another known application owns system focus.
+    var modal_parent_activation_context: ModalParentActivationContext?
     var menu_anchors: [MenuOpenerAnchor] = []
     var menu_context: MenuContext?
     var focus_context: FocusContext?
@@ -377,11 +443,22 @@ struct Structure: Encodable, Sendable {
     var background_window_context: NativeBackgroundWindowContext?
     /// Independently verified private-document scope; generic completeness is unchanged.
     var owned_document_evidence: OwnedDocumentReceiverEvidence?
+    /// Read-only evidence for the current unsaved TextEdit receiver. It is a
+    /// distinct path-scoped profile and never upgrades generic completeness.
+    var owned_untitled_document_evidence: OwnedUntitledDocumentReceiverEvidence?
+    /// Per-stage first-save evidence; never folded into generic binding.
+    var owned_first_save_source_proof: OwnedFirstSaveSourceProof?
+    /// Independent post-save proof; never accompanied by untitled evidence.
+    var owned_first_save_saved_document_proof: OwnedFirstSaveSavedDocumentProof?
 
     private enum CodingKeys: String, CodingKey {
         case app, global_focus, identity_boundary, windows, active_layer, complete, incomplete_reason, objects
-        case observer_coverage, table_viewports, table_scope_search, menu_anchors, menu_context
+        case observer_coverage, table_viewports, table_scope_search, row_popup_edit, row_revisit
+        case modal_context, modal_completion_context, modal_parent_activation_context
+        case menu_anchors, menu_context
         case focus_context, window_context, background_window_context, owned_document_evidence
+        case owned_untitled_document_evidence
+        case owned_first_save_source_proof, owned_first_save_saved_document_proof
     }
 
     func encode(to encoder: Encoder) throws {
@@ -397,15 +474,28 @@ struct Structure: Encodable, Sendable {
         try values.encode(observer_coverage, forKey: .observer_coverage)
         try values.encode(table_viewports, forKey: .table_viewports)
         try values.encodeIfPresent(table_scope_search, forKey: .table_scope_search)
+        try values.encodeIfPresent(row_popup_edit, forKey: .row_popup_edit)
+        try values.encodeIfPresent(row_revisit, forKey: .row_revisit)
+        try values.encodeIfPresent(modal_context, forKey: .modal_context)
+        try values.encodeIfPresent(modal_completion_context, forKey: .modal_completion_context)
+        try values.encodeIfPresent(modal_parent_activation_context,
+            forKey: .modal_parent_activation_context)
         try values.encode(menu_anchors, forKey: .menu_anchors)
         try values.encodeIfPresent(menu_context, forKey: .menu_context)
         try values.encodeIfPresent(focus_context, forKey: .focus_context)
         try values.encodeIfPresent(window_context, forKey: .window_context)
         try values.encodeIfPresent(background_window_context, forKey: .background_window_context)
         try values.encodeIfPresent(owned_document_evidence, forKey: .owned_document_evidence)
+        try values.encodeIfPresent(owned_untitled_document_evidence,
+            forKey: .owned_untitled_document_evidence)
+        try values.encodeIfPresent(owned_first_save_source_proof,
+            forKey: .owned_first_save_source_proof)
+        try values.encodeIfPresent(owned_first_save_saved_document_proof,
+            forKey: .owned_first_save_saved_document_proof)
     }
 
-    mutating func normalizeSourceProvenance(sequence: UInt64, observedMS: UInt64) {
+    mutating func normalizeSourceProvenance(sequence: UInt64, observedMS: UInt64,
+                                            modalChoiceOpener: ModalMenuAnchor? = nil) {
         for index in menu_anchors.indices {
             menu_anchors[index].verified_source_sequence = sequence
             menu_anchors[index].verified_observed_ms = observedMS
@@ -430,6 +520,31 @@ struct Structure: Encodable, Sendable {
             context.opener.verified_source_sequence = sequence
             context.opener.verified_observed_ms = observedMS
             menu_context = context
+        }
+        if var rowPopup = row_popup_edit {
+            if var anchor = rowPopup.anchor {
+                anchor.verified_source_sequence = sequence
+                anchor.verified_observed_ms = observedMS
+                rowPopup.anchor = anchor
+            }
+            row_popup_edit = rowPopup
+        }
+        if var rowRevisit = row_revisit, var window = rowRevisit.window {
+            window.verified_source_sequence = sequence
+            window.verified_observed_ms = observedMS
+            rowRevisit.window = window
+            row_revisit = rowRevisit
+        }
+        if let context = modal_context {
+            modal_context = context.withProvenance(sequence: sequence, observedMS: observedMS,
+                choiceOpener: modalChoiceOpener)
+        }
+        if let completion = modal_completion_context {
+            modal_completion_context = completion.withProvenance(sequence: sequence, observedMS: observedMS)
+        }
+        if let activation = modal_parent_activation_context {
+            modal_parent_activation_context = activation.withProvenance(
+                sequence: sequence, observedMS: observedMS)
         }
     }
 }
@@ -605,6 +720,34 @@ struct StreamGapResponse: Encodable, Sendable {
 
 func uptimeNs() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 func unixMs() -> UInt64 { UInt64(max(0, Date().timeIntervalSince1970 * 1000)) }
+
+struct NativeClockPair: Equatable, Sendable {
+    let uptimeNs: UInt64
+    let unixMs: UInt64
+}
+
+/// Pair the wall clock with a nearby monotonic sample. A bounded bracket keeps
+/// scheduler pauses from looking like a system wall-clock adjustment to the
+/// Source reader. If three attempts cannot get a tight bracket, the caller
+/// must fail closed instead of publishing an untrusted clock mapping.
+func boundedNativeClockPair(
+    uptime: () -> UInt64 = uptimeNs,
+    wall: () -> UInt64 = unixMs,
+    maxAttempts: Int = 3,
+    maxBracketNs: UInt64 = 20_000_000
+) -> NativeClockPair? {
+    guard (1...3).contains(maxAttempts) else { return nil }
+    for _ in 0..<maxAttempts {
+        let before = uptime()
+        let wallMs = wall()
+        let after = uptime()
+        guard after >= before else { continue }
+        let bracket = after - before
+        guard bracket <= maxBracketNs else { continue }
+        return NativeClockPair(uptimeNs: before + bracket / 2, unixMs: wallMs)
+    }
+    return nil
+}
 
 func validBundleID(_ bundle: String) -> Bool {
     !bundle.isEmpty && bundle.utf8.count <= 256 && bundle.utf8.allSatisfy {

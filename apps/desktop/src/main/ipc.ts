@@ -50,7 +50,7 @@ function requireScopeText(value: unknown, label: string, maxBytes = MAX_SCOPE_TE
   }
 }
 
-function scopedTaskRequest(value: unknown): ScopedTaskRequest {
+export function scopedTaskRequest(value: unknown): ScopedTaskRequest {
   if (!isRecord(value)) throw new Error('refused: invalid scoped task request');
   requireExactKeys(value, ['objective', 'allowed_scope'], [], 'scoped task request');
   const objective = value['objective'];
@@ -236,6 +236,10 @@ export function registerIpc(ipc: IpcMainLike, bridge: HostBridge, trusted: Trust
       guard(event); noArgs(args);
       return bridge.selectFixtureBrowserProfile();
     },
+    [Channels.selectBrowserTextPageProfile]: (event, ...args) => {
+      guard(event); noArgs(args);
+      return bridge.selectFixtureBrowserTextProfile();
+    },
     [Channels.createTask]: (event, text) => {
       guard(event);
       if (safeFrozenTaskCatalogSnapshot(frozenTasks).status.state !== 'empty') {
@@ -245,7 +249,7 @@ export function registerIpc(ipc: IpcMainLike, bridge: HostBridge, trusted: Trust
         throw new Error('refused: a task needs some text of reasonable length');
       }
       command({ command: 'create_task', text });
-      bridge.createTask(text);
+      return bridge.createTask(text);
     },
     [Channels.createScopedTask]: (event, ...args) => {
       guard(event);
@@ -256,7 +260,7 @@ export function registerIpc(ipc: IpcMainLike, bridge: HostBridge, trusted: Trust
       const validated = scopedTaskRequest(args[0]);
       const value = { command: 'create_scoped_task', ...validated };
       command(value);
-      bridge.createScopedTask(validated);
+      return bridge.createScopedTask(validated);
     },
     [Channels.frozenTaskCatalog]: (event, ...args) => {
       guard(event); noArgs(args);
@@ -287,11 +291,69 @@ export function registerIpc(ipc: IpcMainLike, bridge: HostBridge, trusted: Trust
       if (!deepFrozen(resolution.goal) || !deepFrozen(resolution.profile)) {
         throw new Error('refused: the frozen task catalog returned mutable task data');
       }
-      scopedTaskRequest(resolution.goal);
+      if ('allowed_row_scope' in resolution.goal) {
+        if (resolution.profile.suite !== 'fixture' || resolution.profile.task_id !== 'LIST-01'
+            || resolution.profileMetadata.scope_family !== 'list') {
+          throw new Error('refused: row task scope is not supported for this frozen identity');
+        }
+        const value = {
+          command: 'create_frozen_row_task',
+          objective: resolution.goal.objective,
+          allowed_row_scope: resolution.goal.allowed_row_scope,
+          profile: resolution.profile,
+        } satisfies Extract<OperatorCommand, { command: 'create_frozen_row_task' }>;
+        command(value);
+        return bridge.createFrozenRowTask(value);
+      }
+      if ('allowed_row_edit_scope' in resolution.goal) {
+        if (resolution.profile.suite !== 'fixture' || resolution.profile.task_id !== 'LIST-04'
+            || resolution.profileMetadata.scope_family !== 'list') {
+          throw new Error('refused: row-edit task scope is not supported for this frozen identity');
+        }
+        const value = {
+          command: 'create_frozen_row_edit_task',
+          objective: resolution.goal.objective,
+          allowed_row_edit_scope: resolution.goal.allowed_row_edit_scope,
+          profile: resolution.profile,
+        } satisfies Extract<OperatorCommand, { command: 'create_frozen_row_edit_task' }>;
+        command(value);
+        return bridge.createFrozenRowEditTask(value);
+      }
+      if ('allowed_modal_scope' in resolution.goal) {
+        if (resolution.profile.suite !== 'fixture' || !/^MODAL-0[1-3]$/.test(resolution.profile.task_id)
+            || resolution.profileMetadata.scope_family !== 'modal') {
+          throw new Error('refused: modal task scope is not supported for this frozen identity');
+        }
+        const value = {
+          command: 'create_frozen_modal_task',
+          objective: resolution.goal.objective,
+          allowed_modal_scope: resolution.goal.allowed_modal_scope,
+          profile: resolution.profile,
+        } satisfies Extract<OperatorCommand, { command: 'create_frozen_modal_task' }>;
+        command(value);
+        return bridge.createFrozenModalTask(value);
+      }
+      if ('allowed_owned_document_scope' in resolution.goal) {
+        if (resolution.profile.suite !== 'textedit' || !/^TEXTEDIT-(0[1-9]|10)$/.test(resolution.profile.task_id)
+            || resolution.profile.seed !== 1 || resolution.profileMetadata.scope_family !== 'textedit'
+            || !resolution.goal.allowed_owned_document_scope.no_other_files
+            || resolution.goal.allowed_owned_document_scope.initial_state !== 'absent_untitled_first_save') {
+          throw new Error('refused: owned TextEdit task scope is not supported for this frozen identity');
+        }
+        const value = {
+          command: 'create_frozen_owned_document_task',
+          objective: resolution.goal.objective,
+          allowed_owned_document_scope: resolution.goal.allowed_owned_document_scope,
+          profile: resolution.profile,
+        } satisfies Extract<OperatorCommand, { command: 'create_frozen_owned_document_task' }>;
+        command(value);
+        return bridge.createFrozenOwnedDocumentTask(value);
+      }
+      const validated = scopedTaskRequest(resolution.goal);
       const value = {
         command: 'create_frozen_task',
-        objective: resolution.goal.objective,
-        allowed_scope: resolution.goal.allowed_scope,
+        objective: validated.objective,
+        allowed_scope: validated.allowed_scope,
         profile: resolution.profile,
       } satisfies Extract<OperatorCommand, { command: 'create_frozen_task' }>;
       command(value);

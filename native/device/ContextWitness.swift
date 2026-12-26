@@ -48,6 +48,11 @@ struct NativeDeviceContextRowContainerScope: Codable, Sendable, Equatable {
     }
 }
 
+private func nativeRowScopeNameKey(_ value: String) -> String {
+    value.trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased(with: Locale(identifier: "en_US_POSIX"))
+}
+
 struct NativeDeviceContextRowTableScope: Codable, Sendable, Equatable {
     let scroll_path: [NativeDeviceContextRowContainerScope]
     let column_headers: [String]
@@ -63,8 +68,40 @@ struct NativeDeviceContextRowTableScope: Codable, Sendable, Equatable {
             guard !header.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   header.utf8.count <= 256,
                   !header.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return false }
-            let key = bindingLabel(header)
+            let key = nativeRowScopeNameKey(header)
             guard seen.insert(key).inserted else { return false }
+        }
+        return true
+    }
+}
+
+struct NativeDeviceContextRowTargetCondition: Codable, Sendable, Equatable {
+    let column_name: String
+    let value: NativeRowSelectorValue
+
+    private enum CodingKeys: String, CodingKey { case column_name, value }
+
+    var valid: Bool {
+        !column_name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && column_name.utf8.count <= 256
+            && !column_name.unicodeScalars.contains { $0.properties.generalCategory == .control }
+            && value.valid
+    }
+}
+
+struct NativeDeviceContextRowTargetSpec: Codable, Sendable, Equatable {
+    let table_scope: NativeDeviceContextRowTableScope
+    let conditions: [NativeDeviceContextRowTargetCondition]
+
+    private enum CodingKeys: String, CodingKey { case table_scope, conditions }
+
+    var valid: Bool {
+        guard table_scope.valid, !conditions.isEmpty, conditions.count <= 32,
+              conditions.allSatisfy(\.valid) else { return false }
+        var seen = Set<String>()
+        for condition in conditions {
+            guard table_scope.column_headers.contains(condition.column_name),
+                  seen.insert(nativeRowScopeNameKey(condition.column_name)).inserted else { return false }
         }
         return true
     }
@@ -90,7 +127,11 @@ struct NativeDeviceSourceWindowContext: Codable, Sendable, Equatable {
     var valid: Bool {
         nativeID(source_session_id) && session_epoch > 0 && process.valid
             && nativeID(origin_window_id) && origin_window_frame.valid
-            && verified_source_sequence > 0
+            && verified_source_sequence > 0 && verified_observed_ms > 0
+    }
+
+    func matchesSourceProvenance(sequence: UInt64, observedMS: UInt64) -> Bool {
+        valid && verified_source_sequence == sequence && verified_observed_ms == observedMS
     }
 }
 
@@ -257,8 +298,48 @@ func strictNativeRowTableScopeFields(_ raw: Any?) -> Bool {
         guard !header.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               header.utf8.count <= 256,
               !header.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return false }
-        return seen.insert(bindingLabel(header)).inserted
+        return seen.insert(nativeRowScopeNameKey(header)).inserted
     }
+}
+
+func strictNativeRowTargetSpecFields(_ raw: Any?) -> Bool {
+    guard let target = raw as? [String: Any],
+          Set(target.keys) == ["table_scope", "conditions"],
+          strictNativeRowTableScopeFields(target["table_scope"]),
+          let scope = target["table_scope"] as? [String: Any],
+          let headers = scope["column_headers"] as? [String],
+          let conditions = target["conditions"] as? [[String: Any]],
+          !conditions.isEmpty, conditions.count <= 32 else { return false }
+    var seen = Set<String>()
+    for condition in conditions {
+        guard Set(condition.keys) == ["column_name", "value"],
+              let header = condition["column_name"] as? String,
+              !header.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              header.utf8.count <= 256,
+              !header.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
+              headers.contains(header),
+              seen.insert(nativeRowScopeNameKey(header)).inserted,
+              let value = condition["value"] as? [String: Any],
+              Set(value.keys) == ["type", "value"],
+              let kind = value["type"] as? String else { return false }
+        switch kind {
+        case "bool":
+            guard let boolean = value["value"] as? NSNumber,
+                  CFGetTypeID(boolean) == CFBooleanGetTypeID() else { return false }
+        case "text":
+            guard let text = value["value"] as? String, text.utf8.count <= 2048,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !text.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return false }
+        case "number":
+            guard let number = value["value"] as? NSNumber,
+                  CFGetTypeID(number) == CFNumberGetTypeID(), number.doubleValue.isFinite,
+                  number.doubleValue.rounded(.towardZero) == number.doubleValue,
+                  abs(number.doubleValue) <= 1.0e12 else { return false }
+        default:
+            return false
+        }
+    }
+    return true
 }
 
 func nativeWindowRootWitnessMatches(_ expected: NativeDeviceContextWindowRootV1,
@@ -337,7 +418,7 @@ extension NativeBindingReader {
               monotonicMS() < deadline else { return nil }
 
         let app = NativeDeviceContextApp(bundle_id: bundle, pid: UInt32(pid))
-        let windowFacts = NativeDeviceContextWindow(window_id: "window-\(windowID)", title: title,
+        let windowFacts = NativeDeviceContextWindow(window_id: "window-\(windowID)", title: bindingLabel(title),
             frame: frame, kind: .window, modal: false, owner_bundle_id: bundle)
         let root = NativeDeviceContextObject(role: kAXWindowRole, subrole: kAXStandardWindowSubrole,
             label: bindingLabel(title), frame: frame)
@@ -767,6 +848,125 @@ struct NativeDeviceContextTableViewportV1: Codable, Sendable, Equatable {
     }
 }
 
+/// A value-only census used only by the LIST row-viewport preparation/wheel
+/// lane. It records a local viewport and its exact nearest AXScrollArea; it
+/// proves no absence outside the visible rows and grants no row-selection
+/// authority.
+struct NativeDeviceContextTableViewportScrollV1: Codable, Sendable, Equatable {
+    let app: NativeDeviceContextApp
+    let window: NativeDeviceContextWindow
+    let table: NativeDeviceContextObject
+    let target: NativeDeviceContextTarget
+    let scroll_path: [NativeDeviceContextObject]
+    let viewport_frame: HitRect
+    let table_scope: NativeDeviceContextRowTableScope
+    let ordered_columns: [NativeDeviceContextRowColumn]
+    let selector_columns: [NativeDeviceContextRowSelectorColumn]
+    let visible_rows: [NativeDeviceContextVisibleRow]
+
+    private enum CodingKeys: String, CodingKey {
+        case app, window, table, target, scroll_path, viewport_frame, table_scope
+        case ordered_columns, selector_columns, visible_rows
+    }
+
+    var valid: Bool {
+        func contains(_ outer: HitRect, _ inner: HitRect) -> Bool {
+            outer.valid && inner.valid && inner.x >= outer.x && inner.y >= outer.y
+                && inner.x + inner.width <= outer.x + outer.width
+                && inner.y + inner.height <= outer.y + outer.height
+        }
+        func textValid(_ text: String, maximum: Int) -> Bool {
+            text.utf8.count <= maximum
+                && !text.unicodeScalars.contains { $0.properties.generalCategory == .control }
+        }
+        let headerKey: (String) -> String = { bindingLabel($0) }
+
+        guard nativeID(app.bundle_id), app.pid > 0, app.pid <= UInt32(Int32.max),
+              nativeID(window.window_id), window.window_id.hasPrefix("window-"),
+              UInt32(window.window_id.dropFirst("window-".count)).map({ $0 > 0 }) == true,
+              textValid(window.title ?? "", maximum: 512),
+              window.title.map({ bindingLabel($0) == $0 }) ?? true,
+              window.owner_bundle_id == app.bundle_id, window.frame.valid,
+              (window.kind == .window && !window.modal) || (window.kind == .sheet && window.modal),
+              table.role == kAXTableRole, textValid(table.label, maximum: 512),
+              bindingLabel(table.label) == table.label,
+              table.frame.valid,
+              table.frame.rect.intersects(viewport_frame.rect), viewport_frame.valid,
+              contains(window.frame, viewport_frame),
+              target.object.role == kAXScrollAreaRole, target.object.frame.valid,
+              target.object.subrole.map({ textValid($0, maximum: 128) }) ?? true,
+              textValid(target.object.label, maximum: 512),
+              bindingLabel(target.object.label) == target.object.label,
+              target.group.map({ textValid($0, maximum: 512) && bindingLabel($0) == $0 }) ?? true,
+              target.object.frame.rect.intersects(viewport_frame.rect),
+              contains(target.object.frame, viewport_frame),
+              let scrollState = target.scroll, scrollState.valid,
+              scrollState.vertical?.valid == true,
+              table_scope.valid,
+              !scroll_path.isEmpty, scroll_path.count <= 8,
+              scroll_path.count == table_scope.scroll_path.count,
+              scroll_path.last == target.object,
+              !ordered_columns.isEmpty, ordered_columns.count <= NativeRowBindingValidation.maximumColumns,
+              !selector_columns.isEmpty,
+              selector_columns.count <= NativeRowBindingValidation.maximumSelectorConditions,
+              !visible_rows.isEmpty, visible_rows.count <= NativeRowBindingValidation.maximumVisibleRows else {
+            return false
+        }
+
+        for (index, ancestor) in scroll_path.enumerated() {
+            guard ancestor.role == kAXScrollAreaRole, ancestor.frame.valid,
+                  textValid(ancestor.label, maximum: 512),
+                  bindingLabel(ancestor.label) == ancestor.label,
+                  !ancestor.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  contains(window.frame, ancestor.frame), contains(ancestor.frame, viewport_frame),
+                  index == 0 || contains(scroll_path[index - 1].frame, ancestor.frame) else { return false }
+        }
+
+        let exactHeaders = Set(ordered_columns.map(\.header))
+        let scopedHeaders = Set(table_scope.column_headers)
+        guard exactHeaders.count == ordered_columns.count,
+              exactHeaders == scopedHeaders else { return false }
+        var previousColumnIndex: UInt8?
+        var columnIndices = Set<UInt8>()
+        for column in ordered_columns {
+            guard Int(column.ax_index) < NativeRowBindingValidation.maximumColumns,
+                  textValid(column.header, maximum: 256),
+                  !column.header.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  previousColumnIndex.map({ $0 < column.ax_index }) ?? true,
+                  columnIndices.insert(column.ax_index).inserted,
+                  column.frame.valid, table.frame.rect.intersects(column.frame.rect) else { return false }
+            previousColumnIndex = column.ax_index
+        }
+
+        guard Set(selector_columns.map(\.ax_index)).count == selector_columns.count,
+              Set(selector_columns.map { headerKey($0.header) }).count == selector_columns.count else { return false }
+        for selector in selector_columns {
+            guard Int(selector.ax_index) < NativeRowBindingValidation.maximumColumns,
+                  textValid(selector.header, maximum: 256), selector.expected_value.valid,
+                  ordered_columns.contains(where: {
+                      $0.ax_index == selector.ax_index && $0.header == selector.header
+                  }) else { return false }
+        }
+
+        var previousRowIndex: UInt32?
+        var rowIndices = Set<UInt32>()
+        for row in visible_rows {
+            guard rowIndices.insert(row.ax_index).inserted,
+                  previousRowIndex.map({ $0 < row.ax_index }) ?? true,
+                  row.frame.valid, contains(table.frame, row.frame),
+                  row.frame.rect.intersects(viewport_frame.rect),
+                  row.selector_values.count == selector_columns.count,
+                  row.selector_values.allSatisfy(\.valid) else { return false }
+            previousRowIndex = row.ax_index
+            let isTarget = zip(row.selector_values, selector_columns).allSatisfy { pair in
+                pair.0 == pair.1.expected_value
+            }
+            if isTarget { return false }
+        }
+        return true
+    }
+}
+
 enum NativeDeviceContextUnsupportedReason: String, Codable, Sendable, Equatable {
     case tableViewport = "table_viewport"
 }
@@ -902,6 +1102,11 @@ struct NativeDeviceContextBackgroundAXV1: Codable, Sendable, Equatable {
 enum NativeDeviceContextWitness: Codable, Sendable, Equatable {
     case wholeStructureV1(NativeDeviceContextWholeStructure)
     case tableViewportV1(NativeDeviceContextTableViewportV1)
+    case tableViewportScrollV1(NativeDeviceContextTableViewportScrollV1)
+    case rowPopupEditV1(NativeDeviceContextRowPopupEditV1)
+    case rowRevisitNavigationV1(NativeDeviceContextRowRevisitNavigationV1)
+    case modalSheetV1(NativeDeviceContextModalV1)
+    case modalParentActivationV1(NativeDeviceContextModalParentActivationV1)
     case windowRootV1(NativeDeviceContextWindowRootV1)
     case backgroundAxV1(NativeDeviceContextBackgroundAXV1)
     case unsupported(NativeDeviceContextUnsupportedReason)
@@ -911,10 +1116,14 @@ enum NativeDeviceContextWitness: Codable, Sendable, Equatable {
         case sibling_parent_ancestry_index, siblings, target_sibling_index
         case nearest_labelled_group_ancestry_index, scroll_ancestors, menu, focus, table_column
         case table, scroll_path, viewport_frame, ordered_columns, selector_columns, visible_rows
+        case table_scope
+        case stage, status_cell, popup, transition
         case target_row_ax_index, table_ax_enabled, target_ax_enabled, target_selected
         case target_ax_selected_settable, hit_point
+        case children, target_child_index
         case root, source
         case target_context_hash, target_enabled, target_action_names
+        case context
     }
 
     init(from decoder: any Decoder) throws {
@@ -952,6 +1161,59 @@ enum NativeDeviceContextWitness: Codable, Sendable, Equatable {
                 target_selected: try values.decode(Bool.self, forKey: .target_selected),
                 target_ax_selected_settable: try values.decode(Bool.self, forKey: .target_ax_selected_settable),
                 hit_point: try values.decode(NativeDeviceContextPoint.self, forKey: .hit_point)))
+        case "table_viewport_scroll_v1":
+            self = .tableViewportScrollV1(NativeDeviceContextTableViewportScrollV1(
+                app: try values.decode(NativeDeviceContextApp.self, forKey: .app),
+                window: try values.decode(NativeDeviceContextWindow.self, forKey: .window),
+                table: try values.decode(NativeDeviceContextObject.self, forKey: .table),
+                target: try values.decode(NativeDeviceContextTarget.self, forKey: .target),
+                scroll_path: try values.decode([NativeDeviceContextObject].self, forKey: .scroll_path),
+                viewport_frame: try values.decode(HitRect.self, forKey: .viewport_frame),
+                table_scope: try values.decode(NativeDeviceContextRowTableScope.self, forKey: .table_scope),
+                ordered_columns: try values.decode([NativeDeviceContextRowColumn].self, forKey: .ordered_columns),
+                selector_columns: try values.decode([NativeDeviceContextRowSelectorColumn].self, forKey: .selector_columns),
+                visible_rows: try values.decode([NativeDeviceContextVisibleRow].self, forKey: .visible_rows)))
+        case "row_popup_edit_v1":
+            self = .rowPopupEditV1(NativeDeviceContextRowPopupEditV1(
+                stage: try values.decode(NativeDeviceContextRowPopupStage.self, forKey: .stage),
+                app: try values.decode(NativeDeviceContextApp.self, forKey: .app),
+                window: try values.decode(NativeDeviceContextWindow.self, forKey: .window),
+                table: try values.decode(NativeDeviceContextObject.self, forKey: .table),
+                scroll_path: try values.decode([NativeDeviceContextObject].self, forKey: .scroll_path),
+                viewport_frame: try values.decode(HitRect.self, forKey: .viewport_frame),
+                table_scope: try values.decode(NativeDeviceContextRowTableScope.self, forKey: .table_scope),
+                ordered_columns: try values.decode([NativeDeviceContextRowColumn].self, forKey: .ordered_columns),
+                selector_columns: try values.decode([NativeDeviceContextRowSelectorColumn].self, forKey: .selector_columns),
+                visible_rows: try values.decode([NativeDeviceContextRowPopupRow].self, forKey: .visible_rows),
+                status_cell: try values.decode(NativeDeviceContextRowPopupCell.self, forKey: .status_cell),
+                popup: try values.decode(NativeDeviceContextRowPopupControl.self, forKey: .popup)))
+        case "row_revisit_navigation_v1":
+            guard Set(values.allKeys) == Set([.scope, .transition, .app, .window, .root, .source,
+                .children, .target_child_index]) else {
+                throw DecodingError.dataCorruptedError(forKey: .scope, in: values,
+                    debugDescription: "row revisit navigation witness contains unexpected top-level fields")
+            }
+            self = .rowRevisitNavigationV1(NativeDeviceContextRowRevisitNavigationV1(
+                transition: try values.decode(NativeRowRevisitTransition.self, forKey: .transition),
+                app: try values.decode(NativeDeviceContextApp.self, forKey: .app),
+                window: try values.decode(NativeDeviceContextWindow.self, forKey: .window),
+                root: try values.decode(NativeDeviceContextObject.self, forKey: .root),
+                source: try values.decode(NativeDeviceSourceWindowContext.self, forKey: .source),
+                children: try values.decode([NativeDeviceContextRowRevisitChild].self, forKey: .children),
+                target_child_index: try values.decode(UInt8.self, forKey: .target_child_index)))
+        case "modal_sheet_v1":
+            guard Set(values.allKeys) == Set([.scope, .context]) else {
+                throw DecodingError.dataCorruptedError(forKey: .scope, in: values,
+                    debugDescription: "modal witness contains unexpected top-level fields")
+            }
+            self = .modalSheetV1(try values.decode(NativeDeviceContextModalV1.self, forKey: .context))
+        case "modal_parent_activation_v1":
+            guard Set(values.allKeys) == Set([.scope, .context]) else {
+                throw DecodingError.dataCorruptedError(forKey: .scope, in: values,
+                    debugDescription: "modal parent activation witness contains unexpected top-level fields")
+            }
+            self = .modalParentActivationV1(
+                try values.decode(NativeDeviceContextModalParentActivationV1.self, forKey: .context))
         case "window_root_v1":
             self = .windowRootV1(NativeDeviceContextWindowRootV1(
                 app: try values.decode(NativeDeviceContextApp.self, forKey: .app),
@@ -1016,6 +1278,47 @@ enum NativeDeviceContextWitness: Codable, Sendable, Equatable {
             try values.encode(context.target_selected, forKey: .target_selected)
             try values.encode(context.target_ax_selected_settable, forKey: .target_ax_selected_settable)
             try values.encode(context.hit_point, forKey: .hit_point)
+        case .tableViewportScrollV1(let context):
+            try values.encode("table_viewport_scroll_v1", forKey: .scope)
+            try values.encode(context.app, forKey: .app)
+            try values.encode(context.window, forKey: .window)
+            try values.encode(context.table, forKey: .table)
+            try values.encode(context.target, forKey: .target)
+            try values.encode(context.scroll_path, forKey: .scroll_path)
+            try values.encode(context.viewport_frame, forKey: .viewport_frame)
+            try values.encode(context.table_scope, forKey: .table_scope)
+            try values.encode(context.ordered_columns, forKey: .ordered_columns)
+            try values.encode(context.selector_columns, forKey: .selector_columns)
+            try values.encode(context.visible_rows, forKey: .visible_rows)
+        case .rowPopupEditV1(let context):
+            try values.encode("row_popup_edit_v1", forKey: .scope)
+            try values.encode(context.stage, forKey: .stage)
+            try values.encode(context.app, forKey: .app)
+            try values.encode(context.window, forKey: .window)
+            try values.encode(context.table, forKey: .table)
+            try values.encode(context.scroll_path, forKey: .scroll_path)
+            try values.encode(context.viewport_frame, forKey: .viewport_frame)
+            try values.encode(context.table_scope, forKey: .table_scope)
+            try values.encode(context.ordered_columns, forKey: .ordered_columns)
+            try values.encode(context.selector_columns, forKey: .selector_columns)
+            try values.encode(context.visible_rows, forKey: .visible_rows)
+            try values.encode(context.status_cell, forKey: .status_cell)
+            try values.encode(context.popup, forKey: .popup)
+        case .rowRevisitNavigationV1(let context):
+            try values.encode("row_revisit_navigation_v1", forKey: .scope)
+            try values.encode(context.transition, forKey: .transition)
+            try values.encode(context.app, forKey: .app)
+            try values.encode(context.window, forKey: .window)
+            try values.encode(context.root, forKey: .root)
+            try values.encode(context.source, forKey: .source)
+            try values.encode(context.children, forKey: .children)
+            try values.encode(context.target_child_index, forKey: .target_child_index)
+        case .modalSheetV1(let context):
+            try values.encode("modal_sheet_v1", forKey: .scope)
+            try values.encode(context, forKey: .context)
+        case .modalParentActivationV1(let context):
+            try values.encode("modal_parent_activation_v1", forKey: .scope)
+            try values.encode(context, forKey: .context)
         case .windowRootV1(let context):
             try values.encode("window_root_v1", forKey: .scope)
             try values.encode(context.app, forKey: .app)
@@ -1051,12 +1354,40 @@ enum NativeDeviceContextWitness: Codable, Sendable, Equatable {
         "scroll_path", "viewport_frame", "ordered_columns", "selector_columns", "visible_rows",
         "target_row_ax_index", "table_ax_enabled", "target_ax_enabled", "target_selected",
         "target_ax_selected_settable", "hit_point"]
+    static let tableViewportScrollV1Keys: Set<String> = ["scope", "app", "window", "table", "target",
+        "scroll_path", "viewport_frame", "table_scope", "ordered_columns", "selector_columns", "visible_rows"]
+    static let rowPopupEditV1Keys: Set<String> = ["scope", "stage", "app", "window", "table",
+        "scroll_path", "viewport_frame", "table_scope", "ordered_columns", "selector_columns",
+        "visible_rows", "status_cell", "popup"]
+    static let rowRevisitNavigationV1Keys: Set<String> = ["scope", "transition", "app", "window", "root",
+        "source", "children", "target_child_index"]
 
     static let windowRootV1Keys: Set<String> = ["scope", "app", "window", "root", "source"]
     static let backgroundAxV1Keys: Set<String> = ["scope", "app", "window", "root", "target", "ancestry",
         "sibling_parent_ancestry_index", "siblings", "target_sibling_index",
         "nearest_labelled_group_ancestry_index", "source", "target_context_hash",
         "target_enabled", "target_action_names"]
+    static let modalParentActivationV1Keys: Set<String> = ["scope", "context"]
+
+    static let maximumSerializedBytes = 4_096
+    static let tableViewportV1MaximumSerializedBytes = 5_120
+    static let tableViewportScrollV1MaximumSerializedBytes = 5_120
+    static let modalSheetV1MaximumSerializedBytes = NativeDeviceContextModalV1.maximumSerializedBytes
+    static let modalParentActivationV1MaximumSerializedBytes = 4 * 1024
+    static let rowRevisitNavigationV1MaximumSerializedBytes = NativeDeviceContextRowRevisitNavigationV1.maximumSerializedBytes
+
+    static func maximumSerializedBytes(forScope scope: String) -> Int {
+        if scope == "table_viewport_v1" {
+            return tableViewportV1MaximumSerializedBytes
+        }
+        if scope == "table_viewport_scroll_v1" || scope == "row_popup_edit_v1" {
+            return tableViewportScrollV1MaximumSerializedBytes
+        }
+        if scope == "row_revisit_navigation_v1" { return rowRevisitNavigationV1MaximumSerializedBytes }
+        if scope == "modal_sheet_v1" { return modalSheetV1MaximumSerializedBytes }
+        if scope == "modal_parent_activation_v1" { return modalParentActivationV1MaximumSerializedBytes }
+        return maximumSerializedBytes
+    }
 
     var supportsNativeInput: Bool {
         if case .wholeStructureV1 = self { return true }
@@ -1069,6 +1400,16 @@ enum NativeDeviceContextWitness: Codable, Sendable, Equatable {
             return true
         case .tableViewportV1(let context):
             return action == "ax_set_selected_true" && context.valid
+        case .tableViewportScrollV1(let context):
+            return (action == "scroll" || action == "row_viewport_scroll_prepare") && context.valid
+        case .rowPopupEditV1(let context):
+            return ["ax_show_menu", "ax_menu_press"].contains(action) && context.valid
+        case .rowRevisitNavigationV1(let context):
+            return action == "ax_press" && context.validShape
+        case .modalSheetV1(let context):
+            return ["ax_press", "ax_show_menu", "ax_menu_press"].contains(action) && context.validShape
+        case .modalParentActivationV1(let context):
+            return action == "activate_window" && context.validShape
         case .windowRootV1(let context):
             return action == "activate_window" && context.valid
         case .backgroundAxV1(let context):
@@ -1079,8 +1420,27 @@ enum NativeDeviceContextWitness: Codable, Sendable, Equatable {
     }
 
     var valid: Bool {
-        guard let encoded = try? JSONEncoder().encode(self), encoded.count <= 4096 else { return false }
+        let scope: String
+        switch self {
+        case .wholeStructureV1: scope = "whole_structure_v1"
+        case .tableViewportV1: scope = "table_viewport_v1"
+        case .tableViewportScrollV1: scope = "table_viewport_scroll_v1"
+        case .rowPopupEditV1: scope = "row_popup_edit_v1"
+        case .rowRevisitNavigationV1: scope = "row_revisit_navigation_v1"
+        case .modalSheetV1: scope = "modal_sheet_v1"
+        case .modalParentActivationV1: scope = "modal_parent_activation_v1"
+        case .windowRootV1: scope = "window_root_v1"
+        case .backgroundAxV1: scope = "background_ax_v1"
+        case .unsupported: scope = "unsupported"
+        }
+        guard let encoded = try? JSONEncoder().encode(self),
+              encoded.count <= Self.maximumSerializedBytes(forScope: scope) else { return false }
         if case .tableViewportV1(let context) = self { return context.valid }
+        if case .tableViewportScrollV1(let context) = self { return context.valid }
+        if case .rowPopupEditV1(let context) = self { return context.valid }
+        if case .rowRevisitNavigationV1(let context) = self { return context.validShape }
+        if case .modalSheetV1(let context) = self { return context.validShape }
+        if case .modalParentActivationV1(let context) = self { return context.validShape }
         if case .windowRootV1(let context) = self { return context.valid }
         if case .backgroundAxV1(let context) = self { return context.valid }
         guard case .wholeStructureV1(let context) = self else {
@@ -1169,6 +1529,31 @@ enum NativeDeviceContextWitness: Codable, Sendable, Equatable {
         return context
     }
 
+    var tableViewportScroll: NativeDeviceContextTableViewportScrollV1? {
+        guard case .tableViewportScrollV1(let context) = self else { return nil }
+        return context
+    }
+
+    var rowPopupEdit: NativeDeviceContextRowPopupEditV1? {
+        guard case .rowPopupEditV1(let context) = self else { return nil }
+        return context
+    }
+
+    var rowRevisitNavigation: NativeDeviceContextRowRevisitNavigationV1? {
+        guard case .rowRevisitNavigationV1(let context) = self else { return nil }
+        return context
+    }
+
+    var modalSheet: NativeDeviceContextModalV1? {
+        guard case .modalSheetV1(let context) = self else { return nil }
+        return context
+    }
+
+    var modalParentActivation: NativeDeviceContextModalParentActivationV1? {
+        guard case .modalParentActivationV1(let context) = self else { return nil }
+        return context
+    }
+
     var windowRootV1: NativeDeviceContextWindowRootV1? {
         guard case .windowRootV1(let context) = self else { return nil }
         return context
@@ -1187,6 +1572,16 @@ enum NativeDeviceContextWitness: Codable, Sendable, Equatable {
             return tableColumn.valid && action == "ax_press"
         case .tableViewportV1(let context):
             return context.valid && action == "ax_set_selected_true"
+        case .tableViewportScrollV1(let context):
+            return context.valid && (action == "scroll" || action == "row_viewport_scroll_prepare")
+        case .rowPopupEditV1(let context):
+            return context.valid && ["ax_show_menu", "ax_menu_press"].contains(action)
+        case .rowRevisitNavigationV1(let context):
+            return context.validShape && action == "ax_press"
+        case .modalSheetV1(let context):
+            return context.validShape && ["ax_press", "ax_show_menu", "ax_menu_press"].contains(action)
+        case .modalParentActivationV1(let context):
+            return context.validShape && action == "activate_window"
         case .windowRootV1(let context):
             return context.valid && action == "activate_window"
         case .backgroundAxV1(let context):
@@ -1224,6 +1619,68 @@ enum NativeDeviceContextWitness: Codable, Sendable, Equatable {
                 && binding.ancestor_roles.last == kAXTableRole
                 && binding.ancestor_roles.filter { $0 == kAXTableRole }.count == 1
                 && context.scroll_path.map(\.role) == sourceScrollRoles
+        case .tableViewportScrollV1(let context):
+            let sourceScrollRoles = binding.ancestor_roles.filter { $0 == kAXScrollAreaRole }
+            return context.app.bundle_id == binding.app && context.app.pid == binding.app_pid
+                && context.window.window_id == binding.window_id
+                && context.target.object.role == binding.role
+                && context.target.object.subrole == binding.subrole
+                && context.target.object.label == binding.label
+                && context.target.group == binding.group
+                && context.target.object.frame == displayFrame
+                && displayFrame.rounded == binding.frame
+                && binding.role == kAXScrollAreaRole
+                && context.scroll_path.dropLast().map(\.role) == sourceScrollRoles
+        case .rowPopupEditV1(let context):
+            guard context.valid else { return false }
+            switch context.stage {
+            case .opener:
+                return context.popup.fingerprint.matchesRowPopupFingerprint(binding,
+                    nearestScrollContainer: context.popup.nearest_scroll_container)
+                    && context.popup.frame == displayFrame
+            case .choice(let menuFingerprint, let menuFrame, _, _):
+                return binding.role == kAXMenuItemRole
+                    && binding.app == context.app.bundle_id && binding.app_pid == context.app.pid
+                    && binding.window_id == context.window.window_id
+                    && binding.ancestor_roles == menuFingerprint.ancestor_roles + [kAXMenuRole]
+                    && menuFrame.contains(x: displayFrame.x + displayFrame.width / 2,
+                        y: displayFrame.y + displayFrame.height / 2)
+            }
+        case .rowRevisitNavigationV1(let context):
+            guard context.validShape, let target = context.target else { return false }
+            return context.app.bundle_id == binding.app && context.app.pid == binding.app_pid
+                && context.window.window_id == binding.window_id
+                && target.object.role == binding.role
+                && target.object.subrole == binding.subrole
+                && target.object.label == binding.label
+                && target.group == binding.group
+                && target.object.frame == displayFrame
+                && displayFrame.rounded == binding.frame
+                && binding.role == kAXRadioButtonRole && binding.subrole == nil
+                && binding.ancestor_roles == [kAXWindowRole]
+                && UInt32(context.target_child_index) == binding.sibling_index
+                && binding.scroll_container == nil
+        case .modalSheetV1(let context):
+            guard context.validShape else { return false }
+            switch context.stage {
+            case .button(let target), .categoryOpener(let target):
+                return target.matches(binding) && target.frame == displayFrame.rounded
+                    && displayFrame == context.controls[0].frame
+            case .categoryChoice(_, _, let menuFrame, _, let items):
+                return items.contains(where: { $0.fingerprint.matches(binding)
+                    && $0.frame == displayFrame && menuFrame.contains(
+                        x: displayFrame.x + displayFrame.width / 2,
+                        y: displayFrame.y + displayFrame.height / 2) })
+            }
+        case .modalParentActivationV1(let context):
+            return context.validShape && context.parent.window_id == binding.window_id
+                && context.app.bundle_id == binding.app && context.app.pid == binding.app_pid
+                && context.parent.kind == .window && !context.parent.modal
+                && binding.role == kAXWindowRole && binding.subrole == kAXStandardWindowSubrole
+                && binding.ancestor_roles.isEmpty && binding.group == nil
+                && binding.label.isEmpty && binding.sibling_index == 0
+                && context.parent.frame == displayFrame
+                && displayFrame.rounded == binding.frame
         case .windowRootV1(let context):
             return nativeWindowRootWitnessMatches(context,
                 actual: NativeDeviceContextWindowRootFacts(app: context.app,
@@ -1246,17 +1703,43 @@ enum NativeDeviceContextWitness: Codable, Sendable, Equatable {
     }
 
     func matchesScopes(menuScope: NativeMenuBindingScope?,
-                       focusScope: NativeFocusedControlScope?) -> Bool {
+                       focusScope: NativeFocusedControlScope?,
+                       rowPopupScope: NativeRowPopupBindingScope? = nil,
+                       modalScope: NativeModalBindingScope? = nil,
+                       modalAllowedScope: NativeModalAllowedScope? = nil) -> Bool {
         if case .windowRootV1(let context) = self {
-            return context.valid && menuScope == nil && focusScope == nil
+            return context.valid && menuScope == nil && focusScope == nil && rowPopupScope == nil && modalScope == nil
         }
         if case .tableViewportV1(let context) = self {
-            return context.valid && menuScope == nil && focusScope == nil
+            return context.valid && menuScope == nil && focusScope == nil && rowPopupScope == nil && modalScope == nil
+        }
+        if case .tableViewportScrollV1(let context) = self {
+            return context.valid && menuScope == nil && focusScope == nil && rowPopupScope == nil && modalScope == nil
+        }
+        if case .rowPopupEditV1(let context) = self {
+            guard menuScope == nil, focusScope == nil, modalScope == nil, modalAllowedScope == nil,
+                  let rowPopupScope else { return false }
+            return context.valid && rowPopupScope.matchesStage(context)
+        }
+        if case .rowRevisitNavigationV1(let context) = self {
+            return context.validShape && menuScope == nil && focusScope == nil
+                && rowPopupScope == nil && modalScope == nil && modalAllowedScope == nil
+        }
+        if case .modalSheetV1(let context) = self {
+            guard let modalScope, let modalAllowedScope, menuScope == nil, focusScope == nil,
+                  rowPopupScope == nil else { return false }
+            return context.valid(for: modalAllowedScope)
+                && modalScope.matchesStage(context, allowed: modalAllowedScope)
+        }
+        if case .modalParentActivationV1(let context) = self {
+            return context.validShape && menuScope == nil && focusScope == nil
+                && rowPopupScope == nil && modalScope == nil && modalAllowedScope == nil
         }
         if case .backgroundAxV1(let context) = self {
-            return context.valid && menuScope == nil && focusScope == nil
+            return context.valid && menuScope == nil && focusScope == nil && rowPopupScope == nil && modalScope == nil
         }
         guard case .wholeStructureV1(let context) = self else { return false }
+        guard rowPopupScope == nil, modalScope == nil, modalAllowedScope == nil else { return false }
         if let menuScope {
             guard let menu = context.menu else { return false }
             switch (menuScope, menu) {
@@ -1572,6 +2055,21 @@ func strictNativeDeviceContextWitnessFields(_ raw: Any?) -> Bool {
               !values.isEmpty, values.count <= 32 else { return false }
         return values.allSatisfy(uiValue)
     }
+    func rowPopupVisibleRow(_ raw: Any?) -> Bool {
+        guard let value = object(raw, keys: ["ax_index", "frame", "selected", "selector_values"]),
+              smallIndex(value["ax_index"], maximum: Int(UInt32.max)) != nil,
+              frame(value["frame"]), jsonBoolean(value["selected"]),
+              let values = value["selector_values"] as? [Any],
+              !values.isEmpty, values.count <= 32 else { return false }
+        return values.allSatisfy(uiValue)
+    }
+    func rowPopupMenuItem(_ raw: Any?) -> Bool {
+        guard let value = object(raw, keys: ["fingerprint", "frame", "label", "direct_child", "enabled", "in_view"]),
+              fingerprint(value["fingerprint"]), frame(value["frame"]),
+              value["label"] is String, jsonBoolean(value["direct_child"]),
+              jsonBoolean(value["enabled"]), jsonBoolean(value["in_view"]) else { return false }
+        return true
+    }
     func point(_ raw: Any?) -> Bool {
         guard let value = object(raw, keys: ["x", "y"]) else { return false }
         return boundedFloat(value["x"], maximum: 100_000)
@@ -1681,16 +2179,273 @@ func strictNativeDeviceContextWitnessFields(_ raw: Any?) -> Bool {
               jsonBoolean(value["target_selected"]), jsonBoolean(value["target_ax_selected_settable"]) else { return false }
         return true
     }
+    func tableViewportScroll(_ raw: Any?) -> Bool {
+        guard let value = object(raw, keys: NativeDeviceContextWitness.tableViewportScrollV1Keys),
+              let app = object(value["app"], keys: ["bundle_id", "pid"]),
+              let window = object(value["window"], keys: ["window_id", "title", "frame", "kind", "modal", "owner_bundle_id"]),
+              let table = object(value["table"], keys: ["role", "subrole", "label", "frame"]),
+              let target = object(value["target"], keys: ["object", "group", "scroll"]),
+              let targetObject = object(target["object"], keys: ["role", "subrole", "label", "frame"]),
+              let targetScroll = object(target["scroll"], keys: ["horizontal", "vertical"]),
+              let scrollPath = value["scroll_path"] as? [Any],
+              let orderedColumns = value["ordered_columns"] as? [Any],
+              let selectorColumns = value["selector_columns"] as? [Any],
+              let visibleRows = value["visible_rows"] as? [Any] else { return false }
+        guard app["bundle_id"] is String && app["pid"] is NSNumber,
+              window["window_id"] is String && optionalString(window["title"])
+                && frame(window["frame"])
+                && ["window", "sheet"].contains(window["kind"] as? String ?? "")
+                && jsonBoolean(window["modal"]) && window["owner_bundle_id"] is String,
+              objectNode(table), objectNode(targetObject), optionalString(target["group"]),
+              targetObject["role"] as? String == kAXScrollAreaRole,
+              frame(value["viewport_frame"]),
+              strictNativeRowTableScopeFields(value["table_scope"]),
+              !scrollPath.isEmpty, scrollPath.count <= 8, scrollPath.allSatisfy(objectNode),
+              !orderedColumns.isEmpty, orderedColumns.count <= 64, orderedColumns.allSatisfy(rowColumn),
+              !selectorColumns.isEmpty, selectorColumns.count <= 32, selectorColumns.allSatisfy(selectorColumn),
+              !visibleRows.isEmpty, visibleRows.count <= 256, visibleRows.allSatisfy(visibleRow),
+              scrollState(target["scroll"]), targetScroll["vertical"] is [String: Any] else { return false }
+        return true
+    }
+    func rowPopupEdit(_ raw: Any?) -> Bool {
+        guard let value = object(raw, keys: NativeDeviceContextWitness.rowPopupEditV1Keys),
+              let app = object(value["app"], keys: ["bundle_id", "pid"]),
+              let window = object(value["window"], keys: ["window_id", "title", "frame", "kind", "modal", "owner_bundle_id"]),
+              let scrollPath = value["scroll_path"] as? [Any],
+              let columns = value["ordered_columns"] as? [Any],
+              let selectors = value["selector_columns"] as? [Any],
+              let rows = value["visible_rows"] as? [Any],
+              let statusCell = object(value["status_cell"], keys: ["row_ax_index", "column_ax_index", "header", "frame", "value"]),
+              let popup = object(value["popup"], keys: ["fingerprint", "frame", "enabled", "in_view",
+                  "show_menu_action_available", "nearest_scroll_container", "current_value"]),
+              let nearestScrollContainer = popup["nearest_scroll_container"] as? String,
+              let stage = value["stage"] as? [String: Any],
+              let stageKind = stage["kind"] as? String else { return false }
+        let stageValid: Bool
+        if stageKind == "opener" {
+            stageValid = Set(stage.keys) == ["kind"]
+        } else if stageKind == "choice" {
+            guard Set(stage.keys) == ["kind", "menu_fingerprint", "menu_frame", "drawing_window", "items"],
+                  let drawing = object(stage["drawing_window"], keys: ["window_id", "owner_pid", "layer", "frame"]),
+                  let items = stage["items"] as? [Any], !items.isEmpty, items.count <= 8 else { return false }
+            stageValid = fingerprint(stage["menu_fingerprint"]) && frame(stage["menu_frame"])
+                && drawing["window_id"] is NSNumber && drawing["owner_pid"] is NSNumber
+                && drawing["layer"] is NSNumber && frame(drawing["frame"])
+                && items.allSatisfy(rowPopupMenuItem)
+        } else {
+            return false
+        }
+        return stageValid
+            && app["bundle_id"] is String && app["pid"] is NSNumber
+            && window["window_id"] is String && optionalString(window["title"])
+            && frame(window["frame"]) && ["window", "sheet"].contains(window["kind"] as? String ?? "")
+            && jsonBoolean(window["modal"]) && window["owner_bundle_id"] is String
+            && objectNode(value["table"]) && strictNativeRowTableScopeFields(value["table_scope"])
+            && frame(value["viewport_frame"])
+            && !scrollPath.isEmpty && scrollPath.count <= 8 && scrollPath.allSatisfy(objectNode)
+            && !columns.isEmpty && columns.count <= 64 && columns.allSatisfy(rowColumn)
+            && !selectors.isEmpty && selectors.count <= 32 && selectors.allSatisfy(selectorColumn)
+            && !rows.isEmpty && rows.count <= 32 && rows.allSatisfy(rowPopupVisibleRow)
+            && smallIndex(statusCell["row_ax_index"], maximum: Int(UInt32.max)) != nil
+            && smallIndex(statusCell["column_ax_index"], maximum: 63) != nil
+            && statusCell["header"] is String && frame(statusCell["frame"]) && uiValue(statusCell["value"])
+            && fingerprint(popup["fingerprint"]) && frame(popup["frame"])
+            && jsonBoolean(popup["enabled"]) && jsonBoolean(popup["in_view"])
+            && jsonBoolean(popup["show_menu_action_available"])
+            && !nearestScrollContainer.isEmpty && nearestScrollContainer.utf8.count <= 256
+            && bindingLabel(nearestScrollContainer) == nearestScrollContainer
+            && uiValue(popup["current_value"])
+    }
+    func modalWindow(_ raw: Any?) -> Bool {
+        guard let value = object(raw, keys: ["window_id", "title", "frame", "kind", "modal", "owner_bundle_id"]) else { return false }
+        return value["window_id"] is String && optionalString(value["title"])
+            && frame(value["frame"]) && ["window", "sheet"].contains(value["kind"] as? String ?? "")
+            && jsonBoolean(value["modal"]) && value["owner_bundle_id"] is String
+    }
+    func modalControl(_ raw: Any?) -> Bool {
+        guard let value = object(raw, keys: ["fingerprint", "frame", "enabled", "in_view", "secure", "actions", "value"]),
+              fingerprint(value["fingerprint"]), frame(value["frame"]),
+              jsonBoolean(value["enabled"]), jsonBoolean(value["in_view"]), jsonBoolean(value["secure"]),
+              let actions = value["actions"] as? [Any], actions.count <= 8,
+              actions.allSatisfy({ $0 is String }),
+              value["value"] is NSNull || uiValue(value["value"]) else { return false }
+        return true
+    }
+    func modalMenuItem(_ raw: Any?) -> Bool {
+        guard let value = object(raw, keys: ["fingerprint", "label", "frame", "direct_child", "enabled", "in_view"]),
+              fingerprint(value["fingerprint"]), value["label"] is String, frame(value["frame"]),
+              jsonBoolean(value["direct_child"]), jsonBoolean(value["enabled"]),
+              jsonBoolean(value["in_view"]) else { return false }
+        return true
+    }
+    func modalSheetWindowFacts(_ raw: Any?) -> Bool {
+        guard let value = object(raw, keys: ["window", "parent_window_id", "ax_modal", "focused"]),
+              modalWindow(value["window"]), value["parent_window_id"] is String,
+              ["absent", "false"].contains(value["ax_modal"] as? String ?? ""),
+              jsonBoolean(value["focused"]) else { return false }
+        return true
+    }
+    func modalStage(_ raw: Any?) -> Bool {
+        guard let stage = raw as? [String: Any], let kind = stage["kind"] as? String else { return false }
+        switch kind {
+        case "button", "category_opener":
+            return Set(stage.keys) == ["kind", "target"] && fingerprint(stage["target"])
+        case "category_choice":
+            guard Set(stage.keys) == ["kind", "opener", "menu", "menu_frame", "drawing_window", "items"],
+                  fingerprint(stage["opener"]), fingerprint(stage["menu"]), frame(stage["menu_frame"]),
+                  let drawing = object(stage["drawing_window"], keys: ["window_id", "owner_pid", "layer", "frame"]),
+                  drawing["window_id"] is NSNumber, drawing["owner_pid"] is NSNumber,
+                  drawing["layer"] is NSNumber, frame(drawing["frame"]),
+                  let items = stage["items"] as? [Any], items.count == 3 else { return false }
+            return items.allSatisfy(modalMenuItem)
+        default: return false
+        }
+    }
+    func modalWitness(_ raw: Any?) -> Bool {
+        guard let value = object(raw, keys: ["scope", "context"]), value["scope"] as? String == "modal_sheet_v1",
+              let context = object(value["context"], keys: ["stage", "app", "parent", "sheet", "focused_window_id",
+                  "controls_complete", "controls", "verified_source_sequence", "verified_observed_ms"]),
+              modalStage(context["stage"]),
+              let app = object(context["app"], keys: ["bundle_id", "pid"]),
+              app["bundle_id"] is String, app["pid"] is NSNumber,
+              modalWindow(context["parent"]), modalSheetWindowFacts(context["sheet"]),
+              context["focused_window_id"] is String, jsonBoolean(context["controls_complete"]),
+              let controls = context["controls"] as? [Any], controls.count == 1,
+              controls.allSatisfy(modalControl),
+              unsignedInteger(context["verified_source_sequence"]) != nil,
+              unsignedInteger(context["verified_observed_ms"], allowZero: true) != nil else { return false }
+        return true
+    }
+    func modalParentActivationWitness(_ raw: Any?) -> Bool {
+        guard let value = object(raw, keys: NativeDeviceContextWitness.modalParentActivationV1Keys),
+              value["scope"] as? String == "modal_parent_activation_v1",
+              let context = object(value["context"], keys: [
+                "app", "source_session_id", "session_epoch", "process", "parent", "sheet", "census",
+                "verified_source_sequence", "verified_observed_ms",
+              ]),
+              let app = object(context["app"], keys: ["bundle_id", "pid"]),
+              let process = object(context["process"], keys: ["pid", "start_seconds", "start_micros"]),
+              let parent = object(context["parent"], keys: ["window_id", "frame", "z_index", "kind", "modal"]),
+              let sheet = object(context["sheet"], keys: ["window_id", "parent_window_id", "frame", "z_index", "kind", "modal", "ax_modal"]),
+              let census = object(context["census"], keys: ["complete", "scanned_nodes", "interactive_controls", "matching_scope_controls", "secure_nodes"]),
+              let bundleID = app["bundle_id"] as? String,
+              let appPID = unsignedInteger(app["pid"]), appPID > 0, appPID <= UInt64(Int32.max),
+              let sourceSessionID = context["source_session_id"] as? String,
+              let sessionEpoch = unsignedInteger(context["session_epoch"]),
+              let processPID = unsignedInteger(process["pid"]),
+              let startSeconds = unsignedInteger(process["start_seconds"]),
+              let startMicros = unsignedInteger(process["start_micros"], allowZero: true),
+              let parentID = parent["window_id"] as? String,
+              let parentZ = unsignedInteger(parent["z_index"], allowZero: true),
+              let sheetID = sheet["window_id"] as? String,
+              let sheetParentID = sheet["parent_window_id"] as? String,
+              let sheetZ = unsignedInteger(sheet["z_index"], allowZero: true),
+              let scanned = unsignedInteger(census["scanned_nodes"]),
+              let interactive = unsignedInteger(census["interactive_controls"], allowZero: true),
+              let matching = unsignedInteger(census["matching_scope_controls"], allowZero: true),
+              let secure = unsignedInteger(census["secure_nodes"], allowZero: true),
+              unsignedInteger(context["verified_source_sequence"]) != nil,
+              unsignedInteger(context["verified_observed_ms"]) != nil else { return false }
+
+        func canonicalWindowID(_ value: String) -> Bool {
+            guard value.hasPrefix("window-"),
+                  let number = UInt32(value.dropFirst("window-".count)), number > 0 else { return false }
+            return value == "window-\(number)"
+        }
+        return bundleID == "com.lingxi.computer-user.mvp-fixture" && processPID == appPID
+            && startSeconds > 0 && startMicros < 1_000_000
+            && nativeID(sourceSessionID) && sessionEpoch > 0
+            && canonicalWindowID(parentID) && canonicalWindowID(sheetID)
+            && sheetParentID == parentID && parentID != sheetID && sheetZ < parentZ
+            && parent["kind"] as? String == "window"
+            && sheet["kind"] as? String == "sheet"
+            && parent["frame"].map(frame) == true && sheet["frame"].map(frame) == true
+            && jsonBoolean(parent["modal"]) && parent["modal"] as? Bool == false
+            && jsonBoolean(sheet["modal"]) && sheet["modal"] as? Bool == true
+            && ["absent", "false"].contains(sheet["ax_modal"] as? String ?? "")
+            && jsonBoolean(census["complete"]) && census["complete"] as? Bool == true
+            && (1...128).contains(scanned) && interactive == 1 && matching == 1 && secure == 0
+    }
+    func rowRevisitNavigationWitness(_ raw: Any?) -> Bool {
+        guard let value = object(raw, keys: NativeDeviceContextWitness.rowRevisitNavigationV1Keys),
+              let transition = value["transition"] as? String,
+              ["home_to_away", "away_to_home"].contains(transition),
+              let app = object(value["app"], keys: ["bundle_id", "pid"]),
+              let window = object(value["window"], keys: ["window_id", "title", "frame", "kind", "modal", "owner_bundle_id"]),
+              let root = object(value["root"], keys: ["role", "subrole", "label", "frame"]),
+              let source = object(value["source"], keys: ["source_session_id", "session_epoch", "process",
+                  "origin_window_id", "origin_window_frame", "verified_source_sequence", "verified_observed_ms"]),
+              let process = object(source["process"], keys: ["pid", "start_seconds", "start_micros"]),
+              let children = value["children"] as? [Any], (2...64).contains(children.count),
+              let appBundle = app["bundle_id"] as? String,
+              let appPID = unsignedInteger(app["pid"]), appPID > 0, appPID <= UInt64(Int32.max),
+              let windowID = window["window_id"] as? String,
+              window["title"] is NSNull,
+              let ownerBundle = window["owner_bundle_id"] as? String,
+              let processPID = unsignedInteger(process["pid"]),
+              let startSeconds = unsignedInteger(process["start_seconds"]),
+              let startMicros = unsignedInteger(process["start_micros"], allowZero: true),
+              let sessionID = source["source_session_id"] as? String,
+              let sessionEpoch = unsignedInteger(source["session_epoch"]),
+              let originWindowID = source["origin_window_id"] as? String,
+              let sequence = unsignedInteger(source["verified_source_sequence"]),
+              let observed = unsignedInteger(source["verified_observed_ms"], allowZero: true),
+              let childIndex = smallIndex(value["target_child_index"], maximum: 63) else { return false }
+
+        func rowRevisitChild(_ raw: Any?) -> Bool {
+            guard let child = object(raw, keys: ["object", "secure", "enabled", "in_view", "group",
+                    "has_scroll", "selected", "press_action"]),
+                  objectNode(child["object"]), jsonBoolean(child["secure"]),
+                  child["enabled"] is NSNull || jsonBoolean(child["enabled"]),
+                  jsonBoolean(child["in_view"]),
+                  optionalString(child["group"]), jsonBoolean(child["has_scroll"]),
+                  child["selected"] is NSNull || jsonBoolean(child["selected"]),
+                  jsonBoolean(child["press_action"]) else { return false }
+            return true
+        }
+
+        guard appBundle == "com.lingxi.computer-user.mvp-fixture", processPID == appPID,
+              startSeconds > 0, startMicros < 1_000_000,
+              nativeID(windowID), windowID.hasPrefix("window-"),
+              UInt32(windowID.dropFirst("window-".count)).map({ $0 > 0 }) == true,
+              ownerBundle == appBundle, window["kind"] as? String == "window",
+              jsonBoolean(window["modal"]), window["modal"] as? Bool == false,
+              frame(window["frame"]), frame(root["frame"]), frame(source["origin_window_frame"]),
+              root["role"] as? String == kAXWindowRole,
+              root["subrole"] as? String == kAXStandardWindowSubrole,
+              sameFrame(root["frame"], window["frame"]),
+              nativeID(sessionID), sessionEpoch > 0,
+              originWindowID == windowID, sameFrame(source["origin_window_frame"], window["frame"]),
+              sequence > 0, observed > 0, observed <= 9_007_199_254_740_991,
+              children.allSatisfy(rowRevisitChild), smallIndex(value["target_child_index"], maximum: 63) == childIndex,
+              children.filter({
+                  guard let child = $0 as? [String: Any],
+                        let object = child["object"] as? [String: Any] else { return false }
+                  return object["role"] as? String == kAXRadioButtonRole
+              }).count == 2 else { return false }
+        return true
+    }
 
     guard let value = raw as? [String: Any], let scope = value["scope"] as? String,
           JSONSerialization.isValidJSONObject(value),
-          let encoded = try? JSONSerialization.data(withJSONObject: value), encoded.count <= 4096 else { return false }
+          let encoded = try? JSONSerialization.data(withJSONObject: value),
+          encoded.count <= NativeDeviceContextWitness.maximumSerializedBytes(forScope: scope) else { return false }
     switch scope {
     case "unsupported":
         guard Set(value.keys) == ["scope", "reason"] else { return false }
         return (value["reason"] as? String) == "table_viewport"
     case "table_viewport_v1":
         return tableViewport(value)
+    case "table_viewport_scroll_v1":
+        return tableViewportScroll(value)
+    case "row_popup_edit_v1":
+        return rowPopupEdit(value)
+    case "row_revisit_navigation_v1":
+        return rowRevisitNavigationWitness(value)
+    case "modal_sheet_v1":
+        return modalWitness(value)
+    case "modal_parent_activation_v1":
+        return modalParentActivationWitness(value)
     case "window_root_v1":
         guard Set(value.keys) == NativeDeviceContextWitness.windowRootV1Keys,
               let app = object(value["app"], keys: ["bundle_id", "pid"]),

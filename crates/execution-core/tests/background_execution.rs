@@ -166,6 +166,8 @@ fn observation_with(
         device_context: derived.device_context,
         menu_scope: None,
         focus_scope: None,
+        row_popup_scope: None,
+        modal_scope: None,
     };
     Observation {
         observation_id: format!("background-observation-{sequence}"),

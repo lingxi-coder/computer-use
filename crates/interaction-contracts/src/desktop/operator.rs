@@ -11,8 +11,9 @@ use super::source::{
     FrameStatus, SourceBackgroundWindowContext, SourceHealth, SourceWindowContext, validate_menu_id,
 };
 use super::task::{
-    AllowedControlScope, ConfirmationScope, ExpectedValue, FrozenTaskProfile, RootState,
-    RowTableScope, RowTargetSpec, ScopedCommitBinding, ScopedCommitKind, ScopedUiRevisit,
+    AllowedControlScope, AllowedModalScope, AllowedOwnedDocumentScope, AllowedRowEditScope,
+    AllowedRowScope, ConfirmationScope, ExpectedValue, FrozenTaskProfile, RootState, RowTableScope,
+    RowTargetSpec, ScopedCommitBinding, ScopedCommitKind, ScopedUiRevisit,
 };
 
 /// Largest exactly representable integer accepted for Operator structure identity.
@@ -46,6 +47,36 @@ pub enum OperatorCommand {
         allowed_scope: AllowedControlScope,
         profile: FrozenTaskProfile,
     },
+    /// Main supplies a pinned LIST row objective, with its exact public row
+    /// scope stored separately from the planner's frozen goal.
+    CreateFrozenRowTask {
+        objective: String,
+        allowed_row_scope: AllowedRowScope,
+        profile: FrozenTaskProfile,
+    },
+    /// Main supplies the exact public row and cell value selected from its
+    /// pinned LIST-04 catalog. The Host re-resolves the registered popup
+    /// profile before compiling or permitting any action.
+    CreateFrozenRowEditTask {
+        objective: String,
+        allowed_row_edit_scope: AllowedRowEditScope,
+        profile: FrozenTaskProfile,
+    },
+    /// A typed MODAL fixture request. Host validation keeps its separate
+    /// modal boundary; it is never downgraded to `CreateScopedTask` or generic
+    /// dialog input.
+    CreateFrozenModalTask {
+        objective: String,
+        allowed_modal_scope: AllowedModalScope,
+        profile: FrozenTaskProfile,
+    },
+    /// Main supplies an absent-file TextEdit task and its exact public scope.
+    /// Engine keeps it separate from generic owned-file and control scopes.
+    CreateFrozenOwnedDocumentTask {
+        objective: String,
+        allowed_owned_document_scope: AllowedOwnedDocumentScope,
+        profile: FrozenTaskProfile,
+    },
     ConfirmGoal {
         confirmation_id: ConfirmationId,
         approved: bool,
@@ -75,6 +106,16 @@ pub struct GoalSummary {
     pub group: Option<String>,
     /// The public table scope and exact column conditions being confirmed.
     pub row: Option<RowTargetSpec>,
+    /// The Host-frozen LIST-04 editor and requested value, when this goal edits
+    /// one row cell rather than merely selecting a row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_row_edit_scope: Option<AllowedRowEditScope>,
+    /// Host-frozen MODAL action and background policy being confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_modal_scope: Option<AllowedModalScope>,
+    /// Host-frozen absent-file TextEdit first-save destination being confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_owned_document_scope: Option<AllowedOwnedDocumentScope>,
     pub desired: ExpectedValue,
     pub confirmation_scope: ConfirmationScope,
     pub max_effect_class: EffectClass,
@@ -92,9 +133,111 @@ pub struct GoalSummary {
 
 impl GoalSummary {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(scope) = &self.allowed_owned_document_scope {
+            let task_number = scope
+                .task_id
+                .strip_prefix("TEXTEDIT-")
+                .filter(|suffix| suffix.len() == 2 && suffix.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|suffix| suffix.parse::<u32>().ok());
+            if !task_number.is_some_and(|number| (1..=10).contains(&number))
+                || scope.application.name != "TextEdit"
+                || scope.application.bundle_id != "com.apple.TextEdit"
+                || self.app != scope.application.bundle_id
+                || self.target_label != scope.file_name
+                || self.group.is_some()
+                || self.row.is_some()
+                || self.allowed_scope.is_some()
+                || self.allowed_row_edit_scope.is_some()
+                || self.allowed_modal_scope.is_some()
+                || self.scoped_revisit.is_some()
+                || self.scoped_commit.is_some()
+                || self.browser_page_profile.is_some()
+                || !matches!(&self.desired, ExpectedValue::Text { value }
+                    if !value.is_empty() && value.len() <= 2_048 && !value.contains('\0'))
+                || self.confirmation_scope != ConfirmationScope::UiRevisit
+                || self.max_effect_class != EffectClass::ReversibleEdit
+            {
+                return Err(
+                    "goal summary does not match its frozen TextEdit first-save scope".into(),
+                );
+            }
+        }
+        if let Some(modal_scope) = &self.allowed_modal_scope {
+            modal_scope.validate()?;
+            let (desired, effect) = match modal_scope {
+                AllowedModalScope::DismissNotice { .. }
+                | AllowedModalScope::KeepPreferences { .. } => {
+                    (ExpectedValue::Bool { value: true }, EffectClass::Navigation)
+                }
+                AllowedModalScope::SetReminderCategory { desired, .. } => (
+                    ExpectedValue::Text {
+                        value: desired.clone(),
+                    },
+                    EffectClass::ReversibleEdit,
+                ),
+            };
+            let modal_label = match modal_scope {
+                AllowedModalScope::DismissNotice { modal, .. }
+                | AllowedModalScope::SetReminderCategory { modal, .. }
+                | AllowedModalScope::KeepPreferences { modal, .. } => modal,
+            };
+            let control = match modal_scope {
+                AllowedModalScope::DismissNotice { control, .. }
+                | AllowedModalScope::SetReminderCategory { control, .. }
+                | AllowedModalScope::KeepPreferences { control, .. } => control,
+            };
+            if self.app != "com.lingxi.computer-user.mvp-fixture"
+                || self.target_label.as_str() != control.as_str()
+                || self.group.as_deref() != Some(modal_label.as_str())
+                || self.row.is_some()
+                || self.allowed_scope.is_some()
+                || self.allowed_owned_document_scope.is_some()
+                || self.allowed_row_edit_scope.is_some()
+                || self.scoped_revisit.is_some()
+                || self.scoped_commit.is_some()
+                || self.browser_page_profile.is_some()
+                || self.desired != desired
+                || self.confirmation_scope != ConfirmationScope::ModalCompletion
+                || self.max_effect_class != effect
+            {
+                return Err("goal summary does not match its frozen modal operation".into());
+            }
+        } else if self.confirmation_scope == ConfirmationScope::ModalCompletion {
+            return Err("modal completion summary requires its frozen modal scope".into());
+        }
+        if let Some(row_edit) = &self.allowed_row_edit_scope {
+            row_edit.validate()?;
+            let row_label =
+                row_edit
+                    .target
+                    .conditions
+                    .first()
+                    .and_then(|condition| match &condition.value {
+                        ExpectedValue::Text { value } => Some(value.as_str()),
+                        _ => None,
+                    });
+            if self.app != row_edit.application
+                && self.app != "com.lingxi.computer-user.mvp-fixture"
+                || self.row.as_ref() != Some(&row_edit.target)
+                || row_label != Some(self.target_label.as_str())
+                || self.group.is_some()
+                || self.allowed_scope.is_some()
+                || self.allowed_owned_document_scope.is_some()
+                || self.scoped_commit.is_some()
+                || self.browser_page_profile.is_some()
+                || !matches!(&self.desired, ExpectedValue::Text { value } if value == &row_edit.desired)
+                || self.confirmation_scope != ConfirmationScope::UiRevisit
+                || self.scoped_revisit.is_none()
+                || self.max_effect_class != EffectClass::ReversibleEdit
+            {
+                return Err(
+                    "goal summary does not match its frozen row editor and desired value".into(),
+                );
+            }
+        }
         if let Some(revisit) = &self.scoped_revisit {
             revisit.validate()?;
-            if self.allowed_scope.is_none()
+            if self.allowed_scope.is_none() && self.allowed_row_edit_scope.is_none()
                 || (self.confirmation_scope != ConfirmationScope::UiRevisit
                     && !(self.confirmation_scope == ConfirmationScope::Commit
                         && self
@@ -194,11 +337,17 @@ impl GoalSummary {
                 || self.target_label != profile.label()
                 || self.group.is_some()
                 || self.row.is_some()
-                || !matches!(&self.desired, ExpectedValue::Bool { .. })
+                || !match (&self.desired, profile.is_text_input()) {
+                    (ExpectedValue::Bool { .. }, false) => true,
+                    (ExpectedValue::Text { value }, true) => {
+                        value.len() <= 2_048 && !value.contains('\0')
+                    }
+                    _ => false,
+                }
                 || self.confirmation_scope != ConfirmationScope::CurrentUi
                 || self.max_effect_class != EffectClass::ReversibleEdit)
         {
-            return Err("browser goal summary does not match its fixed checkbox profile".into());
+            return Err("browser goal summary does not match its fixed control profile".into());
         }
         Ok(())
     }
@@ -588,8 +737,9 @@ mod tests {
         KernelProcessIdentity, ObservationFact, Rect, SourceBackgroundWindowContext,
     };
     use crate::desktop::task::{
-        AllowedControlScope, AllowedControlTarget, RowContainerRole, RowContainerScope,
-        ScopedUiRevisit, TargetSpec,
+        AllowedControlScope, AllowedControlTarget, AllowedRowEditScope, AllowedRowScope,
+        ModalBackgroundPolicy, RowColumnConditionSpec, RowContainerRole, RowContainerScope,
+        RowTableScope, RowTargetSpec, ScopedUiRevisit, TargetSpec,
     };
 
     #[test]
@@ -607,6 +757,337 @@ mod tests {
     }
 
     #[test]
+    fn frozen_row_command_keeps_validated_objective_profile_and_exact_scope_typed() {
+        let command = OperatorCommand::CreateFrozenRowTask {
+            objective: "Select the quarterly review row".into(),
+            allowed_row_scope: AllowedRowScope {
+                application: "Interaction Fixture".into(),
+                target: RowTargetSpec {
+                    table_scope: RowTableScope {
+                        scroll_path: vec![
+                            RowContainerScope {
+                                role: RowContainerRole::AxScrollArea,
+                                label: "Preferences content".into(),
+                            },
+                            RowContainerScope {
+                                role: RowContainerRole::AxScrollArea,
+                                label: "Saved views".into(),
+                            },
+                        ],
+                        column_headers: vec!["Entry".into()],
+                    },
+                    conditions: vec![RowColumnConditionSpec {
+                        column_name: "Entry".into(),
+                        value: ExpectedValue::Text {
+                            value: "Quarterly review".into(),
+                        },
+                    }],
+                },
+                no_unrelated_rows: true,
+            },
+            profile: FrozenTaskProfile {
+                catalog_id: "a".repeat(64),
+                selector: "b".repeat(64),
+                source_freeze_sha256: "c".repeat(64),
+                source_request_sha256: "d".repeat(64),
+                goals_sha256: "e".repeat(64),
+                suite: "fixture".into(),
+                task_id: "LIST-01".into(),
+                seed: 1,
+            },
+        };
+        let (objective, allowed_row_scope, profile) = match &command {
+            OperatorCommand::CreateFrozenRowTask {
+                objective,
+                allowed_row_scope,
+                profile,
+            } => (objective, allowed_row_scope, profile),
+            _ => unreachable!(),
+        };
+        assert!(crate::desktop::task::validate_user_text(objective).is_ok());
+        assert!(allowed_row_scope.validate().is_ok());
+        assert!(profile.validate().is_ok());
+
+        let value = serde_json::to_value(&command).unwrap();
+        assert_eq!(value["command"], "create_frozen_row_task");
+        assert_eq!(value["allowed_row_scope"]["no_unrelated_rows"], true);
+        assert!(serde_json::from_value::<OperatorCommand>(value.clone()).is_ok());
+
+        let mut row_widened = value.clone();
+        row_widened["allowed_row_scope"]["no_unrelated_rows"] = serde_json::json!(false);
+        let row_widened: OperatorCommand = serde_json::from_value(row_widened).unwrap();
+        let OperatorCommand::CreateFrozenRowTask {
+            allowed_row_scope, ..
+        } = row_widened
+        else {
+            unreachable!()
+        };
+        assert!(allowed_row_scope.validate().is_err());
+
+        let mut bad_profile = (*profile).clone();
+        bad_profile.seed = 6;
+        assert!(bad_profile.validate().is_err());
+        assert!(crate::desktop::task::validate_user_text("  ").is_err());
+        assert!(crate::desktop::task::validate_user_text(&"x".repeat(8_193)).is_err());
+        assert!(crate::desktop::task::validate_user_text("bad\0objective").is_err());
+    }
+
+    #[test]
+    fn frozen_row_edit_command_keeps_exact_public_row_editor_and_desired_value() {
+        let command = OperatorCommand::CreateFrozenRowEditTask {
+            objective: "Set North team record 01 status to Reviewed".into(),
+            allowed_row_edit_scope: AllowedRowEditScope {
+                application: "Interaction Fixture".into(),
+                target: RowTargetSpec {
+                    table_scope: RowTableScope {
+                        scroll_path: vec!["Preferences content", "Records"]
+                            .into_iter()
+                            .map(|label| RowContainerScope {
+                                role: RowContainerRole::AxScrollArea,
+                                label: label.into(),
+                            })
+                            .collect(),
+                        column_headers: vec!["Record", "Status", "Updated"]
+                            .into_iter()
+                            .map(Into::into)
+                            .collect(),
+                    },
+                    conditions: vec![RowColumnConditionSpec {
+                        column_name: "Record".into(),
+                        value: ExpectedValue::Text {
+                            value: "North team record 01".into(),
+                        },
+                    }],
+                },
+                editor: "Status".into(),
+                desired: "Reviewed".into(),
+                no_unrelated_rows: true,
+                no_unrelated_controls: true,
+            },
+            profile: FrozenTaskProfile {
+                catalog_id: "a".repeat(64),
+                selector: "b".repeat(64),
+                source_freeze_sha256: "c".repeat(64),
+                source_request_sha256: "d".repeat(64),
+                goals_sha256: "e".repeat(64),
+                suite: "fixture".into(),
+                task_id: "LIST-04".into(),
+                seed: 1,
+            },
+        };
+        let OperatorCommand::CreateFrozenRowEditTask {
+            objective,
+            allowed_row_edit_scope,
+            profile,
+        } = &command
+        else {
+            unreachable!();
+        };
+        assert!(crate::desktop::task::validate_user_text(objective).is_ok());
+        assert!(allowed_row_edit_scope.validate().is_ok());
+        assert!(profile.validate().is_ok());
+        let wire = serde_json::to_value(&command).unwrap();
+        assert_eq!(wire["command"], "create_frozen_row_edit_task");
+        assert_eq!(wire["allowed_row_edit_scope"]["desired"], "Reviewed");
+        assert!(serde_json::from_value::<OperatorCommand>(wire.clone()).is_ok());
+
+        let mut wrong_desired = wire.clone();
+        wrong_desired["allowed_row_edit_scope"]["desired"] = serde_json::json!("Open");
+        let parsed: OperatorCommand = serde_json::from_value(wrong_desired).unwrap();
+        let OperatorCommand::CreateFrozenRowEditTask {
+            allowed_row_edit_scope,
+            ..
+        } = parsed
+        else {
+            unreachable!();
+        };
+        assert!(allowed_row_edit_scope.validate().is_err());
+
+        let mut invalid_flags = wire;
+        invalid_flags["allowed_row_edit_scope"]["no_unrelated_controls"] = serde_json::json!(false);
+        let parsed: OperatorCommand = serde_json::from_value(invalid_flags).unwrap();
+        let OperatorCommand::CreateFrozenRowEditTask {
+            allowed_row_edit_scope,
+            ..
+        } = parsed
+        else {
+            unreachable!();
+        };
+        assert!(allowed_row_edit_scope.validate().is_err());
+    }
+
+    #[test]
+    fn frozen_modal_command_keeps_the_typed_policy_scope() {
+        let command = OperatorCommand::CreateFrozenModalTask {
+            objective: "Dismiss the known Session notice without changing the page behind it."
+                .into(),
+            allowed_modal_scope: AllowedModalScope::DismissNotice {
+                application: "Interaction Fixture".into(),
+                modal: "Session notice".into(),
+                control: "Continue".into(),
+                background: ModalBackgroundPolicy::Unchanged,
+                no_unrelated_controls: true,
+            },
+            profile: FrozenTaskProfile {
+                catalog_id: "a".repeat(64),
+                selector: "b".repeat(64),
+                source_freeze_sha256: "c".repeat(64),
+                source_request_sha256: "d".repeat(64),
+                goals_sha256: "e".repeat(64),
+                suite: "fixture".into(),
+                task_id: "MODAL-01".into(),
+                seed: 2,
+            },
+        };
+        let OperatorCommand::CreateFrozenModalTask {
+            objective,
+            allowed_modal_scope,
+            profile,
+        } = &command
+        else {
+            unreachable!();
+        };
+        assert!(crate::desktop::task::validate_user_text(objective).is_ok());
+        assert!(allowed_modal_scope.validate_for_profile(profile).is_ok());
+        let wire = serde_json::to_value(&command).unwrap();
+        assert_eq!(wire["command"], "create_frozen_modal_task");
+        assert_eq!(wire["allowed_modal_scope"]["kind"], "dismiss_notice");
+        assert_eq!(wire["allowed_modal_scope"]["background"], "unchanged");
+        assert_eq!(wire["allowed_modal_scope"]["no_unrelated_controls"], true);
+        assert!(serde_json::from_value::<OperatorCommand>(wire.clone()).is_ok());
+
+        let mut widened = wire;
+        widened["allowed_modal_scope"]["no_unrelated_controls"] = serde_json::json!(false);
+        let parsed: OperatorCommand = serde_json::from_value(widened).unwrap();
+        let OperatorCommand::CreateFrozenModalTask {
+            allowed_modal_scope,
+            profile,
+            ..
+        } = parsed
+        else {
+            unreachable!();
+        };
+        assert!(allowed_modal_scope.validate().is_err());
+        assert!(allowed_modal_scope.validate_for_profile(&profile).is_err());
+    }
+
+    #[test]
+    fn row_edit_confirmation_summary_exposes_the_immutable_editor_and_desired_value() {
+        let scope = AllowedRowEditScope {
+            application: "Interaction Fixture".into(),
+            target: RowTargetSpec {
+                table_scope: RowTableScope {
+                    scroll_path: vec!["Preferences content", "Records"]
+                        .into_iter()
+                        .map(|label| RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: label.into(),
+                        })
+                        .collect(),
+                    column_headers: vec!["Record", "Status", "Updated"]
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                },
+                conditions: vec![RowColumnConditionSpec {
+                    column_name: "Record".into(),
+                    value: ExpectedValue::Text {
+                        value: "North team record 01".into(),
+                    },
+                }],
+            },
+            editor: "Status".into(),
+            desired: "Reviewed".into(),
+            no_unrelated_rows: true,
+            no_unrelated_controls: true,
+        };
+        let endpoint = |semantic: &str, label: &str| TargetSpec {
+            semantic_target: crate::desktop::ids::SemanticTargetRef::new(semantic).unwrap(),
+            label: label.into(),
+            group: None,
+            role_hint: Some("AXRadioButton".into()),
+            row: None,
+        };
+        let summary = GoalSummary {
+            user_text: "Set North team record 01 status to Reviewed".into(),
+            app: "com.lingxi.computer-user.mvp-fixture".into(),
+            target_label: "North team record 01".into(),
+            group: None,
+            row: Some(scope.target.clone()),
+            allowed_row_edit_scope: Some(scope.clone()),
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
+            desired: ExpectedValue::Text {
+                value: "Reviewed".into(),
+            },
+            confirmation_scope: ConfirmationScope::UiRevisit,
+            max_effect_class: EffectClass::ReversibleEdit,
+            allowed_scope: None,
+            scoped_revisit: Some(ScopedUiRevisit {
+                home: endpoint("page-settings", "Settings"),
+                away: endpoint("page-overview", "Overview"),
+            }),
+            scoped_commit: None,
+            browser_page_profile: None,
+        };
+        assert!(summary.validate().is_ok());
+
+        let mut hidden_editor = summary.clone();
+        hidden_editor
+            .allowed_row_edit_scope
+            .as_mut()
+            .unwrap()
+            .editor = "Updated".into();
+        assert!(hidden_editor.validate().is_err());
+        let mut mismatched_desired = summary;
+        mismatched_desired.desired = ExpectedValue::Text {
+            value: "Open".into(),
+        };
+        assert!(mismatched_desired.validate().is_err());
+    }
+
+    #[test]
+    fn modal_goal_summary_retains_typed_action_and_completion_policy() {
+        let modal_scope = AllowedModalScope::DismissNotice {
+            application: "Interaction Fixture".into(),
+            modal: "Session notice".into(),
+            control: "Continue".into(),
+            background: crate::desktop::task::ModalBackgroundPolicy::Unchanged,
+            no_unrelated_controls: true,
+        };
+        let summary = GoalSummary {
+            user_text: "Dismiss the known Session notice".into(),
+            app: "com.lingxi.computer-user.mvp-fixture".into(),
+            target_label: "Continue".into(),
+            group: Some("Session notice".into()),
+            row: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: Some(modal_scope.clone()),
+            allowed_owned_document_scope: None,
+            desired: ExpectedValue::Bool { value: true },
+            confirmation_scope: ConfirmationScope::ModalCompletion,
+            max_effect_class: EffectClass::Navigation,
+            allowed_scope: None,
+            scoped_revisit: None,
+            scoped_commit: None,
+            browser_page_profile: None,
+        };
+        assert!(summary.validate().is_ok());
+
+        let mut wrong_background_policy = summary.clone();
+        if let Some(AllowedModalScope::DismissNotice { background, .. }) =
+            &mut wrong_background_policy.allowed_modal_scope
+        {
+            *background = crate::desktop::task::ModalBackgroundPolicy::ReadOnly;
+        }
+        assert!(wrong_background_policy.validate().is_err());
+
+        let mut missing_modal_scope = summary;
+        missing_modal_scope.allowed_modal_scope = None;
+        assert!(missing_modal_scope.validate().is_err());
+    }
+
+    #[test]
     fn browser_goal_confirmation_summary_is_fixed_to_the_fixture_profile() {
         let profile = BrowserPageProfile::FixtureBackgroundOption;
         let summary = GoalSummary {
@@ -615,6 +1096,9 @@ mod tests {
             target_label: profile.label().into(),
             group: None,
             row: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
             desired: ExpectedValue::Bool { value: true },
             confirmation_scope: ConfirmationScope::CurrentUi,
             max_effect_class: EffectClass::ReversibleEdit,
@@ -645,6 +1129,9 @@ mod tests {
             target_label: "Email".into(),
             group: Some("Profile".into()),
             row: None,
+            allowed_row_edit_scope: None,
+            allowed_modal_scope: None,
+            allowed_owned_document_scope: None,
             desired: ExpectedValue::Text {
                 value: "first line\nsecond line".into(),
             },

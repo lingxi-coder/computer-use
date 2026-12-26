@@ -559,7 +559,12 @@ impl SimApp {
             identity_boundary: None,
             frame_ref: None,
             observer_coverage: ObserverCoverage::for_projected_objects(&objects),
+            modal_context: None,
+            modal_completion_context: None,
+            modal_parent_activation_context: None,
+            row_revisit: None,
             owned_document_evidence: None,
+            owned_untitled_document_evidence: None,
             source_sequence: meta.source_sequence,
             observed_ms: meta.observed_ms,
             app: AppIdentity {

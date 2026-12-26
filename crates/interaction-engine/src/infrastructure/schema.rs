@@ -267,4 +267,29 @@ CREATE TABLE plan_installations (
 CREATE INDEX plan_installations_by_root_state
     ON plan_installations(root_id, state, plan_revision);
 "#,
+    r#"
+-- Owner: TaskRuntime. A frozen row selector is immutable Main-provided
+-- admission authority, separate from catalog provenance and the compiled goal.
+ALTER TABLE root_tasks ADD COLUMN allowed_row_scope_json TEXT;
+"#,
+    r#"
+-- Owner: TaskRuntime. A frozen LIST-04 row editor is immutable authority,
+-- separate from the row selector and planner goal.
+ALTER TABLE root_tasks ADD COLUMN allowed_row_edit_scope_json TEXT;
+"#,
+    r#"
+-- Owner: TaskRuntime. A frozen MODAL task is immutable host authority, separate
+-- from the compiled goal and any live Source completion evidence.
+ALTER TABLE root_tasks ADD COLUMN allowed_modal_scope_json TEXT;
+"#,
+    r#"
+-- Owner: TaskRuntime. The first-save TextEdit boundary is immutable Main
+-- authority, separate from generic owned-file bindings and planner output.
+ALTER TABLE root_tasks ADD COLUMN allowed_owned_document_scope_json TEXT;
+"#,
+    r#"
+-- Owner: Engine owned-document revisit. First-save-origin transitions retain
+-- their typed receipt/source witness separately from legacy Save evidence.
+ALTER TABLE owned_revisit_transitions ADD COLUMN origin_json TEXT;
+"#,
 ];

@@ -15,6 +15,11 @@ use super::device::{
 use super::handshake::{Configure, Hello, HelloAck, Ready, Shutdown};
 use super::ids::{MessageId, ProducerId};
 use super::operator::{ConfirmationRequest, ConfirmationResult, OperatorCommand, UiProjection};
+use super::owned_first_save::{OwnedFirstSaveExecutionRequest, OwnedFirstSaveSourceEvent};
+use super::owned_overwrite::{
+    OwnedDocumentOverwriteAuthorizationResult, OwnedDocumentOverwriteExecutionRequest,
+    OwnedDocumentOverwriteReceiptRequest, OwnedDocumentOverwriteStageReceipt,
+};
 use super::require_nonempty;
 use super::source::{FrameMeta, SourceCommand, SourceHealth, StructureSnapshot};
 
@@ -45,6 +50,11 @@ pub enum Message {
     GrantOutcome(GrantOutcome),
     Observation(ExecutionObservation),
     SubmitIntent(SubmitIntent),
+    OwnedFirstSaveExecute(Box<OwnedFirstSaveExecutionRequest>),
+    OwnedDocumentOverwriteAuthorize(Box<OwnedDocumentOverwriteExecutionRequest>),
+    OwnedDocumentOverwriteAuthorized(OwnedDocumentOverwriteAuthorizationResult),
+    OwnedDocumentOverwriteReceipt(Box<OwnedDocumentOverwriteReceiptRequest>),
+    OwnedDocumentOverwriteStageReceipt(Box<OwnedDocumentOverwriteStageReceipt>),
     Receipt(Receipt),
     QueryReceipt(QueryReceipt),
     RenewPermit(RenewPermit),
@@ -67,6 +77,8 @@ pub enum Message {
     SourceHealth(SourceHealth),
     FrameMeta(FrameMeta),
     SourceCommand(SourceCommand),
+    /// Source-only typed evidence for the closed TextEdit first-save lifecycle.
+    OwnedFirstSaveSourceEvent(Box<OwnedFirstSaveSourceEvent>),
     // Decision worker relay.
     DecisionRequest(DecisionRequest),
     DecisionProposal(DecisionProposal),
@@ -93,6 +105,11 @@ impl Message {
             Self::GrantOutcome(_) => "grant_outcome",
             Self::Observation(_) => "observation",
             Self::SubmitIntent(_) => "submit_intent",
+            Self::OwnedFirstSaveExecute(_) => "owned_first_save_execute",
+            Self::OwnedDocumentOverwriteAuthorize(_) => "owned_document_overwrite_authorize",
+            Self::OwnedDocumentOverwriteAuthorized(_) => "owned_document_overwrite_authorized",
+            Self::OwnedDocumentOverwriteReceipt(_) => "owned_document_overwrite_receipt",
+            Self::OwnedDocumentOverwriteStageReceipt(_) => "owned_document_overwrite_stage_receipt",
             Self::Receipt(_) => "receipt",
             Self::QueryReceipt(_) => "query_receipt",
             Self::RenewPermit(_) => "renew_permit",
@@ -113,6 +130,7 @@ impl Message {
             Self::SourceHealth(_) => "source_health",
             Self::FrameMeta(_) => "frame_meta",
             Self::SourceCommand(_) => "source_command",
+            Self::OwnedFirstSaveSourceEvent(_) => "owned_first_save_source_event",
             Self::DecisionRequest(_) => "decision_request",
             Self::DecisionProposal(_) => "decision_proposal",
             Self::DecisionCancel(_) => "decision_cancel",
@@ -131,9 +149,15 @@ impl Message {
             Self::RegisterRoot(root) => root.validate(),
             Self::GrantPermit(request) => request.validate(),
             Self::SubmitIntent(request) => request.intent.validate(),
+            Self::OwnedFirstSaveExecute(request) => request.validate(),
+            Self::OwnedDocumentOverwriteAuthorize(request) => request.validate(),
+            Self::OwnedDocumentOverwriteAuthorized(result) => result.validate(),
+            Self::OwnedDocumentOverwriteReceipt(request) => request.validate(),
+            Self::OwnedDocumentOverwriteStageReceipt(receipt) => receipt.validate(),
             Self::Receipt(receipt) => receipt.validate(),
             Self::StopCommand(stop) => stop.validate(),
             Self::StructureSnapshot(snapshot) => snapshot.validate(),
+            Self::OwnedFirstSaveSourceEvent(event) => event.validate(),
             Self::BrowserPageSnapshot(snapshot) => snapshot.validate(),
             Self::BrowserSourceControl(control) => control.validate(),
             Self::DecisionRequest(request) => request.validate(),

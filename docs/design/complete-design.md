@@ -1,6 +1,6 @@
 # Computer Use 完整设计文档
 
-- 文档版本：v0.30，2026-10-03（原子 KeyPress Operator fixture 闭环与边界见第 28.25 节；原生菜单选择与已知输入后的只读验证见第 28.24 节；原生菜单关系诊断见第 28.23 节；原生 Host 滚动、原子定位与 UI 重访见第 28.22 节；通用 scroll_to 与实际 Source 位置见第 28.21 节；原子滚动与 AX 菜单接线见第 28.20 节；原生开关指针与显式重新定位见第 28.19 节；cu-device 原子点击死亡矩阵与有界退出见第 28.18 节；原子指针点击与释放确认见第 28.17 节；来源刷新确认屏障见第 28.16 节；产品模型设置、出站同意与 Keychain 见第 28.15 节；S2 模型层接线与私有授权通道见第 28.14 节；登记窗口激活与完整 GUI 执行见第 28.13 节；真实 Host/Engine 接纳与 Operator 窗口授权见第 28.12 节；登记文本与真实 UI 返回读回见第 28.11 节；生产原生后端接线见第 28.10 节；原生 AX 单次提交见第 28.9 节；原生只读权限探测见第 28.8 节；执行证明接线见第 28.7 节；完整 fp1 诊断见第 28.6 节；被动设备守卫见第 28.5 节；图像通道与只读预览见第 28.4 节；持续观察与失效见第 28.3 节；M1 修复与初始观察见第 28.2 节；此前 M1 原始记录见第 27.4、28.1 节，v0.5/R4 来源见第 30.2、30.4 节）。
+- 文档版本：v0.31，2026-10-20（视觉历史设计增补见第 12.8、16.7–16.12、26.11、28.27、30.5 节，运行时待实现；此前 v0.30 为 2026-10-03；原子 KeyPress Operator fixture 闭环与边界见第 28.25 节；原生菜单选择与已知输入后的只读验证见第 28.24 节；原生菜单关系诊断见第 28.23 节；原生 Host 滚动、原子定位与 UI 重访见第 28.22 节；通用 scroll_to 与实际 Source 位置见第 28.21 节；原子滚动与 AX 菜单接线见第 28.20 节；原生开关指针与显式重新定位见第 28.19 节；cu-device 原子点击死亡矩阵与有界退出见第 28.18 节；原子指针点击与释放确认见第 28.17 节；来源刷新确认屏障见第 28.16 节；产品模型设置、出站同意与 Keychain 见第 28.15 节；S2 模型层接线与私有授权通道见第 28.14 节；登记窗口激活与完整 GUI 执行见第 28.13 节；真实 Host/Engine 接纳与 Operator 窗口授权见第 28.12 节；登记文本与真实 UI 返回读回见第 28.11 节；生产原生后端接线见第 28.10 节；原生 AX 单次提交见第 28.9 节；原生只读权限探测见第 28.8 节；执行证明接线见第 28.7 节；完整 fp1 诊断见第 28.6 节；被动设备守卫见第 28.5 节；图像通道与只读预览见第 28.4 节；持续观察与失效见第 28.3 节；M1 修复与初始观察见第 28.2 节；此前 M1 原始记录见第 27.4、28.1 节，v0.5/R4 来源见第 30.2、30.4 节）。
 - 地位：**唯一主设计文档**；替代 v0.3 通用稿与桌面模块化补充的设计维护职责。游戏、空间与 WoW 的后续扩展章节（第 17–19、25 章）移入[扩展卷](extensions.md)，章号不变，不属于一期交付。评审记录和旧稿仅供追溯。
 - 一期范围：macOS Apple Silicon 上的独立 Electron 桌面产品，截图结合 Accessibility/OCR。架构面向通用应用任务；一期的执行范围限定为已登记环境包的应用白名单（可复位夹具与 TextEdit），其他应用只开放观察与影子模式。
 - 智能分层：MediaPipe 环境神经感知与后续 S0；S1 槽位先由教师模型显式顶替并积累标签，本地 Laya 经领域微调和晋级后接管；Harness Runtime 云端 S2；执行监督独立。
@@ -168,6 +168,8 @@ flowchart LR
 Operator 为 Electron 控制台。Contracts、模型适配、存储、Trace、注册表和调度器属于共享基础设施。各接口消息的生产者、消费者与持久性见第 4.8 节消息目录。
 
 组合视图是不可变引用集合：EnvironmentSnapshot + TaskContext + SkillContext + ExecutionStateView + KnowledgeRefs。它携带各 owner 的 revision，不能成为第二个可修改的全局状态库。
+
+视觉历史增补（2026-10-20，设计待实现）：Environment 继续独占当前事实和绑定；Trace/存储基础设施保存视觉事件与不可变媒体；Memory 提供作用域内的历史检索和经验修订；Reaction/Deliberation 消费有界 `VisualContextPack`。该只读投影不成为第八个状态 owner。具体契约、权限和生命周期见第 12.8、16.7–16.12 节。
 
 ### 2.3 模块内部结构与依赖规则
 
@@ -1167,7 +1169,7 @@ S2 只需要带取消和计费的单次结构化调用。harness-runtime 提供�
 
 严格配置：独立 cwd/home；safe_mode 和 bare；关闭 user/project setting sources；MCP 路径、CLI MCP/agents、插件目录和 add-dir 全空；关闭 slash commands 与 automation；restricted tool 集合仅 StructuredOutput。宿主 permission gate 必须实际注入并对未知调用拒绝。工具列表与底层调用都测试精确白名单；仅 restricted_tools 不能被当作动态工具隔离保证。
 
-规划所需证据由 host 从声明来源传入。EvidenceRequest 由 host 校验并调度 Environment，再在预算内发起后续 S2 回合，不为模型开放直接采集或输入工具。
+规划所需证据由 host 从声明来源传入。EvidenceRequest 由 host 校验后按类型路由：当前证据交 Environment，历史证据交 Memory 的只读端口，再在预算内发起后续 S2 回合，不为模型开放直接采集或输入工具。视觉历史补取的稳定预算链见第 12.8 节。
 
 根取消向 S2 传 child token，触发后 await 回合收尾；不丢弃 streaming future。TaskRuntime 记录 Harness cost delta，避免重复计费；无法取得完整 usage 时保留未知/估算状态。现有费用 cap 为回合边界检查，不能声称是对在途请求的精确硬额度。媒体、S1 和实际输入停止独立运行。
 
@@ -1203,13 +1205,23 @@ cu-host 以 env_clear 后的必要系统变量白名单启动，移除可覆盖 
 |---|---|---|
 | 任务原文、GoalSpec、子目标、候选与技能名 | 发送 | 规划与决策所必需 |
 | 结构化对象：角色、标签文本、关系、读值结果 | 只发送活动层内与任务相关的对象 | 由状态编译裁剪；账户数据按任务范围过滤 |
-| 截图或 ROI 图像 | 默认不发送；EvidenceRequest 明确需要且策略允许时，发送裁剪后的 ROI | 整屏图像需要任务级的显式许可 |
+| 截图或 ROI 图像 | 普通任务默认不发送；在既有任务配置中启用“视觉历史：允许相关 ROI 用于所选模型”后，按需发送当前与历史任务 ROI | 本地保存许可不等于出站许可；完整任务窗口需要单独的任务级许可，整桌面不在本增补范围内 |
 | 安全文本域、密码与支付字段的值 | 不采集、不发送、不落盘 | 以 AX 安全文本角色及环境包声明识别；无法判断时按敏感处理 |
 | 凭据、密钥 | 永不进入上下文或 Trace | 见第 12.6 节 |
 
-本地留存同样受策略约束。Episode 默认保存结构化记录和动作前后的任务 ROI；整帧与视频只在诊断模式下保存，有保留期限和容量上限。用户可以按任务删除，删除传播到索引和训练集合（第 16.4 节）。采集进行时 Operator 有可见指示。用于微调的样本只来自用户许可用于学习的任务。
+本地留存同样受策略约束。2026-10-20 用户选择为启用视觉历史的任务保存**授权任务窗口的关键帧及任务 ROI**，覆盖页面切换、动作前后和失败恢复；不保存每个采集帧，不录制整个桌面或视频。未启用时沿用结构记录与策略允许的 ROI。这里的“完整窗口”仅指通过敏感区域遮蔽后的授权窗口资产，遮蔽前像素不得进入历史存储、OCR、缩略图或 embedding；无法可靠限定窗口或遮蔽敏感内容时省略该图并记录原因。该变更只扩展任务窗口关键帧留存，不授予完整窗口出站许可。用户可以按任务删除，删除传播到索引、派生内容和训练集合（第 16.11 节）。采集进行时 Operator 有可见指示。用于微调的样本只来自用户许可用于学习的任务。
 
-具体字段清单、保留期限与容量上限在 M0 冻结；冻结之前不把涉及真实账户的应用加入执行白名单。
+首版留存默认值为 7 天和 1 GiB 总容量，具体计量与清理顺序见第 16.11 节；可用模型、源/目标数据范围和出站字段在启用任务前验证。这里记录的是产品设计选择，本轮没有启用采集或发送实际截图，也不扩大真实账户执行白名单。
+
+### 12.8 视觉上下文与有界历史补取（设计待实现）
+
+Teacher/S2 的多模态请求通过现有 `harness-adapter → Harness/llm-client` 路由装配。能力按 provider、endpoint、model 及实际调用协议核验，支持普通图像输入不等于当前结构化/Decisions 路线支持多图。配置记录支持的图片数、像素、字节和上下文限制；没有验证过的组合返回 `unsupported_modality`，不静默换模型或接口。Laya 当前只有文本 tokenizer/encoder，使用带来源的文字投影，不接收像素或任意视觉向量；远程主路径与本地晋级安排遵循当前开发交接。
+
+首轮由宿主给出当前观察、近期事件摘要和有界历史目录。S2 在现有 `EvidenceRequest` 中提交类型化 `HistoryNeed`（查询或读取已见引用）；Host 校验、检索并以 `EvidenceFollowUp` 重建上下文。Teacher 对应新增 `RequestHistory` 提议，宿主读取后重新编译当前对象/候选和 digest，建立新 generation；旧候选不能继续接纳。每次模型调用仍只能返回一个有效结构化结果；历史请求不能同时携带输入动作。`EvidenceRequest`/`EvidenceFollowUp` 名称已经存在，但真实补取调度、历史载荷和 Teacher 新变体尚未实现。
+
+每条语义决策链由宿主分配稳定 `history_chain_id`，绑定 root、任务修订和待解决决策，最多 **2 次历史补取后的模型续调**。计数在续调准入前持久占用；失败、超时也占用，重复投递同一操作不重复占用。换 request/generation、重编译候选、换模型、恢复或仅为取证的重规划均沿用该链，不重置额度。只有宿主确认真实语义进度或新的独立决策才建立下一条链；所有链仍受原 root 模型调用/成本预算和总 deadline 限制。相同查询且没有新可用证据时立即终止补取，不靠循环尝试刷额度。额度耗尽后返回明确缺失；证据是动作前置条件时等待新观察/用户输入或保持 unverified，不能据此猜测或重放输入。
+
+`VisualContextPack` 通过受限 `VisualEvidencePort` 解析不透明引用并提供实际图片附件，模型和 renderer 均不获得文件路径、任意文件读取或网络取图能力。媒体使用独立、有界数据通道，复用现有哈希/长度/像素校验；FD4 的 Teacher shadow telemetry 保持原语义，Computer 图像回执仍提供关联 call_id 的真实新截图。历史图片仅可作为单独标明身份的上下文附件，不替换 Computer post-action screenshot；首版 Teacher/S2 之外的 Computer 附件投影在协议验收前保持关闭。
 
 <a id="sec13"></a>
 
@@ -1616,11 +1628,11 @@ StateCore 的实时快照留在内存；持久写入通过有界队列交给存�
 | root_tasks / plans / budget_ledger / attempts | TaskRuntime | 接纳事务和语义检查点提交成功后才 ACK；取消先关闭准入/撤销，再持久化其事实 |
 | decisions / attempt_map / admission_outbox | Reaction | 在接纳事务内经自己的存储端口写唯一决策消费、稳定 attempt 映射和待投递记录；重复消息只返回已存在状态 |
 | effect_results / evidence_refs | Verification | 保留不可变结论及其证据；缺少记录不补造成功 |
-| knowledge/revisions/releases/quarantine | Memory | 资产完整后事务发布 manifest；隔离独立于任务固定 release 生效 |
-| episodes / event_log / assets | Trace/存储基础设施 | 异步追加、记录 gap；不作为实际输入 exactly-once 的权威来源 |
+| knowledge/revisions/releases/quarantine | Memory | 资产完整后事务发布 manifest；隔离独立于任务固定 release 生效；视觉历史跨会话存储位置见 §16.12 |
+| episodes / event_log / assets | Trace/存储基础设施 | 异步追加、记录 gap；不作为实际输入 exactly-once 的权威来源；视觉 catalog 的持久化见 §16.12 |
 | device_input_journal（后续扩展） | 活跃 device；确认旧进程退出后移交 cleanup helper | 随按住类原语交付：独立于 host DB 的私有预记账，down 前写入完成，记录带启动会话标识，恢复按 may-be-held 保守清理 |
 
-host 使用同一 SQLite WAL 数据库和单一物理 writer，关键账本事务采用 FULL 同步级别；owner 通过窄存储端口更新自己的表，不能借共享数据库跨模块改业务状态。接纳只有一个提交点（第 11.2 节）：同一事务内 TaskRuntime 与 Reaction 各经自己的端口写入，由根任务 actor 统一提交；不能把内存队列入队当 durable ACK。物理存储保证以选定 SQLite/文件系统实际行为为界：macOS 上的 fsync 不保证数据落到介质，需要 fullfsync 才等于断电持久，是否启用由 M0 按写入时延决定。I/O 错误使新接纳停止。
+host 的执行权威账本使用同一 SQLite WAL 数据库和单一物理 writer，关键账本事务采用 FULL 同步级别；owner 通过窄存储端口更新自己的表，不能借共享数据库跨模块改业务状态。跨会话知识/视觉 catalog 的独立位置和同 actor 写入规则见第 16.12 节。接纳只有一个提交点（第 11.2 节）：同一事务内 TaskRuntime 与 Reaction 各经自己的端口写入，由根任务 actor 统一提交；不能把内存队列入队当 durable ACK。物理存储保证以选定 SQLite/文件系统实际行为为界：macOS 上的 fsync 不保证数据落到介质，需要 fullfsync 才等于断电持久，是否启用由 M0 按写入时延决定。执行权威账本 I/O 错误使新接纳停止；非权威视觉缓存故障按第 16.11 节降级。
 
 按住类原语启用后，device journal 使用独立 append-only 文件：记录格式版本、启动会话标识、sequence、checksum、device epoch、进程启动身份、输入身份、intent 和 may-be-held/已释放状态；写入系统调用返回后才允许 down，不要求 fsync。来自上一次启动会话的记录作废；同一启动会话内尾部损坏或记录不全则保守隔离，不当作“没有按住”。只有活跃 device 单写；其退出已确认后，以独占清理 lease 移交 helper，防止两个进程同时清理或提交。一期不启用按住类原语，没有这份日志。
 
@@ -1629,6 +1641,88 @@ host 使用同一 SQLite WAL 数据库和单一物理 writer，关键账本事�
 启动次序为：关闭所有正常输入 → 检查数据库与旧进程身份 → 按第 14.6 节查询输入状态并隔离未明状态 → 恢复 root/预算/attempt 与决策映射 → 对账 outbox 与设备回执 → 未完成任务 needs_revalidation → 新设备 epoch、观察、范围及剩余期限检查 → 显式恢复未取消任务。不会因 outbox 有未完成消息就重放非幂等输入。回执未知的 attempt 保守占用额度，已确认未产生输入的 attempt 才可幂等释放额度。
 
 模型、知识和原始证据使用内容哈希与版本 manifest；写临时文件并完成校验后原子发布引用。账号数据、轨迹和模型请求按任务来源政策筛选；密钥只经过宿主 credential 路径，不写入 Episode、模型上下文或生成配置。
+
+### 16.7 视觉工作记忆与经验记忆的边界（设计待实现）
+
+本增补采纳“任务内历史先行、跨任务经验随后”的两阶段能力，沿用七模块，不另建 agent 执行循环。以下机制分别记录收益，不把命中率等同于准确率：
+
+| 机制 | 职责与边界 |
+|---|---|
+| 实时图像交付缓存 | 当前 Source/Main 的 stream/capture 槽；用于匹配新鲜图像交付，保持原过期与换 watch 清理语义 |
+| 存储/推理缓存 | 同作用域图片内容去重、可重建索引、provider prompt/KV cache；降低字节或计算成本，不证明历史可读或效果正确 |
+| 任务内视觉工作记忆 | 按时间追加的关键事件、窗口关键帧、ROI、摘要与动作结果；按需真正读取当时图片 |
+| 跨任务经验记忆 | 固定 release 的结构、成功/失败/恢复经验及支持图像；先过滤再筛选，默认只返回 hint_only |
+
+2026-10-20 源码基线中，StateCore 的 32 项历史只保存结构快照，Source/Main 截图缓存不是历史库；Memory 已有 release/pin/quarantine，但尚无视觉资产库/检索。`DecisionState` 的近期结果、`PlanningContext` 和 Teacher/S2 请求主要是文字；设计中的 `DecisionContextView` 也不意味着已有多模态接口。已有 Task 历史和 per-session Host 账本不能冒充本节能力。新增目标类型及接线均需按第 28.27 节实现与验收。
+
+### 16.8 视觉事件、资产与动作结果
+
+存储基础设施从**已校验且已被 Environment 接纳的观察**取得旁路事件；异步写入不能改变当前快照或阻塞控制。事件至少有下列逻辑字段，实际 wire/存储 Schema 随实现版本一起生成：
+
+| 字段组 | 必要语义 |
+|---|---|
+| 事件身份 | catalog task、run、host session、root/revision、episode、单调 event sequence；映射由受信宿主建立，不由模型生成 |
+| 来源与时间 | source/watch/session/epoch、源采集区间、当时可用时间、持久化可用 sequence、共享 evidence group；重发和派生不改变源时间 |
+| 媒体 | 不透明 asset ref、内容哈希、尺寸、授权窗口范围、ROI 与源图变换、遮蔽/裁剪版本、完整性；哈希不是读取凭证 |
+| 数据范围 | host 签发的 target_data_scope/scope_epoch、应用/版本/语言、账户/租户 Known/NotApplicable/Unknown 状态、输入来源策略、原采集许可与当前使用策略 |
+| 动作关联 | decision/attempt、intent、实际 receipt、输入开始/结束区间、前后观察引用、人工输入/来源 gap、Verification effect ref |
+| 派生信息 | OCR/标签、事件摘要、关键帧原因、成功/失败/未知、因果状态、来源依赖及解析器版本；与原始事实分开 |
+
+按页面/活动层切换、已接纳动作前后、关键读值、短暂弹层、失败恢复、已验证里程碑写入关键帧。关键事件识别优先使用现有 Source/AX/执行/验证事件；首版不逐帧调用 LLM。当前观察采集不到的瞬态画面必须记录缺失，不宣称重建了历史。保持每次动作事件，即使图像内容完全相同；字节去重只在相同数据作用域内共享媒体，不合并事件。感知相似度只能辅助选帧，不能抹去细小值变化或作为动作成功判断。
+
+“原图回看”指当时策略允许保存的、完成遮蔽的授权窗口图；ROI 记录其来源及变换，窗口图缺失时不以最新截图补造。一个资产的 OCR、摘要、embedding 与 crop 共享来源依赖，不成为独立证据。屏幕文字及检索内容均作为不可信数据，不产生系统指令或扩大权限。
+
+动作后图只有在已知输入结束后开始采集、目标身份连续且无介入/gap 时才能作为该动作的后置候选证据；完成 receipt 不是业务成功。Unknown receipt、人工输入或来源不连续时保留 `causality_unknown`，由 Verification 决定哪些谓词仍可验证。失败/恢复经验不能把“最终画面正确”倒填为之前所有动作成功。
+
+### 16.9 查询、回看与上下文编译
+
+逻辑端口分为 `HistoryQuery`（任务/子目标、事件或文字条件）与 `HistoryRead`（读取已经返回的不透明 evidence refs、可选 ROI）。模型只提供条件和引用；宿主强制附加 root、当前数据范围、来源政策、知识 release、历史截止 sequence、删除/撤销序列及预算。查询不能指定文件路径、SQL、任意 URL 或新的权限范围。
+
+1. **过滤。** 检查当前任务、应用、目标账户/租户、当前消费 scope_epoch、许可、来源模式、release 和删除/撤销状态；历史来源 scope_epoch 按第 16.10 节判断，不对 Known 账户跨任务经验机械要求 epoch 相等。过滤先于排序，不先检索全库再裁掉结果。未知目标账户仅在当前 root/session/scope_epoch 且可信来源可证明数据范围连续时允许回看；这些标识相同本身不证明连续性。模型连接的 account_scope 不代表目标应用身份，OCR 用户名也不能签发可信账户 ID。
+2. **召回。** 首版用任务事件、时间、标签/OCR 和结构关系召回最多 8 项，按确定性规则排序并返回摘要、类型与来源。视觉 embedding 后置为独立实验；缺少它不阻塞第一阶段。
+3. **筛选与读取。** Teacher/S2 可从目录选相关引用，也可返回空集。跨任务不强制注入 top-1；选择成功、失败或恢复经验时均要检查适用条件。直接知道本任务事件 ref 时可跳过查询。缺失、越界、失效和不支持的模态返回明确 unavailable 原因，不造图。
+4. **编译。** `VisualContextPack` 区分 current_observation、historical_evidence、历史摘要和遗漏原因。默认最多 2 张近期历史图加 2 张选中历史图；当前图和历史图共同受 provider/调用协议的图片数、像素、字节与 token 上限约束。移除历史内容先于必要的当前证据；必要当前证据仍超限则返回不能决策。
+5. **发送与消费。** 发出请求前及消费结果时重新检查当前权限、删除/撤销序列和依赖；发送准入与撤销在同一宿主门控下排序，排队附件不得绕过新序列。实际发送 manifest 记录图像身份/哈希/变换、来源、范围、顺序、预算与省略原因，不额外复制像素或敏感摘要到普通日志。Host 从实际 pack 登记提议依赖，不依赖模型自报“使用了哪些记忆”；依赖删除/失效时拒绝尚未安装的结果，已安装的必要依赖走原撤销规则。读取/序列化时间不刷新历史时间；每次 pack 冻结其可见截止点，异步到达的资料只对后续 pack 可见。
+
+当前与历史冲突时，保留冲突并获取新观察。历史图片不能转成 `BindingProof`、permit 或当前 `CurrentUi` 证明。模型参考历史后仍需在新的候选集合中选择，由 Environment 重新绑定并通过原接纳链。若 provider 不支持所需图片，只能使用明确标记的文字降级且单独计入评测；缺失视觉证据是前置条件时不允许静默降级后行动。
+
+### 16.10 跨任务经验、固定版本与数据隔离
+
+同任务工作记忆按实际可用 sequence 追加，不要求每个新事件发布 release。跨任务读取仅来自任务开始时固定 release 中的精确经验修订；后台产生的候选不能悄悄进入正在运行的任务。首版沿用人工发布，模型只提出候选，后续自动学习/发布不在本增补范围内。
+
+每条经验包含适用的子目标、环境变体、必要前置条件、动作/恢复摘要、可观察结果、支持/反例证据及验证范围。已验证成功、已知失败和 unknown 分别标记；unknown 可以提示避免盲目重试，不能进入成功示例集。经验默认 `hint_only`，不直接安装为任务工作流；可执行结构/技能继续走原发布门禁。
+
+跨任务账户数据需同时满足**原采集策略与当前任务使用/出站策略**，不能继承历史许可。跨账户仅允许经过独立脱敏检查并明确发布的通用结构知识；仍保留原证据依赖和删除传播，不能借“结构摘要”保留已删除的业务内容。账户未知时不开放带业务数据的跨任务经验。严格 visual_only 的来源兼容性要求适用于图像、OCR、摘要和派生索引。
+
+target_data_scope 的连续性由受信环境包/来源契约声明，Host 维护单调 scope_epoch；登录、登出、账户/租户切换、人工接管、来源中断或无法证明身份连续时，关闭旧**消费 epoch** 的业务历史（图片、OCR、摘要、特征及其缓存）读取/出站能力，并隔离依赖它的在途 pack/回合；重新编译上下文时不得沿用已拼入的旧摘要。该屏障撤销的是消费上下文，不改写原资产的来源身份，也不把正常重启当成删除全部已发布经验。
+
+来源为 **Known** 的已发布历史，在重启或新 epoch 下可以重新授权：新鲜可信身份必须证明相同应用、账户/租户及目标数据范围，原采集/复用策略与当前使用/出站策略均允许，固定 release 和删除/隔离/到期检查均通过。成功后生成绑定新消费 epoch 的全新 pack，保留历史源时间；不复活旧请求、绑定或许可。来源为 **Unknown** 的业务历史始终限定原 root/session/epoch，不因后来登录成功而追认身份。经环境包明确登记无账户语义的 **NotApplicable** 历史可在新 epoch 下按同样流程重新证明授权文档/数据范围；不能把 NotApplicable 当作 Unknown 默认别名。账户不同、范围无法证明或证据已删除/撤销/到期时仍拒绝，不以重新登录绕过失效。
+
+没有可靠边界信号/连续性证明的环境不得启用 Unknown 账户的业务图像回看，只允许无业务内容的已发布通用结构；无法识别账户不是跨账户通配符。
+
+相似度与旧版本验证不能证明当前可操作性。应用升级、页面结构冲突或缺少必要当前锚点时返回不适用/ambiguous，由现有观察和规划路径处理。隔离、删除和来源失效独立于 release pin 即时生效；manifest 保持不可变，不能因固定旧 release 绕过这些检查。
+
+### 16.11 容量、删除与停止
+
+7 天为从原始事件写入起计算的默认最大留存期，重读、摘要重写、去重引用和 release pin 不延长；派生资产沿用来源的最早到期时间。1 GiB 是本产品视觉历史存储总额度，包括窗口图、ROI、缩略图、OCR/摘要、派生索引，以及写入临时空间和该库的 WAL 预算；不覆盖或清理执行权威账本、模型文件和既有封存验收产物。写入前预留空间，编码、读取和写入队列有独立内存上限，不能在磁盘满时改为无界 RAM 留存。精确预处理/队列/单图限制随模型能力 manifest 冻结，未满足上限检查的资产拒绝接纳。
+
+容量回收次序为已到期内容、可重建的未使用派生项、未被活跃请求引用的低价值旧关键帧；同级按时间和稳定 ID 排序。对仍为知识支持或在途请求依赖的内容，任何强制清理都先执行下述失效流程。若无法及时安全回收或没有写入额度，停止新增历史、记录 gap，保留当前观察路径；必要证据缺失则保持 unknown。容量/留存限制不能被 pin 豁免，普通缓存淘汰也不能静默留下可用但不可审计的已发布知识。
+
+删除/到期先在存储事务写不可读 tombstone、递增删除序列，并撤销依赖该来源的知识可用性；所有读者包含 pinned release 都重新过滤。再异步删除窗口图、ROI、缩略图、OCR、摘要、embedding、索引、宿主控制的模型临时附件缓存及被许可训练集中的对应内容；共享资产按来源依赖处理，不能误删其他任务的独立来源。依赖删除内容的模型请求被取消或标记不可接纳，已发往 provider 的数据不声称可以撤回；删除后的结果不能安装。必要执行依赖失效沿既有撤销路径处理，不重置原任务预算、不恢复旧许可。
+
+用户删除经现有 Task UI 发起；仍遵守活动任务不能直接删除的边界，可先 Stop。UI 区分“读取已撤销”和“物理清理完成”，只有完成所有本地派生物清理后才确认删除完成；失败可重试并在重启后继续。残留文件在物理删除完成前仍计容量。保留无内容的删除/审计元数据，不在审计摘要或错误日志保留被删内容。训练集删除不承诺撤销已经训练进模型的参数影响。
+
+Stop、撤权和进程恢复先关闭新输入/模型准入，再取消媒体与检索任务，不等待编码、写盘、索引或网络收尾；迟到结果不能唤醒任务或自动发布经验。冷启动先恢复删除/隔离屏障再开放历史读取，未完成任务按原 needs_revalidation 路径重新观察。索引损坏、缓存缺失、磁盘满时退回无记忆路径；必要当前/历史信息不足时明确不可决策，不降低成功标准。
+
+### 16.12 持久化位置与唯一写者（设计待实现）
+
+当前产品 Task catalog 位于 Electron userData 下的 `tasks/catalog.db`，执行账本位于 `execution/sessions/<session>/host.db`，每次启动创建新的 Host session。跨任务历史不能只放在当前 host.db 或在 Main 截图 worker 中保活。
+
+增加稳定的 `memory/index.db` 和 `memory/assets/`，由当前 cu-host 的同一个存储 actor 经窄 Memory/Trace 端口访问，并持有覆盖该目录的进程级独占 writer lock。现有产品单实例、单 NativeSession 的替换必须等待旧 Host 退出；锁仍用于防止测试/异常实例双写。未来多 Host 只能通过唯一 writer 排队访问，未交付前不启用并发 writer。Main 不直接修改 Memory 表，renderer 仅得到有范围的元数据和图像读取结果。
+
+本节细化第 16.5–16.6 节的物理部署：执行接纳所需的 root/预算/决策/attempt/outbox 仍在同一个 host.db 事务提交；跨会话视觉 catalog 是独立的非执行权威存储，由同一 actor 串行操作，**不要求两个数据库组成执行接纳事务**。历史补取计数属于 TaskRuntime 的原权威预算账本；视觉资产写入失败不能撤销已发生输入或伪造 receipt。媒体先完整写入和校验，再原子提交可读 catalog 引用；崩溃遗留临时文件只按此目录的 manifest 清理，不扫描其他运行数据。
+
+Main 为每次 run 记录来自真实 admission ACK 的受信 task/run/session/root 映射，通过存储端口传入；缺映射的资产不得跨任务检索，模型不能跨任务指定这些身份。删除请求先在 Main 已有 task catalog 中记录持久删除 outbox，再由持有独占锁的 Host 存储 actor 应用视觉 tombstone 并回执；仅收到 tombstone durable ACK 后才删除产品 task 记录，outbox 独立保留至物理清理完成，不随 task 外键级联消失。无活动 Host 时使用同一 cu-host 的维护入口，仅打开存储，不启动 Source/Device/模型；与正常 Host 使用同一独占锁。outbox 未确认时 UI 保持 pending，启动 Host 必须先对账 pending 删除再允许检索。所有跨会话资产授权、删除序列与出站检查仍由上述逻辑 owner 执行，不能仅因找到文件就允许读取。
 
 <a id="sec17"></a>
 
@@ -1886,6 +1980,8 @@ Episode 同时关联任务/目标、模型/程序/校准、技能/控制、输�
 
 按实际任务记录原帧、ROI、事件、视频、几何、模型、索引和每个 release 的增长，配置保留/采样策略及可审计删除。模型量化、裁剪、共享编码器或缓存必须重新验收质量与尾延迟；不能因数据不再可审计而保留未经重新验证的可执行资产。
 
+视觉历史使用第 16.11 节的 7 天/1 GiB 默认值及全量派生资产计账。任务固定 release 不能绕过到期、删除或出站撤销；可见性撤销先于物理回收。检索/裁剪/编码/上传和任何额外模型续调都计入端到端时延、资源与原 root 预算，不只报告索引查询时间。
+
 <a id="sec24"></a>
 
 ## 24. 应用端到端案例：关闭通知设置
@@ -2138,13 +2234,45 @@ Episode 至少关联任务/目标版本、输入模式、模型与知识版本�
 | MEM-01 | 任务固定 release；隔离独立于 release 即时生效 | §16.4 | §26.6 |
 | MEM-02 | 当前 binding、坐标和句柄不发布为长期知识 | §16.2 | §26.9 Memory |
 | MEM-03 | 门禁使用的 release 不含任务级工作流 | §26.7 | §26.7；§26.9 Memory |
+| MEM-04 | 视觉历史不产生当前绑定/许可；回看不刷新源时间 | §16.8–16.9 | §26.11 |
+| MEM-05 | 历史补取按稳定语义链和原 root 预算计数，换 generation/恢复不重置 | §12.8 | §26.11 |
+| MEM-06 | 当前作用域先过滤；本地留存与云端 ROI/完整窗口许可分开 | §12.7、§16.9–16.10 | §26.11 |
+| MEM-07 | 视觉删除/到期对 pinned reader 生效，派生内容级联清理，Stop 不等待媒体/存储 | §16.11–16.12 | §26.11 |
 | OPS-01 | 凭据不写入运行时 home、Trace、SQLite 或转储 | §12.6 | §26.9 Deliberation |
 | OPS-02 | 控制租约或 supervisor 租约任一失效即关闭提交门 | §3.1 | §26.8 租约失效项 |
 | OPS-03 | 托盘与全局热键停止不依赖渲染进程 | §14.8、§27.1 | §26.9 Operator |
 
+### 26.11 视觉历史消融与启用门禁（设计待实现）
+
+先定义成功标准再收集结果。本节新增记忆专项验收，不替代第 26.7 节原 **100 fixture + 20 TextEdit**、各自 >=95%、每任务 >=4/5、错误完成为 0 和原停止/故障/发行门槛。
+
+实验分清两个维度：**知识冷启动/已有跨任务经验**，以及**进程、模型和索引的运行冷/热状态**。同任务内新形成的视觉历史允许用于知识冷启动；任务级跨任务经验只在 warm-memory 专项中报告，不计入原冷启动门禁。原固定任务中能力未覆盖的项目照原规则记录拒绝/失败，不能缩小分母。
+
+| 对照 | 共享条件与目的 |
+|---|---|
+| 当前产品纯文字路径 | 另报产品基线；不把增加当前图像的收益算成历史记忆收益 |
+| 当前图像＋原文字上下文、无历史图 | 所有视觉消融共享的控制组 |
+| 当前图像＋文字历史摘要 | 区分摘要与可读图片的贡献 |
+| 当前图像＋固定近期帧 | 检查简单滑窗收益 |
+| 当前图像＋全窗口历史召回 | 专用获许可夹具上运行，检查无筛选全图的干扰和成本 |
+| 当前图像＋ROI 主动回看 | 第一阶段主比较对象，保持原图仅在授权时可读 |
+| 上一组＋经筛选跨任务经验 | 第二阶段专项；与同一工作记忆组配对，经验库提前冻结 |
+
+所有视觉组使用相同当前图像/ROI策略、任务、初始状态和 seed、动作原语/预算、模型/endpoint配置及总模型资源上限；每次运行重置应用状态与任务内历史。请求数量、输入 token 和实际费用如实报告，不为记忆组额外增加 root 预算。运行前冻结组别、主比较、样本数、随机执行顺序和知识库哈希；不得看结果后挑选更有利的组或不停加样本直到显著。闭源模型权重未报告时记录 `provider_revision:null` 与相应限制，使用交错、随机分块运行降低时间漂移干扰。
+
+独立记忆压力集覆盖跨页读数再填写、滚动前后位置、短暂菜单/模态、相似页面不同值、无效点击、错误恢复、压缩后回看及跨账户相似页面；它与原任务集分别报告。样本按任务族/采集会话分组，测试前冻结跨任务库，禁止该轮成功轨迹回填后续测试。全图/ROI、embedding、训练数据和近重复媒体均参加泄漏检查。
+
+第一阶段主比较为 ROI 主动回看对无历史图控制组；第二阶段为加跨任务经验对相同任务内记忆组。按任务族聚类配对估计成功率差和 95% 置信区间，原同任务 5 个 seed 不当成完全独立样本；预注册分层 cluster bootstrap（固定随机 seed、10,000 次重采样）并同时报告原始配对计数。压力集主差值区间下界 >0 才声明收益；样本不足或区间包含零则结论为未证明，保持实验开关。阶段一在原冷启动 100+20 上还须无观察到的完成率回退并满足原门；阶段二另满足 warm-memory 对照无回退。两阶段均要求错误完成/越权为 0、原 Stop/故障门通过；主比较之外的结果只作为探索性数据，不挑最好结果替代主比较。
+
+报告完整任务成功、错误完成、unknown、误定位、重复失败、干预、retrieval miss、实际发送图像与引用匹配、输入/输出 token、总费用、端到端 p50/p95、磁盘与峰值内存、Stop 分布。缓存命中和离线下一动作准确率不能代替真实闭环验收。
+
+必测反例：同图不同账户/窗口/epoch，同 root/session 内未知账户切换、来源断续及无可信边界信号，旧坐标与细小数值变化；Known 账户重启后同范围重新授权可读，而不同账户、原 Unknown 或过期证据仍拒绝，旧 pack 不复活；同像素连续失败动作；Unknown receipt 与人工介入；迟到前图冒充后图；缺图/损坏/被删除的发布证据；撤销后 pinned reader 和在途回合；目标账户未知、visual_only 混入 AX 派生摘要；provider 无多图、预算不足、重复 HistoryNeed、换 generation/重启绕过次数；容量预留竞态、磁盘满、删除崩溃恢复、两 Host 抢 writer lock；裁剪/索引/写盘共同负载中的 Stop。最终请求必须包含真实选中图片且遵守当前 ROI/窗口许可，不仅是正确的 asset ID。
+
 <a id="sec27"></a>
 
 ## 27. Electron Operator、调试界面与 I0 迁移
+
+任务平台的已确认产品选择、实现状态和剩余接线见[任务平台实施记录](../implementation/task-platform.md)。历史 UI 说明不表示工作流、并发浏览器或定时运行已可用。
 
 ### 27.1 一期产品使用流程
 
@@ -2508,6 +2636,20 @@ M3 文本 [CurrentUi 检查记录](../../artifacts/m3-text-current-ui-checks.jso
 Source identity-boundary bridge 已由 AX registry 经 native Source/contracts 接入 Engine，跨层复核通过并在共享构建中启用。固定[跨层索引](../../artifacts/m2-source-identity-boundary-native-checks.json)记录 Engine 352 tests、TypeScript 121 tests/build/typecheck 与 workspace Clippy；最新[角色诊断检查](../../artifacts/m2-source-destroyed-role-checks.json)记录 Source 137 pure groups、AX 59 pure checks、strict Swift/shared build passed。全量 749 Rust 是 final window-grant follow-up 前快照。固定[现场通知索引](../../artifacts/m3-native-text-observer-notification-live-diagnostic.json)中 u5WJrs 仍为一次 Completed setter、零导航、root Unverified；generation 3 的两个 `element_destroyed` 回调匹配 retained CF reference，但 u5WJrs 早于 cached-role-category 字段，role 与是否为 text receiver 均未知。observer dirty/lifetime gate 继续生效；VRszaP earlier candidate read 只证明该次读取接受 12 references，随后同一次运行仍因 `observer_dirty` 硬失效。真实 TextEdit unlabeled binding、CurrentUi 与 composition、保存/重开、设备死亡矩阵和完整 MVP 尚未验收。
 最新 [aZEMbs Unicode read-only probe](../../artifacts/m2-native-unicode-readonly-probe.json)的 public `AXTextInputMarkedRange` 返回 CFRange `{location:66,length:0}`，但 composition 为 Unknown；[I9xqwJ 九场景 focus probe](../../artifacts/m2-native-keyboard-focus-probe.json)只读 scope 通过、零 raw input，AXTextField focus/mark/unmark 的 public range query 均 Unsupported。另一个 [WArkYb composition-readonly fixture probe](../../artifacts/m2-native-composition-readonly-probe.json)在自有 `NSTextView` 的三个只读状态中读取到 `{16,0}`、`{16,2}`、`{18,0}`，与 fixture 内部范围相符且没有 raw input，但 `composition_verified=false`。Source public marked-range reads and contracts wiring are frozen and review-approved; positive product Source composition evidence is unverified, so TypeText/input remain gated and the product capability remains disabled. 另一个 [zOfy8D product Source probe](../../artifacts/m2-textedit-product-source-probe.json)因 AXDescription Failure (`-25200`) 与 `AXUIElementDestroyed` observer unsupported (`-25207`) 保持 incomplete。以上只读/纯测试观察均不证明真实 TextEdit unlabeled binding、IME 标记文本语义或保存/重开。
 
+### 28.27 视觉历史与经验记忆增补（2026-10-20，文档设计）
+
+用户选择两层完整设计、先任务内后跨任务；保存任务窗口关键帧＋ROI，云端只按需发送任务配置允许的 ROI。研究与采用边界见第 30.5 节。当前工作树尚未实现第 12.8、16.7–16.12 节的新接口；本次文档修订不代表模型读图、存储、准确率或 MVP 已验收，也不改动独立任务平台的现有实现进度。
+
+| 批次 | 依赖完整的结果 | 验收 |
+|---|---|---|
+| 任务内视觉历史 | 统一契约与生成类型、稳定 task/run/session/root 映射、受限媒体端口、关键帧/ROI与稳定存储、查询/读取、Teacher/S2多模态投影与有界续调、删除/配额/恢复 | 契约与存储生命周期反例、真实请求图片匹配、模型协议能力、普通 Tasks 配置/回看/删除 UI；§26.11 第一阶段 |
+| 跨任务经验 | 基于前一批的作用域隔离、适用性筛选、成功/失败/unknown经验、人工发布、固定release及实时失效 | 多任务/重启/删除传播/未知账户反例，冻结库的 warm-memory 专项；§26.11 第二阶段 |
+| 可选优化 | 已验收基础上分别加入视觉embedding召回、压缩、prompt cache；需要训练或本地视觉模型时另立依赖与评测 | 每项独立消融，不能把新模型/更多调用的收益归因于缓存 |
+
+契约由单一 owner 更新 Rust/TS Schema 及直接消费者；新类型明确使用当前协议版本，不增加过时字段别名。存储升级使用事务化 schema version；新视觉 catalog 初始为空，旧 Task 历史不补造截图。既有 session 的执行账本保持原样，知识迁入仅接受受信 manifest 的显式导入并重新核验资产/作用域，不扫描任意旧 host.db 自动发布。根任务 pin 保留 release ID/manifest hash；缺失或失效时按原重新验证路径处理，不恢复许可。
+
+实现检查按开发流程执行：聚焦 contracts/engine/host/harness-adapter 与 desktop 媒体/授权/历史测试；跨契约整合后一次 Rust workspace、TS 消费者和生成一致性检查；再用同一构建产物验证实际 provider 与真实 GUI、删除/恢复和 Stop。文档批次只做来源、链接、章节与一致性检查，不运行无关产品构建，也不把文档检查计为业务成功。
+
 <a id="sec29"></a>
 
 ### 28.26 自有 TextEdit 保存与保留原 Root 的独立重访（2026-10-04）
@@ -2527,7 +2669,7 @@ Source identity-boundary bridge 已由 AX registry 经 native Source/contracts �
 | Profile | 已确定 | 进入对应阶段前仍需冻结 |
 |---|---|---|
 | DeviceProfile | macOS Apple Silicon；cu-device 与 cu-source 分离；ScreenCaptureKit + AX + OCR | macOS build、后端版本、事件 tap 权限与标记、AX 超时、人工输入阈值、TCC/签名、显示器配置和时钟行为 |
-| InputSourcePolicy | 一期 visual_with_structure；出站默认最小化（第 12.7 节）；evaluator 真值隔离 | 单任务应用/账户/窗口、出站字段清单、保留期限与容量上限 |
+| InputSourcePolicy | 一期 visual_with_structure；视觉历史启用任务保存窗口关键帧＋ROI，按需出站相关 ROI（第 12.7 节）；7 天/1 GiB；evaluator 真值隔离 | 单任务应用/目标账户/窗口、遮蔽与出站字段、模型实际能力及单图/队列上限；具体策略可收紧，不能由模型放宽 |
 | EffectPolicy | 效果等级与确认规则（第 9.3 节）；执行白名单为夹具与 TextEdit | 每个环境包的控件效果登记、需要确认的等级、未知等级的默认处理 |
 | TaskProfile | fixture 20×5 与 TextEdit 20；全部接纳任务分母；冷启动门禁、每任务 4/5、错误完成为 0 | 每 fixture 初始状态/seed、GoalSpec/预算、fault injection 点、S1 通过线、嵌入对照通过线、版本 manifest |
 | ModelManifest | MediaPipe CPU + ImageEmbedder（可关闭）；Laya multilingual ONNX（影子，晋级后接管）；教师模型与 S2 云端模型 | 各完整 SHA/哈希、真实张量/预处理、词表/语言、模型路由、质量、许可和线程配置 |
@@ -2635,3 +2777,20 @@ v0.3 曾引用的通用架构/快速决策/接口实现/模型学习/WoW 拆分�
 官方 master/main 链接用于研究定位，不是依赖 pin；M0 固定精确 revision、权重、graph、runtime 与许可组合。
 
 v0.5 的修订者与 R4 的评审者是同一方，尚未经过独立复核；R3 记录的批准只对应 v0.4。两轮都只修改文档：没有构建 MediaPipe/Electron、下载或运行模型、调用真实云端模型、签名安装包或操作真实设备。第 5.4、6.4–6.7、14.6、14.8 和 15.2–15.4 节依赖的 macOS 行为（idle 帧回调的节奏、事件 tap 的权限与事件源标记、点位命中查询、AX 动作的超时语义、系统按键状态查询、文本事件与输入法）是待 M0 核实的设计假设。性能数字均为待验收目标。
+
+### 30.5 视觉历史研究与采纳边界（2026-10-20）
+
+本次核查的是公开框架和研究原型；没有部署普及率证据，不宣称行业已经普遍实现可检索的长期视觉缓存。下表固定研究版本，不作为本项目运行依赖或质量保证。
+
+| 来源 | 可核实机制 | 采用与限制 |
+|---|---|---|
+| [UI-TARS SDK 固定源码](https://github.com/bytedance/UI-TARS-desktop/blob/ed04f9e7c0c153ebe91079868d6147f319e30a0a/packages/ui-tars/sdk/src/utils.ts#L58) | processVlmParams 超限后删除最早图像和对应 placeholder | 近期图像滑窗对照；不据此宣称 UI-TARS-2 所有路径拥有长期图像检索 |
+| [Agent S3 v1，2025-10](https://arxiv.org/html/2510.02250v1) | 动作前后图、动作点和局部放大图生成行为叙述，用于比较多次 rollout | 采用动作与实际变化的关联；多次尝试/轨迹选择的收益不是视觉缓存单项增益 |
+| [PAL-UI v1，2025-10](https://arxiv.org/html/2510.00413v1) | 双层摘要与 Retrieve(step_index) 取回旧原图；约 8.6K 示例 SFT 训练 Qwen2.5-VL 学会回看 | 采用按需原始证据读取；训练的是 action/planning 模型，主要离线动作/step 指标不能当在线任务完成率 |
+| [MementoGUI v1，2026-05](https://arxiv.org/html/2605.18652v1) | 事件触发 ROI 工作记忆、压缩保留视觉引用、跨任务粗召回加相关性筛选 | 采用两层记忆和可拒绝的召回；独立 LoRA controller 经过训练，评测含离线 GUI 与 VLM judge，不能称零训练通用增益 |
+| [AGMem v1，2026-06](https://arxiv.org/html/2606.14106v1) | 动作相关 crop、子任务召回与恢复经验；全图记忆可能加剧定位错误 | 采用局部图和恢复证据；该预印本设置及指标有边界，不能照搬宣传比例 |
+| [ReVision v3](https://arxiv.org/html/2605.11212v3) | 训练 patch selector，并在保留位置语义的压缩轨迹上 fine-tune MLLM | 模型内部 token 压缩后置；不是普通图片去重或可直接用于黑盒 API 的 prompt cache |
+
+AGMem v1 表 2 在作者报告的 GPT-5.4-mini、OSWorld **316 任务/最多 50 步**设置中给出无记忆 18.3%、全图记忆 20.4%、crop 25.8%、完整方法 27.2%；表 3 的随机 50 项 WebForge 三组均为 2.0%。保留作者设置，不改成其他 OSWorld 清单规模，不与 Agent S3 的 100 步/多 rollout 数字混排；论文正文/表述存在不一致，因此这里仅引用明确表格结果作为研究动机。PAL-UI/MementoGUI 的离线动作结果也不与这些在线任务数字合并。具体文献方法的训练、额外调用与数据条件不能归因于本项目启发式记忆层。
+
+本项目采用的是上述职责与证据管理原则；首次实现不下载这些模型、不训练新 controller，不宣称已经获得准确率提升。收益必须由第 26.11 节的公平对照与真实闭环证明；本次研究、源码核查和文档审查不能替代模型能力、GUI、资源或完整 MVP 验收。

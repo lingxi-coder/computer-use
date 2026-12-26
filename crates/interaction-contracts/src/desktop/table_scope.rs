@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::binding::RowPopupSourceProjection;
 use super::ids::ObjectRef;
 use super::source::{
     LayerKind, MAX_SOURCE_OBJECTS, Rect, StructureSnapshot, TableViewport, UiObject,
@@ -39,6 +40,10 @@ pub struct TableScopeSearch {
     pub state: TableScopeSearchState,
     #[schemars(length(max = 32))]
     pub candidates: Vec<TableScopeCandidate>,
+    /// Optional LIST-04 proof material tied to this exact one-table census.
+    /// Native producers merge it only after validating the requested scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_popup_edit: Option<RowPopupSourceProjection>,
 }
 
 /// Whether Source claims it finished enumerating this exact local scope.
@@ -104,6 +109,15 @@ impl TableScopeSearch {
     /// responsibility and is not inferable from the returned DTO.
     pub fn validate_against_snapshot(&self, snapshot: &StructureSnapshot) -> Result<(), String> {
         self.requested_scope.validate()?;
+        if let Some(row_popup_edit) = &self.row_popup_edit {
+            row_popup_edit.validate_for_scope(
+                &self.requested_scope,
+                self.process_id,
+                &self.window_id,
+                snapshot.source_sequence,
+                snapshot.observed_ms,
+            )?;
+        }
         validate_text("table scope window id", &self.window_id)?;
         if self.process_id == 0
             || self.process_id > i32::MAX as u32
@@ -654,9 +668,15 @@ mod tests {
             window_context: None,
             table_viewports: vec![viewport],
             table_scope_search: None,
+            modal_context: None,
+            modal_completion_context: None,
+            modal_parent_activation_context: None,
+            row_revisit: None,
             owned_document_evidence: None,
+            owned_untitled_document_evidence: None,
         };
         let search = TableScopeSearch {
+            row_popup_edit: None,
             requested_scope: RowTableScope {
                 scroll_path: vec![
                     RowContainerScope {

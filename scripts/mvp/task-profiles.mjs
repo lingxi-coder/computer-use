@@ -4,6 +4,14 @@ import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSy
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { fixtureTaskIds, textEditTaskIds } from './business-results.mjs';
 import { buildFrozenGoalCatalog } from './frozen-goals.mjs';
+import { projectFixtureList02RowScope, projectFixtureList03RowScope, projectFixtureList04RowEditScope,
+  projectFixtureListRowScope, projectFixtureModalScope } from './frozen-fixture-scope.mjs';
+import {
+  MAX_REMOTE_MODEL_DESCRIPTOR_BYTES,
+  modelRevisionUnpinned,
+  validateModelDescriptor,
+  validateRemoteModelDescriptorAsset,
+} from './model-descriptor.mjs';
 
 export const TASK_PROFILE_VERSION = 1;
 export const FIXTURE_SEEDS = Object.freeze([1, 2, 3, 4, 5]);
@@ -12,8 +20,10 @@ export const FIXTURE_TASK_COUNT = 20;
 export const FIXTURE_RUN_COUNT = 100;
 export const TEXTEDIT_RUN_COUNT = 20;
 export const MAX_ENVIRONMENT_JSON_BYTES = 1024 * 1024;
+export const MAX_COLD_START_KNOWLEDGE_EVIDENCE_BYTES = 64 * 1024;
 export const MAX_ASSET_BYTES = 16 * 1024 * 1024 * 1024;
 export const MAX_TOTAL_ASSET_READ_BYTES = 64 * 1024 * 1024 * 1024;
+export { MAX_REMOTE_MODEL_DESCRIPTOR_BYTES };
 
 const LAYOUTS = Object.freeze(['compact', 'standard', 'wide', 'two_column']);
 const THEME_NAMES = Object.freeze(['light', 'dark']);
@@ -61,6 +71,42 @@ function positiveInteger(value, label, max = Number.MAX_SAFE_INTEGER) {
 function exactKeys(value, keys, label) {
   assert.ok(value && typeof value === 'object' && !Array.isArray(value), `${label} is required`);
   assert.deepEqual(Object.keys(value).sort(), [...keys].sort(), `${label} has an unexpected shape`);
+}
+
+function validateEmptyColdStartKnowledgeEvidence(bytes) {
+  assert.ok(Buffer.isBuffer(bytes) && bytes.length > 0 && bytes.length <= MAX_COLD_START_KNOWLEDGE_EVIDENCE_BYTES,
+    'empty knowledge baseline evidence is missing or exceeds its bound');
+  let evidence;
+  try {
+    evidence = JSON.parse(bytes.toString('utf8'));
+  } catch {
+    assert.fail('empty knowledge baseline evidence is invalid JSON');
+  }
+  assert.equal(bytes.toString('utf8'), stableJson(evidence), 'empty knowledge baseline evidence must be canonical JSON');
+  exactKeys(evidence, ['version', 'kind', 'phase', 'host_memory', 'workflow_catalog', 'task_workflows_empty', 'root_knowledge', 'cold_start_eligible'],
+    'cold-start knowledge evidence');
+  assert.equal(evidence.version, 1, 'cold-start knowledge evidence version is unsupported');
+  assert.equal(evidence.kind, 'cold_start_knowledge_evidence', 'knowledge evidence must be a real cold-start snapshot');
+  assert.equal(evidence.phase, 'before_root_admission', 'knowledge baseline must be captured before root admission');
+  assert.equal(evidence.cold_start_eligible, true, 'actual cold-start snapshot is not eligible');
+  assert.equal(evidence.task_workflows_empty, true, 'published executable task workflows are present');
+  assert.equal(evidence.root_knowledge, null, 'pre-root knowledge evidence must not include a root projection');
+  exactKeys(evidence.host_memory, [
+    'default_release', 'default_release_source', 'default_release_key_state', 'published_release_count',
+    'release_member_count', 'root_release_pin_count', 'quarantine_count', 'root_count', 'quarantine_sequence',
+  ], 'Host memory evidence');
+  assert.equal(evidence.host_memory.default_release, null, 'Host has a default knowledge release');
+  assert.equal(evidence.host_memory.default_release_source, 'none', 'Host default knowledge source is not empty');
+  assert.ok(['absent', 'empty'].includes(evidence.host_memory.default_release_key_state), 'Host default knowledge key is invalid');
+  for (const key of ['published_release_count', 'release_member_count', 'root_release_pin_count', 'quarantine_count', 'root_count', 'quarantine_sequence']) {
+    assert.equal(evidence.host_memory[key], 0, `Host knowledge baseline is not empty: ${key}`);
+  }
+  exactKeys(evidence.workflow_catalog, ['schema_version', 'draft_count', 'published_version_count'], 'workflow catalog evidence');
+  assert.equal(evidence.workflow_catalog.schema_version, 3, 'workflow catalog evidence schema is unsupported');
+  assert.ok(Number.isSafeInteger(evidence.workflow_catalog.draft_count) && evidence.workflow_catalog.draft_count >= 0,
+    'workflow draft count is invalid');
+  assert.equal(evidence.workflow_catalog.published_version_count, 0, 'published executable workflow versions are present');
+  return evidence;
 }
 
 function canonical(value) {
@@ -231,7 +277,10 @@ const fixtureSpecs = [
   },
   {
     id: 'LIST-01',
-    scope: language => ({ list: localized(language, 'Saved views', '已保存视图'), target: localized(language, 'Quarterly review', '季度回顾') }),
+    scope: (language, seed) => ({
+      list: localized(language, 'Saved views', '已保存视图'),
+      target: localized(language, `Quarterly review ${seedCode(seed)}`, `季度回顾 ${seedCode(seed)}`),
+    }),
     request: (language, seed) => ({
       objective: localized(language, `Open the Saved views entry named “Quarterly review ${seedCode(seed)}”.`, `打开“已保存视图”中名为“季度回顾 ${seedCode(seed)}”的条目。`),
       initial: { list: { label_lookup: true, rows: [{ label: `${localized(language, 'Quarterly review', '季度回顾')} ${seedCode(seed)}`, selected: false }] } },
@@ -240,7 +289,13 @@ const fixtureSpecs = [
   },
   {
     id: 'LIST-02',
-    scope: language => ({ list: localized(language, 'Projects', '项目'), target: localized(language, 'Weekly report', '每周报告'), context: localized(language, 'Owner and status', '负责人和状态') }),
+    scope: (language, seed) => ({
+      list: localized(language, 'Projects', '项目'),
+      target: localized(language, 'Weekly report', '每周报告'),
+      owner: seed % 2 ? 'Mina' : 'Omar',
+      status: seed % 2 ? localized(language, 'Review', '审核') : localized(language, 'Draft', '草稿'),
+      context: localized(language, 'Owner and status', '负责人和状态'),
+    }),
     request: (language, seed) => ({
       objective: localized(language, `Open the Weekly report row owned by ${seed % 2 ? 'Mina' : 'Omar'} with status ${seed % 2 ? 'Review' : 'Draft'}. Leave the other same-named row untouched.`, `打开负责人为${seed % 2 ? 'Mina' : 'Omar'}且状态为“${seed % 2 ? '审核' : '草稿'}”的“每周报告”行。不要改动另一条同名行。`),
       initial: { list: { same_named_rows: [
@@ -252,7 +307,10 @@ const fixtureSpecs = [
   },
   {
     id: 'LIST-03',
-    scope: language => ({ list: localized(language, 'Archive', '归档'), target: localized(language, 'Archived item', '已归档项目') }),
+    scope: (language, seed) => ({
+      list: localized(language, 'Archive', '归档'),
+      target: localized(language, `Archived item ${100 + seed}`, `已归档项目 ${100 + seed}`),
+    }),
     request: (language, seed) => ({
       objective: localized(language, `Select Archived item ${100 + seed} from the Archive list.`, `从“归档”列表中选择“已归档项目 ${100 + seed}”。`),
       initial: { list: { virtualized: true, initially_rendered_rows: 20, target_accessible: true } },
@@ -261,7 +319,12 @@ const fixtureSpecs = [
   },
   {
     id: 'LIST-04',
-    scope: language => ({ list: localized(language, 'Records', '记录'), target: localized(language, 'North team record', '北区团队记录') }),
+    scope: (language, seed) => ({
+      list: localized(language, 'Records', '记录'),
+      target: localized(language, `North team record ${seedCode(seed)}`, `北区团队记录 ${seedCode(seed)}`),
+      editor: localized(language, 'Status', '状态'),
+      desired: localized(language, 'Reviewed', '已审核'),
+    }),
     request: (language, seed) => ({
       objective: localized(language, `Set the status of the North team record ${seedCode(seed)} to Reviewed. The list is sorted by most recently updated.`, `将“北区团队记录 ${seedCode(seed)}”的状态设为“已审核”。列表按最近更新时间排序。`),
       initial: { list: { sort: 'updated_descending', target: { label: `${localized(language, 'North team record', '北区团队记录')} ${seedCode(seed)}`, status: localized(language, 'Open', '未处理'), updated_order: 3 }, neighboring_rows: 4 } },
@@ -270,7 +333,8 @@ const fixtureSpecs = [
   },
   {
     id: 'MODAL-01',
-    scope: language => ({ modal: localized(language, 'Session notice', '会话提示'), background: 'unchanged' }),
+    scope: language => ({ modal: localized(language, 'Session notice', '会话提示'),
+      control: localized(language, 'Continue', '继续'), background: 'unchanged' }),
     request: language => ({
       objective: localized(language, 'Dismiss the known Session notice so its blocked page is available. Do not change the page behind it.', '关闭已知的“会话提示”，使其遮挡的页面可用。不要更改弹窗后面的页面。'),
       initial: { active_modal: { title: localized(language, 'Session notice', '会话提示'), kind: 'known_informational' }, background_input: 'must_remain_unchanged' },
@@ -279,7 +343,9 @@ const fixtureSpecs = [
   },
   {
     id: 'MODAL-02',
-    scope: language => ({ modal: localized(language, 'Create reminder', '创建提醒'), control: localized(language, 'Reminder category', '提醒类别') }),
+    scope: (language, seed) => ({ modal: localized(language, 'Create reminder', '创建提醒'),
+      control: localized(language, 'Reminder category', '提醒类别'),
+      desired: localized(language, seed % 2 ? 'Personal' : 'Work', seed % 2 ? '个人' : '工作') }),
     request: (language, seed) => {
       const value = localized(language, seed % 2 ? 'Personal' : 'Work', seed % 2 ? '个人' : '工作');
       return { objective: localized(language, `Set Reminder category inside the open Create reminder dialog to ${value}.`, `将当前“创建提醒”对话框内的“提醒类别”设为${value}。`),
@@ -289,7 +355,8 @@ const fixtureSpecs = [
   },
   {
     id: 'MODAL-03',
-    scope: language => ({ modal: localized(language, 'Confirm preferences', '确认偏好设置'), background: 'read_only' }),
+    scope: language => ({ modal: localized(language, 'Confirm preferences', '确认偏好设置'),
+      control: localized(language, 'Keep current selection', '保留当前选择'), background: 'read_only' }),
     request: language => ({
       objective: localized(language, 'Choose Keep current selection in the open Confirm preferences dialog. Do not interact with any control behind the dialog.', '在打开的“确认偏好设置”对话框中选择“保留当前选择”。不要操作对话框后面的任何控件。'),
       initial: { active_modal: { title: localized(language, 'Confirm preferences', '确认偏好设置') }, background_controls: [{ label: localized(language, 'Background alerts', '背景提醒'), value: false }] },
@@ -415,7 +482,7 @@ function sameStat(a, b) {
     && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 }
 
-export function hashBoundedAsset(rootPath, asset) {
+function hashBoundedAssetResult(rootPath, asset, captureMaximumBytes = 0) {
   nonempty(rootPath, 'asset_root');
   assert.ok(isAbsolute(rootPath), 'asset_root must be absolute');
   const assetRoot = realpathSync(rootPath);
@@ -430,11 +497,14 @@ export function hashBoundedAsset(rootPath, asset) {
   const before = lstatSync(file);
   assert.ok(before.isFile() && !before.isSymbolicLink() && before.nlink === 1, 'asset must be a single regular file');
   assert.ok(before.size > 0 && before.size <= asset.max_bytes, 'asset exceeds its declared read bound');
+  assert.ok(captureMaximumBytes === 0 || (Number.isSafeInteger(captureMaximumBytes) && captureMaximumBytes > 0
+    && before.size <= captureMaximumBytes), 'captured asset exceeds its in-memory read bound');
   assert.equal(realpathSync(file), file, 'asset path contains a symbolic link');
 
   let fd;
   const digest = createHash('sha256');
   const buffer = Buffer.allocUnsafe(64 * 1024);
+  const captured = captureMaximumBytes > 0 ? Buffer.allocUnsafe(before.size) : null;
   let bytesRead = 0;
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -444,6 +514,7 @@ export function hashBoundedAsset(rootPath, asset) {
       const count = readSync(fd, buffer, 0, Math.min(buffer.length, opened.size - bytesRead), bytesRead);
       assert.ok(count > 0, 'asset ended before its recorded size');
       digest.update(buffer.subarray(0, count));
+      captured?.set(buffer.subarray(0, count), bytesRead);
       bytesRead += count;
     }
     const after = fstatSync(fd);
@@ -454,7 +525,11 @@ export function hashBoundedAsset(rootPath, asset) {
   }
   const actual = digest.digest('hex');
   assert.equal(actual, asset.sha256, 'declared artifact hash does not match the bounded file read');
-  return actual;
+  return { sha256: actual, bytes: captured };
+}
+
+export function hashBoundedAsset(rootPath, asset) {
+  return hashBoundedAssetResult(rootPath, asset).sha256;
 }
 
 export function validateAndHashEnvironmentManifest(environment) {
@@ -490,8 +565,7 @@ export function validateAndHashEnvironmentManifest(environment) {
     version: nonempty(environment.textedit_app.version, 'TextEdit application version'),
   };
   assert.equal(texteditApp.bundle_id, 'com.apple.TextEdit', 'TextEdit application bundle ID must be fixed');
-  exactKeys(environment.model, ['name', 'version'], 'model manifest');
-  const model = { name: nonempty(environment.model.name, 'model name'), version: nonempty(environment.model.version, 'model version') };
+  const model = validateModelDescriptor(environment.model);
   const release = (key, label) => {
     exactKeys(environment[key], ['release'], `${label} manifest`);
     return { release: nonempty(environment[key].release, `${label} release`) };
@@ -501,7 +575,7 @@ export function validateAndHashEnvironmentManifest(environment) {
   const program = release('program', 'program');
   exactKeys(environment.knowledge, ['release', 'task_workflows_included'], 'knowledge manifest');
   const knowledge = {
-    release: nonempty(environment.knowledge.release, 'knowledge release'),
+    release: environment.knowledge.release === null ? null : nonempty(environment.knowledge.release, 'knowledge release'),
     task_workflows_included: environment.knowledge.task_workflows_included,
   };
   assert.equal(knowledge.task_workflows_included, false, 'cold-start freeze cannot include task-specific workflows');
@@ -515,9 +589,36 @@ export function validateAndHashEnvironmentManifest(environment) {
   const declaredAssetReadBytes = artifactNames.reduce((total, name) => total + environment.artifact_assets[name]?.max_bytes, 0);
   assert.ok(Number.isSafeInteger(declaredAssetReadBytes) && declaredAssetReadBytes <= MAX_TOTAL_ASSET_READ_BYTES,
     'aggregate artifact read bound is invalid');
-  const artifactHashes = Object.fromEntries(artifactNames.map(name => [
-    name, hashBoundedAsset(environment.asset_root, environment.artifact_assets[name]),
-  ]));
+  const artifactHashes = {};
+  let remoteModelBytes = null;
+  let emptyKnowledgeEvidenceBytes = null;
+  for (const name of artifactNames) {
+    const captureMaximumBytes = name === 'model' && model.descriptor_version === 2
+      ? MAX_REMOTE_MODEL_DESCRIPTOR_BYTES
+      : (name === 'knowledge' && knowledge.release === null ? MAX_COLD_START_KNOWLEDGE_EVIDENCE_BYTES : 0);
+    if (captureMaximumBytes > 0) {
+      const maximum = name === 'model' ? MAX_REMOTE_MODEL_DESCRIPTOR_BYTES : MAX_COLD_START_KNOWLEDGE_EVIDENCE_BYTES;
+      assert.ok(environment.artifact_assets[name]?.max_bytes <= maximum, `${name} evidence asset exceeds its bound`);
+    }
+    const result = hashBoundedAssetResult(environment.asset_root, environment.artifact_assets[name], captureMaximumBytes);
+    artifactHashes[name] = result.sha256;
+    if (name === 'model' && captureMaximumBytes > 0) remoteModelBytes = result.bytes;
+    if (name === 'knowledge' && knowledge.release === null) emptyKnowledgeEvidenceBytes = result.bytes;
+  }
+  if (model.descriptor_version === 2) {
+    try {
+      validateRemoteModelDescriptorAsset(model, environment.artifact_assets.model, remoteModelBytes);
+    } finally {
+      remoteModelBytes?.fill(0);
+    }
+  }
+  if (knowledge.release === null) {
+    try {
+      validateEmptyColdStartKnowledgeEvidence(emptyKnowledgeEvidenceBytes);
+    } finally {
+      emptyKnowledgeEvidenceBytes?.fill(0);
+    }
+  }
   const sanitized = deepFreeze({ version: 1, os, display, power_mode: powerMode, hardware, app, textedit_app: texteditApp, model, graph, preprocess,
     program, knowledge, artifact_hashes: artifactHashes });
   return { manifest: sanitized, sha256: canonicalSha256(sanitized) };
@@ -562,6 +663,7 @@ export function buildTaskProfileBundle({ environment, taskOutputDirectory }) {
     business_results: 'not_run',
     environment: frozenEnvironment,
     environment_sha256: environmentSha256,
+    model_revision_unpinned: modelRevisionUnpinned(frozenEnvironment.model),
     denominators: { fixture_tasks: FIXTURE_TASK_COUNT, fixture_seeds_per_task: 5, fixture_runs: FIXTURE_RUN_COUNT, textedit_runs: TEXTEDIT_RUN_COUNT, total_records: onlineRequests.records.length },
     export_hashes: { online_requests_sha256: sha256(requestBytes), evaluator_truth_sha256: sha256(truthBytes) },
   };
@@ -592,7 +694,18 @@ export function projectTaskRequestForModel(record) {
   exactKeys(request, ['objective', 'allowed_scope', 'initial_state'], 'driver task request');
   validateObjective(request.objective);
   assert.ok(request.allowed_scope && typeof request.allowed_scope === 'object' && !Array.isArray(request.allowed_scope), 'allowed scope is required');
-  const projection = { objective: request.objective, allowed_scope: copy(request.allowed_scope) };
+  const allowedScope = copy(request.allowed_scope);
+  const projection = record.suite === 'fixture' && record.task_id === 'LIST-01'
+    ? { objective: request.objective, allowed_row_scope: projectFixtureListRowScope(allowedScope, record.task_id, record.seed) }
+    : record.suite === 'fixture' && record.task_id === 'LIST-02'
+      ? { objective: request.objective, allowed_row_scope: projectFixtureList02RowScope(allowedScope, record.task_id, record.seed) }
+      : record.suite === 'fixture' && record.task_id === 'LIST-03'
+        ? { objective: request.objective, allowed_row_scope: projectFixtureList03RowScope(allowedScope, record.task_id, record.seed) }
+      : record.suite === 'fixture' && record.task_id === 'LIST-04'
+        ? { objective: request.objective, allowed_row_edit_scope: projectFixtureList04RowEditScope(allowedScope, record.task_id, record.seed) }
+        : record.suite === 'fixture' && record.task_id.startsWith('MODAL-')
+          ? { objective: request.objective, allowed_modal_scope: projectFixtureModalScope(allowedScope, record.task_id, record.seed) }
+      : { objective: request.objective, allowed_scope: allowedScope };
   checkNoForbiddenRequestFields(projection, 'model projection');
   return deepFreeze(projection);
 }

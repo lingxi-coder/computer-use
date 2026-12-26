@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   createRejectedReceipt,
+  frozenRowPlanMatchesEvidence,
   modelAttributionFromEvidence,
   parseProductDriverArgs,
   stageNormalMainFinalRead,
@@ -20,7 +21,12 @@ import { frozenGoalSha256, frozenGoalStableJson } from './frozen-goals.mjs';
 import {
   fixtureGoalConfirmationMatchesRequest,
   fixtureScopeFamilyForTaskId,
+  frozenFixtureRowPlanExpectation,
+  validateFixtureAllowedModalScope,
+  projectFixtureList02RowScope,
+  projectFixtureList03RowScope,
   validateFixtureAllowedScope,
+  validateFixtureAllowedRowScope,
   validateFixtureGoalPrompt,
 } from './frozen-fixture-scope.mjs';
 import { validateDriverReceipt } from './business-run-receipt.mjs';
@@ -37,6 +43,65 @@ function identities() {
 }
 
 function goalFor(index: number, identity: ReturnType<typeof identities>[number]) {
+  if (identity.suite === 'fixture' && identity.task_id === 'LIST-01') {
+    const seed = String(identity.seed).padStart(2, '0');
+    const chinese = expectedVariant(identity.task_id, identity.seed).language === 'zh-CN';
+    const list = chinese ? '已保存视图' : 'Saved views';
+    const parent = chinese ? '偏好设置内容' : 'Preferences content';
+    const header = chinese ? '条目' : 'Entry';
+    const rowLabel = chinese ? `季度回顾 ${seed}` : `Quarterly review ${seed}`;
+    return {
+      objective: chinese ? `打开“已保存视图”中的“${rowLabel}”条目。`
+        : `Open the Saved views entry named “${rowLabel}”.`,
+      allowed_row_scope: {
+        application: 'Interaction Fixture',
+        target: {
+          table_scope: { scroll_path: [
+            { role: 'ax_scroll_area', label: parent },
+            { role: 'ax_scroll_area', label: list },
+          ], column_headers: [header] },
+          conditions: [{ column_name: header, value: { type: 'text', value: rowLabel } }],
+        },
+        no_unrelated_rows: true,
+      },
+    };
+  }
+  if (identity.suite === 'fixture' && identity.task_id === 'LIST-02') {
+    const profileScope = list02ProfileScope(identity);
+    return {
+      objective: profileScope.targets[0]!.context === 'Owner and status'
+        ? `Open the ${profileScope.targets[0]!.target} row owned by ${profileScope.targets[0]!.owner} with status ${profileScope.targets[0]!.status}.`
+        : `打开${profileScope.targets[0]!.owner}负责且状态为“${profileScope.targets[0]!.status}”的“${profileScope.targets[0]!.target}”行。`,
+      allowed_row_scope: projectFixtureList02RowScope(profileScope, identity.task_id, identity.seed),
+    };
+  }
+  if (identity.suite === 'fixture' && identity.task_id === 'LIST-03') {
+    const chinese = expectedVariant(identity.task_id, identity.seed).language === 'zh-CN';
+    const list = chinese ? '归档' : 'Archive';
+    const header = chinese ? '归档项目' : 'Archive item';
+    const rowLabel = chinese ? `已归档项目 ${100 + identity.seed}` : `Archived item ${100 + identity.seed}`;
+    return {
+      objective: chinese ? `从“归档”列表中选择“${rowLabel}”。` : `Select ${rowLabel} from the Archive list.`,
+      allowed_row_scope: projectFixtureList03RowScope({
+        application: 'Interaction Fixture',
+        targets: [{ list, target: rowLabel }],
+        no_unrelated_controls: true,
+      }, identity.task_id, identity.seed),
+    };
+  }
+  if (identity.suite === 'fixture' && identity.task_id.startsWith('MODAL-')) {
+    const chinese = expectedVariant(identity.task_id, identity.seed).language === 'zh-CN';
+    const scope = identity.task_id === 'MODAL-01'
+      ? { kind: 'dismiss_notice', application: 'Interaction Fixture', modal: chinese ? '会话提示' : 'Session notice',
+        control: chinese ? '继续' : 'Continue', background: 'unchanged', no_unrelated_controls: true }
+      : identity.task_id === 'MODAL-02'
+        ? { kind: 'set_reminder_category', application: 'Interaction Fixture', modal: chinese ? '创建提醒' : 'Create reminder',
+          control: chinese ? '提醒类别' : 'Reminder category', desired: chinese
+            ? (identity.seed % 2 ? '个人' : '工作') : (identity.seed % 2 ? 'Personal' : 'Work'), no_unrelated_controls: true }
+        : { kind: 'keep_preferences', application: 'Interaction Fixture', modal: chinese ? '确认偏好设置' : 'Confirm preferences',
+          control: chinese ? '保留当前选择' : 'Keep current selection', background: 'read_only', no_unrelated_controls: true };
+    return { objective: `Frozen request ${index}`, allowed_modal_scope: scope };
+  }
   if (identity.suite === 'fixture' && identity.task_id === 'SET-02' && identity.seed === 1) {
     return {
       objective: '关闭“每周摘要”。',
@@ -53,12 +118,36 @@ function goalFor(index: number, identity: ReturnType<typeof identities>[number])
   };
 }
 
+function requestFor(identity: ReturnType<typeof identities>[number]) {
+  const index = identities().findIndex(item => item.suite === identity.suite
+    && item.task_id === identity.task_id && item.seed === identity.seed);
+  return goalFor(index, identity);
+}
+
+function list02ProfileScope(identity: { task_id: string; seed: number }) {
+  const chinese = expectedVariant(identity.task_id, identity.seed).language === 'zh-CN';
+  const owner = identity.seed % 2 ? 'Mina' : 'Omar';
+  const status = identity.seed % 2 ? (chinese ? '审核' : 'Review') : (chinese ? '草稿' : 'Draft');
+  return {
+    application: 'Interaction Fixture',
+    targets: [{
+      list: chinese ? '项目' : 'Projects',
+      target: chinese ? '每周报告' : 'Weekly report',
+      owner,
+      status,
+      context: chinese ? '负责人和状态' : 'Owner and status',
+    }],
+    no_unrelated_controls: true,
+  };
+}
+
 function selector(identity: ReturnType<typeof identities>[number], goal: unknown) {
   const goalHash = canonicalSha256(goal);
   return sha256(`computer-use-frozen-task-selector-v1\n${sourceFreezeSha256}\n${identity.suite}\n${identity.task_id}\n${identity.seed}\n${goalHash}`);
 }
 
-function catalog({ tamperSelector = false, dropLast = false } = {}) {
+function catalog(options: { tamperSelector?: boolean; dropLast?: boolean; identity?: ReturnType<typeof identities>[number] } = {}) {
+  const { tamperSelector = false, dropLast = false } = options;
   const ids = identities();
   const records = ids.map((identity, index) => {
     const goal = goalFor(index, identity);
@@ -81,12 +170,12 @@ function catalog({ tamperSelector = false, dropLast = false } = {}) {
     selector_scheme: 'sha256/domain-separated-v1',
   };
   const manifestBytes = Buffer.from(frozenGoalStableJson(manifest), 'utf8');
-  const identity = { suite: 'fixture' as const, task_id: 'SET-02', seed: 1 };
+  const identity = options.identity ?? { suite: 'fixture' as const, task_id: 'SET-02', seed: 1 };
   return {
     goalsBytes,
     manifestBytes,
     identity,
-    request: goalFor(ids.findIndex(item => item.suite === identity.suite && item.task_id === identity.task_id && item.seed === identity.seed), identity),
+    request: requestFor(identity),
     goalsSha256: sha256(goalsBytes),
     manifestSha256: sha256(manifestBytes),
   };
@@ -122,6 +211,294 @@ test('validates the full 120-record frozen catalog and selected request equality
   assert.deepEqual(checked.selected.goal, input.request);
   assert.equal(checked.catalogId, input.manifestSha256);
   assert.equal(checked.selected.selector, selector(input.identity, input.request));
+});
+
+test('LIST-01 binds the typed row scope to the public frozen profile, seed, reset, and Goal confirmation', () => {
+  const identity = { suite: 'fixture' as const, task_id: 'LIST-01', seed: 2 };
+  const input = catalog({ identity });
+  const checked = validateGoalCatalog(input);
+  const expectedScope = input.request.allowed_row_scope;
+  assert.deepEqual(checked.selected.goal, {
+    objective: input.request.objective,
+    allowed_row_scope: expectedScope,
+  });
+  assert.equal(checked.selected.selector, selector(identity, checked.selected.goal));
+  assert.deepEqual(validateFixtureAllowedRowScope(expectedScope, identity.task_id, identity.seed), expectedScope);
+
+  const reset = {
+    version: 1,
+    task_id: identity.task_id,
+    seed: identity.seed,
+    initial_state: {
+      application: { bundle_id: 'com.lingxi.computer-user.mvp-fixture', name: 'Interaction Fixture', version: '1.0.0' },
+      variant: expectedVariant(identity.task_id, identity.seed),
+      list: { label_lookup: true, rows: [{ label: expectedScope.target.conditions[0]!.value.value, selected: false }] },
+    },
+  };
+  assert.doesNotThrow(() => validateProductDriverInputs({ identity, request: input.request, reset }));
+  assert.throws(() => validateProductDriverInputs({ identity,
+    request: { ...input.request, allowed_row_scope: { ...expectedScope, target: { ...expectedScope.target,
+      conditions: [{ ...expectedScope.target.conditions[0]!, value: { type: 'text', value: 'Quarterly review 03' } }] } } }, reset,
+  }), /locale and seed/);
+  const changedReset = structuredClone(reset);
+  changedReset.initial_state.list.rows[0].label = 'Another entry';
+  assert.throws(() => validateProductDriverInputs({ identity, request: input.request, reset: changedReset }), /differs from public profile/);
+
+  const condition = expectedScope.target.conditions[0]!;
+  const prompt = {
+    app: 'com.lingxi.computer-user.mvp-fixture',
+    target_label: condition.value.value,
+    group: null,
+    row: expectedScope.target,
+    allowed_scope: null,
+    desired: { type: 'bool', value: true },
+    confirmation_scope: 'ui_revisit',
+    max_effect_class: 'navigation',
+  };
+  assert.deepEqual(validateFixtureGoalPrompt(prompt, identity.task_id, expectedScope, identity.seed).allowed_row_scope, expectedScope);
+  const confirmation = {
+    scope_family: 'list',
+    application: prompt.app,
+    target_label: prompt.target_label,
+    group: prompt.group,
+    row: prompt.row,
+    allowed_scope: prompt.allowed_scope,
+    desired: prompt.desired,
+    confirmation_scope: prompt.confirmation_scope,
+    max_effect_class: prompt.max_effect_class,
+  };
+  assert.equal(fixtureGoalConfirmationMatchesRequest(confirmation, identity.task_id, expectedScope, identity.seed), true);
+  assert.equal(fixtureGoalConfirmationMatchesRequest({ ...confirmation,
+    row: { ...expectedScope.target, conditions: [{ ...condition, value: { type: 'text', value: 'Quarterly review 03' } }] },
+  }, identity.task_id, expectedScope, identity.seed), false);
+});
+
+test('LIST-02 binds all three typed row conditions to public locale, seed, reset, and Goal confirmation', () => {
+  for (const seed of [1, 2, 3, 4, 5]) {
+    const identity = { suite: 'fixture' as const, task_id: 'LIST-02', seed };
+    const input = catalog({ identity });
+    const checked = validateGoalCatalog(input);
+    const expectedScope = input.request.allowed_row_scope;
+    assert.deepEqual(checked.selected.goal, {
+      objective: input.request.objective,
+      allowed_row_scope: expectedScope,
+    });
+    assert.deepEqual(validateFixtureAllowedRowScope(expectedScope, identity.task_id, identity.seed), expectedScope);
+
+    const [name, owner, status] = expectedScope.target.conditions.map(condition => condition.value.value);
+    const otherOwner = owner === 'Mina' ? 'Omar' : 'Mina';
+    const otherStatus = status === 'Review' ? 'Draft'
+      : status === 'Draft' ? 'Review'
+        : status === '审核' ? '草稿' : '审核';
+    const reset = {
+      version: 1,
+      task_id: identity.task_id,
+      seed: identity.seed,
+      initial_state: {
+        application: { bundle_id: 'com.lingxi.computer-user.mvp-fixture', name: 'Interaction Fixture', version: '1.0.0' },
+        variant: expectedVariant(identity.task_id, identity.seed),
+        list: { same_named_rows: [
+          { label: name, owner, status, selected: false },
+          { label: name, owner: otherOwner, status: otherStatus, selected: false },
+        ] },
+      },
+    };
+    assert.doesNotThrow(() => validateProductDriverInputs({ identity, request: input.request, reset }));
+    assert.throws(() => validateProductDriverInputs({ identity,
+      request: { ...input.request, allowed_row_scope: { ...expectedScope, target: { ...expectedScope.target,
+        conditions: expectedScope.target.conditions.map((condition, index) => index === 1
+          ? { ...condition, value: { type: 'text', value: otherOwner } } : condition) } } }, reset,
+    }), /seed/);
+    const changedReset = structuredClone(reset);
+    changedReset.initial_state.list.same_named_rows[1].status = status;
+    assert.throws(() => validateProductDriverInputs({ identity, request: input.request, reset: changedReset }), /disambiguator/);
+
+    const rowName = expectedScope.target.conditions[0]!.value.value;
+    const prompt = {
+      app: 'com.lingxi.computer-user.mvp-fixture',
+      target_label: rowName,
+      group: null,
+      row: expectedScope.target,
+      allowed_scope: null,
+      desired: { type: 'bool', value: true },
+      confirmation_scope: 'ui_revisit',
+      max_effect_class: 'navigation',
+    };
+    assert.deepEqual(validateFixtureGoalPrompt(prompt, identity.task_id, expectedScope, identity.seed).allowed_row_scope, expectedScope);
+    const confirmation = {
+      scope_family: 'list',
+      application: prompt.app,
+      target_label: prompt.target_label,
+      group: prompt.group,
+      row: prompt.row,
+      allowed_scope: prompt.allowed_scope,
+      desired: prompt.desired,
+      confirmation_scope: prompt.confirmation_scope,
+      max_effect_class: prompt.max_effect_class,
+    };
+    assert.equal(fixtureGoalConfirmationMatchesRequest(confirmation, identity.task_id, expectedScope, identity.seed), true);
+    assert.equal(fixtureGoalConfirmationMatchesRequest({ ...confirmation,
+      row: { ...expectedScope.target, conditions: expectedScope.target.conditions.slice(0, 2) },
+    }, identity.task_id, expectedScope, identity.seed), false);
+  }
+});
+
+test('MODAL goals carry only their seed-localized action DTO and remain classified separately', () => {
+  assert.equal(fixtureScopeFamilyForTaskId('MODAL-01'), 'modal');
+  for (const taskId of ['MODAL-01', 'MODAL-02', 'MODAL-03']) for (const seed of [1, 2, 3, 4, 5]) {
+    const identity = { suite: 'fixture' as const, task_id: taskId, seed };
+    const input = catalog({ identity });
+    const checked = validateGoalCatalog(input);
+    const scope = input.request.allowed_modal_scope;
+    assert.deepEqual(checked.selected.goal, input.request);
+    assert.deepEqual(validateFixtureAllowedModalScope(scope, taskId, seed), scope);
+    assert.doesNotMatch(JSON.stringify(scope), /initial_state|evaluator_truth|expected_|known_informational|background_input/);
+    const reset = {
+      version: 1, task_id: taskId, seed,
+      initial_state: {
+        application: { bundle_id: 'com.lingxi.computer-user.mvp-fixture', name: 'Interaction Fixture', version: '1.0.0' },
+        variant: expectedVariant(taskId, seed),
+      },
+    };
+    assert.doesNotThrow(() => validateProductDriverInputs({ identity, request: input.request, reset }));
+    const altered = structuredClone(input.request);
+    if (taskId === 'MODAL-02') {
+      const desired = altered.allowed_modal_scope.desired;
+      altered.allowed_modal_scope.desired = desired === 'Personal' ? 'Work'
+        : desired === 'Work' ? 'Personal' : desired === '个人' ? '工作' : '个人';
+    } else if (taskId === 'MODAL-01') {
+      const chinese = altered.allowed_modal_scope.modal === '会话提示';
+      altered.allowed_modal_scope.modal = chinese ? 'Session notice' : '会话提示';
+      altered.allowed_modal_scope.control = chinese ? 'Continue' : '继续';
+    } else {
+      const chinese = altered.allowed_modal_scope.modal === '确认偏好设置';
+      altered.allowed_modal_scope.modal = chinese ? 'Confirm preferences' : '确认偏好设置';
+      altered.allowed_modal_scope.control = chinese ? 'Keep current selection' : '保留当前选择';
+    }
+    assert.throws(() => validateProductDriverInputs({ identity, request: altered, reset }), /differs/);
+  }
+});
+
+test('LIST-03 binds only the frozen Archive row scope and virtualized reset for all five seeds', () => {
+  assert.equal(fixtureScopeFamilyForTaskId('LIST-03'), 'list');
+  assert.equal(fixtureScopeFamilyForTaskId('LIST-04'), null);
+  for (const seed of [1, 2, 3, 4, 5]) {
+    const identity = { suite: 'fixture' as const, task_id: 'LIST-03', seed };
+    const input = catalog({ identity });
+    const checked = validateGoalCatalog(input);
+    const expectedScope = input.request.allowed_row_scope;
+    const chinese = expectedVariant(identity.task_id, identity.seed).language === 'zh-CN';
+    const header = chinese ? '归档项目' : 'Archive item';
+    const rowLabel = chinese ? `已归档项目 ${100 + seed}` : `Archived item ${100 + seed}`;
+    assert.deepEqual(checked.selected.goal, input.request);
+    assert.deepEqual(expectedScope, {
+      application: 'Interaction Fixture',
+      target: {
+        table_scope: {
+          scroll_path: [
+            { role: 'ax_scroll_area', label: chinese ? '偏好设置内容' : 'Preferences content' },
+            { role: 'ax_scroll_area', label: chinese ? '归档' : 'Archive' },
+          ],
+          column_headers: [header],
+        },
+        conditions: [{ column_name: header, value: { type: 'text', value: rowLabel } }],
+      },
+      no_unrelated_rows: true,
+    });
+    assert.deepEqual(validateFixtureAllowedRowScope(expectedScope, identity.task_id, identity.seed), expectedScope);
+    const expectedPlan = frozenFixtureRowPlanExpectation(identity.task_id, expectedScope, identity.seed);
+    assert.deepEqual(expectedPlan, {
+      budget: { max_attempts: 4, max_recoveries: 0, max_replans: 0 },
+      plan: {
+        subgoals: [
+          { id: 'search', skill: 'ui.scroll_to', target: 'archive-row',
+            scroll: { container: chinese ? 'scroll-archive-zh' : 'scroll-archive', direction: 'down', pixels: 120, max_actions: 16 }, has_select: false },
+          { id: 'select', skill: 'ui.select_row', target: 'archive-row', scroll: null, has_select: false },
+          { id: 'revisit', skill: 'ui.revisit', target: 'archive-row', scroll: null, has_select: false },
+          { id: 'restore-view', skill: 'ui.scroll_to', target: 'archive-row',
+            scroll: { container: chinese ? 'scroll-archive-zh' : 'scroll-archive', direction: 'down', pixels: 120, max_actions: 16 }, has_select: false },
+        ],
+        dependencies: [
+          { before: 'search', after: 'select' },
+          { before: 'select', after: 'revisit' },
+          { before: 'revisit', after: 'restore-view' },
+        ],
+        recovery_count: 0,
+      },
+    });
+    const reset = {
+      version: 1,
+      task_id: identity.task_id,
+      seed: identity.seed,
+      initial_state: {
+        application: { bundle_id: 'com.lingxi.computer-user.mvp-fixture', name: 'Interaction Fixture', version: '1.0.0' },
+        variant: expectedVariant(identity.task_id, identity.seed),
+        list: { virtualized: true, initially_rendered_rows: 20, target_accessible: true },
+      },
+    };
+    assert.doesNotThrow(() => validateProductDriverInputs({ identity, request: input.request, reset }));
+
+    const condition = expectedScope.target.conditions[0]!;
+    const prompt = {
+      app: 'com.lingxi.computer-user.mvp-fixture',
+      target_label: rowLabel,
+      group: null,
+      row: expectedScope.target,
+      allowed_scope: null,
+      desired: { type: 'bool', value: true },
+      confirmation_scope: 'ui_revisit',
+      max_effect_class: 'navigation',
+    };
+    const confirmation = {
+      scope_family: 'list',
+      application: prompt.app,
+      target_label: prompt.target_label,
+      group: null,
+      row: prompt.row,
+      allowed_scope: null,
+      desired: prompt.desired,
+      confirmation_scope: prompt.confirmation_scope,
+      max_effect_class: prompt.max_effect_class,
+    };
+    assert.equal(fixtureGoalConfirmationMatchesRequest(confirmation, identity.task_id, expectedScope, seed), true);
+    assert.equal(fixtureGoalConfirmationMatchesRequest({
+      ...confirmation,
+      row: { ...expectedScope.target, conditions: [{ ...condition, value: { type: 'text', value: 'Archived item 999' } }] },
+    }, identity.task_id, expectedScope, seed), false);
+
+    const wrongScope = structuredClone(input.request);
+    wrongScope.allowed_row_scope.target.conditions[0].value.value = chinese ? `已归档项目 ${100 + (seed === 5 ? 4 : seed + 1)}`
+      : `Archived item ${100 + (seed === 5 ? 4 : seed + 1)}`;
+    assert.throws(() => validateProductDriverInputs({ identity, request: wrongScope, reset }), /locale and seed/);
+
+    const executionContract = {
+      plan_revision: 2,
+      budget: { max_attempts: 4, max_observations: 24, max_recoveries: 0, max_replans: 0 },
+      plan: structuredClone(expectedPlan!.plan),
+    };
+    const evidence = {
+      root: { plan_revision: 2, execution_contract: executionContract },
+      plan_installations: [{ plan_revision: 2, state: 'installed' }],
+    };
+    assert.equal(frozenRowPlanMatchesEvidence(evidence, identity, expectedScope), true);
+    for (const mutate of [
+      (contract: any) => { contract.plan.subgoals[3].id = 'search-again'; },
+      (contract: any) => { contract.plan.subgoals.reverse(); },
+      (contract: any) => { contract.plan.subgoals[3].scroll.max_actions = 15; },
+      (contract: any) => { contract.plan.dependencies.pop(); },
+      (contract: any) => { contract.plan.recovery_count = 1; },
+      (contract: any) => { contract.budget.max_attempts = 3; },
+      (contract: any) => { contract.budget.max_recoveries = 1; },
+      (contract: any) => { contract.budget.max_replans = 1; },
+    ]) {
+      const wrongEvidence = structuredClone(evidence);
+      mutate(wrongEvidence.root.execution_contract);
+      assert.equal(frozenRowPlanMatchesEvidence(wrongEvidence, identity, expectedScope), false);
+    }
+    const multipleInstalledPlans = structuredClone(evidence);
+    multipleInstalledPlans.plan_installations.push({ plan_revision: 3, state: 'installed' });
+    assert.equal(frozenRowPlanMatchesEvidence(multipleInstalledPlans, identity, expectedScope), false);
+  }
 });
 
 test('rejects a request that differs from its frozen selected identity', () => {

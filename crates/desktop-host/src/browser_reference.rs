@@ -13,20 +13,37 @@ use interaction_contracts::desktop::planning::{
 use interaction_contracts::desktop::task::{ConfirmationScope, ExpectedValue, TargetSpec};
 
 const ENABLE_FIXTURE_CHECKBOX: &str = "Enable browser fixture checkbox";
+const SET_FIXTURE_TEXT_PREFIX: &str = "Set browser fixture text entry to: ";
 
 pub(crate) fn plan(request: &PlanningRequest, profile: BrowserPageProfile) -> PlannerOutput {
-    if request.reason != PlanningReason::GoalCompile
-        || request.context.user_text != ENABLE_FIXTURE_CHECKBOX
-    {
+    let desired = if request.reason != PlanningReason::GoalCompile {
+        None
+    } else {
+        match profile {
+            BrowserPageProfile::FixtureBackgroundOption
+                if request.context.user_text == ENABLE_FIXTURE_CHECKBOX =>
+            {
+                Some(ExpectedValue::Bool { value: true })
+            }
+            BrowserPageProfile::FixtureTextInput => request
+                .context
+                .user_text
+                .strip_prefix(SET_FIXTURE_TEXT_PREFIX)
+                .filter(|value| value.len() <= 2_048 && !value.contains('\0'))
+                .map(|value| ExpectedValue::Text {
+                    value: value.to_string(),
+                }),
+            _ => None,
+        }
+    };
+    let Some(desired) = desired else {
         return PlannerOutput::Review {
             proposal: interaction_contracts::desktop::planning::ReviewProposal {
-                notes: vec![
-                    "browser reference supports only its fixed checkbox fixture task".into(),
-                ],
+                notes: vec!["browser reference supports only one fixed-profile control task".into()],
                 evidence: vec![],
             },
         };
-    }
+    };
 
     let target = SemanticTargetRef::new(profile.semantic_target()).expect("closed profile id");
     PlannerOutput::Plan {
@@ -41,14 +58,18 @@ pub(crate) fn plan(request: &PlanningRequest, profile: BrowserPageProfile) -> Pl
                     group: None,
                     role_hint: Some(profile.role().into()),
                 },
-                desired: ExpectedValue::Bool { value: true },
+                desired,
                 confirmation_scope: ConfirmationScope::CurrentUi,
                 max_effect_class: EffectClass::ReversibleEdit,
             }),
             bundle: PlanBundle {
                 subgoals: vec![Subgoal {
                     id: "ensure".into(),
-                    description: "enable the registered browser fixture checkbox".into(),
+                    description: if profile.is_text_input() {
+                        "set the registered browser fixture text input".into()
+                    } else {
+                        "enable the registered browser fixture checkbox".into()
+                    },
                     skill: "ui.ensure_value".into(),
                     target: Some(target),
                     expects: vec!["value".into()],
@@ -82,6 +103,8 @@ mod tests {
             context: PlanningContext {
                 user_text: text.into(),
                 allowed_scope: None,
+                allowed_row_edit_scope: None,
+                allowed_modal_scope: None,
                 unknown_items: vec![],
                 allowed_skills: vec![],
                 recent_failures: vec![],

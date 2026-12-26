@@ -290,6 +290,18 @@ pub fn manifest(core: &ExecutionCore<DeviceBackend>) -> CapabilityManifest {
             500,
             vec![DomainAction::ForegroundAx],
         ),
+        DeviceBackendMode::MacosOwnedFirstSave => (
+            BackendKind::Macos,
+            ExecutionDomain::ForegroundNative,
+            if core.backend().native_ready() && !core.is_isolated() {
+                CapabilityState::Available
+            } else {
+                CapabilityState::Unavailable
+            },
+            CapabilityState::Unavailable,
+            500,
+            vec![DomainAction::ForegroundAx],
+        ),
         DeviceBackendMode::HeadlessBrowser => (
             BackendKind::HeadlessBrowser,
             ExecutionDomain::HeadlessBrowser,
@@ -354,6 +366,11 @@ fn core_config(mode: DeviceBackendMode, owned_save_enabled: bool) -> CoreConfig 
             config.required_dependencies = config.dependencies.clone();
             config.geometry_dependency = "owned_scope".into();
             config.require_hit_test = false;
+            config
+        }
+        DeviceBackendMode::MacosOwnedFirstSave => {
+            let mut config = CoreConfig::owned_first_save("macos");
+            config.clock_domain_kind = "wall".into();
             config
         }
         DeviceBackendMode::HeadlessBrowser => {
@@ -443,6 +460,22 @@ where
                     )
                 }
                 Some((pid, bundle))
+                    if config.backend == DeviceBackendMode::MacosOwnedFirstSave =>
+                {
+                    let bootstrap = config.owned_first_save_bootstrap.as_deref()?;
+                    let registration = bootstrap.registration.as_ref();
+                    if *pid != registration.pid || bundle != "com.apple.TextEdit" {
+                        return None;
+                    }
+                    GuardClient::start_owned_first_save_execution(
+                        path,
+                        &core.identity(),
+                        config.clock,
+                        marker,
+                        registration,
+                    )
+                }
+                Some((pid, bundle))
                     if config.backend == DeviceBackendMode::MacosBackgroundAx
                         && config.native_target_process.is_some() =>
                 {
@@ -495,7 +528,9 @@ where
         && config.native_target_process.is_some();
     let native_guard = if matches!(
         config.backend,
-        DeviceBackendMode::MacosAxPress | DeviceBackendMode::MacosOwnedValue
+        DeviceBackendMode::MacosAxPress
+            | DeviceBackendMode::MacosOwnedValue
+            | DeviceBackendMode::MacosOwnedFirstSave
     ) || active_background_ax
     {
         let guard = native_guard.ok_or("native execution guard could not start")?;
@@ -582,6 +617,9 @@ where
                 "Main-authorized owned plain-text value setter for the registered TextEdit document"
                     .into()
             }
+            DeviceBackendMode::MacosOwnedFirstSave => {
+                "Main-authorized typed TextEdit first-save stage execution".into()
+            }
             DeviceBackendMode::HeadlessBrowser => {
                 "Main-authenticated fixed browser fixture checkbox backend".into()
             }
@@ -618,7 +656,9 @@ impl Shell {
     fn guard_mut(&mut self) -> Option<&mut GuardClient> {
         if matches!(
             self.core.backend().mode(),
-            DeviceBackendMode::MacosAxPress | DeviceBackendMode::MacosOwnedValue
+            DeviceBackendMode::MacosAxPress
+                | DeviceBackendMode::MacosOwnedValue
+                | DeviceBackendMode::MacosOwnedFirstSave
         ) {
             self.core.backend_mut().native_mut()?.guard_mut()
         } else if self.core.backend().mode() == DeviceBackendMode::MacosBackgroundAx {
@@ -677,6 +717,7 @@ impl Shell {
                         DeviceBackendMode::MacosAxPress
                             | DeviceBackendMode::MacosBackgroundAx
                             | DeviceBackendMode::MacosOwnedValue
+                            | DeviceBackendMode::MacosOwnedFirstSave
                     )
                 {
                     eprintln!("native human input: {}", record.reason());
@@ -969,6 +1010,27 @@ impl Shell {
                 self.core.dispatch_next();
                 Some(Message::Receipt(receipt))
             }
+            Message::OwnedFirstSaveExecute(request) => {
+                let authorization = if self.core.backend().mode()
+                    == DeviceBackendMode::MacosOwnedFirstSave
+                {
+                    self.core
+                        .backend_mut()
+                        .native_mut()
+                        .and_then(|backend| {
+                            backend
+                                .owned_first_save_authorization(&request.grant)
+                                .ok()
+                        })
+                } else {
+                    None
+                };
+                let receipt = self
+                    .core
+                    .submit_owned_first_save(*request, authorization.as_ref());
+                self.core.dispatch_next();
+                Some(Message::Receipt(receipt))
+            }
             Message::QueryReceipt(query) => Some(
                 match self
                     .core
@@ -985,7 +1047,10 @@ impl Shell {
             Message::RevokeExecution(request) => Some(ack(self.core.revoke(request))),
             Message::DependencyUpdate(update) => {
                 let revision = self.core.update_dependency(&update.name, update.valid);
-                if self.core.backend().mode() == DeviceBackendMode::MacosOwnedValue
+                if matches!(
+                    self.core.backend().mode(),
+                    DeviceBackendMode::MacosOwnedValue | DeviceBackendMode::MacosOwnedFirstSave
+                )
                     && let Some(guard) = self.guard_mut()
                 {
                     guard.update_dependency(&update.name, revision, update.valid);
@@ -1034,7 +1099,10 @@ impl Shell {
             // goes to main and to the host with the core's own report.
             Message::StopCommand(stop) => {
                 self.guard_stop();
-                self.core.stop(&stop);
+                let ack = self.core.stop(&stop);
+                let _ = self
+                    .supervisor
+                    .reply(&envelope.message_id, Message::StopAck(ack));
             }
             Message::LeaseRenew(lease) => {
                 if lease.lease_epoch == self.core.session_epoch()
@@ -1349,6 +1417,7 @@ mod tests {
             native_target_process: None,
             owned_document_registration: None,
             owned_save_enabled: false,
+            owned_first_save_bootstrap: None,
             browser_scope: Some(scope),
             browser_control_session: Some(session),
         };

@@ -560,8 +560,14 @@ fn run() -> Result<(), String> {
     }
     let source_config = NativeConfig {
         table_scope: None,
+        row_popup_scope: None,
+        row_revisit_scope: None,
+        modal_scope: None,
+        modal_parent_window_id: None,
         background_target: None,
         owned_document_bootstrap: None,
+        owned_untitled_document_bootstrap: None,
+        owned_first_save_scope: None,
         helper_path: PathBuf::from(&args[3]),
         bundle_id: scope.bundle_id.clone(),
         pid: Some(scope.pid),

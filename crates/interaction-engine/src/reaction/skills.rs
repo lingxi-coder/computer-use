@@ -11,20 +11,27 @@ use interaction_contracts::desktop::binding::{
     BindingProofScope, DeviceContextWitness, LayoutIndependentSpecialKey,
     derive_background_ax_binding_evidence, instance_fingerprint, normalize_label,
 };
-use interaction_contracts::desktop::browser::{BrowserCheckboxBinding, BrowserPageProfile};
+use interaction_contracts::desktop::browser::{BrowserPageProfile, BrowserTargetBinding};
 use interaction_contracts::desktop::browser_execution::BrowserAction;
 use interaction_contracts::desktop::domain::ExecutionDomain;
 use interaction_contracts::desktop::effect::EffectClass;
 use interaction_contracts::desktop::error::FailureCode;
 use interaction_contracts::desktop::ids::{BindingRef, SemanticTargetRef};
+use interaction_contracts::desktop::modal_activation_binding::{
+    DeviceContextModalParentActivationV1, ModalParentActivationBindingScope,
+    derive_modal_parent_activation_binding_evidence,
+};
 use interaction_contracts::desktop::planning::{ScrollToSpec, SelectByLabelSpec};
 use interaction_contracts::desktop::primitive::{AxActionKind, Modifiers, MouseButton, Primitive};
+use interaction_contracts::desktop::row_revisit::{
+    RowRevisitPage, RowRevisitScope, RowRevisitTransition,
+};
 use interaction_contracts::desktop::source::{
     AxActionName, FocusContext, LayerKind, SourceState, TargetContext, UiObject, UiValue,
 };
 use interaction_contracts::desktop::task::{
-    AttemptQuota, ExpectedValue, GoalSpec, MAX_SCOPED_FORM_SAFE_INTEGER, ScopedCommitKind,
-    ScopedUiRevisit, TargetSpec,
+    AllowedModalScope, AttemptQuota, ExpectedValue, GoalSpec, MAX_SCOPED_FORM_SAFE_INTEGER,
+    ScopedCommitKind, ScopedUiRevisit, TargetSpec,
 };
 
 #[path = "menu.rs"]
@@ -35,7 +42,10 @@ pub mod row;
 mod scroll;
 
 use super::candidates::modal_in_front;
-use crate::environment::binding::{Binding, BindingReducer, background_readback_matches};
+use crate::environment::binding::{
+    Binding, BindingReducer, RowPopupEditBinding, RowViewportScrollBinding,
+    background_readback_matches,
+};
 use crate::environment::pack::{
     AppPack, ControlDef, ScopedControlContextKind, ScopedControlValueKind,
 };
@@ -45,6 +55,7 @@ use crate::environment::read::{
 };
 use crate::environment::row::row_scope_coverage;
 use crate::environment::state_core::{EnvSnapshot, StateCore};
+use crate::reaction::row_revisit::RowRevisitNavigationActionPlan;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Skill {
@@ -58,12 +69,14 @@ pub enum Skill {
     ScrollTo,
     SelectByLabel,
     SelectRow,
+    HandleModal,
+    OwnedFirstSave,
 }
 
 impl Skill {
     /// The skills this build can run. The others are in the contract
     /// vocabulary but need an application fixture that models them.
-    pub const IMPLEMENTED: [&'static str; 10] = [
+    pub const IMPLEMENTED: [&'static str; 12] = [
         "ui.read_value",
         "ui.ensure_value",
         "ui.enter_text",
@@ -74,6 +87,8 @@ impl Skill {
         "ui.scroll_to",
         "ui.select_by_label",
         "ui.select_row",
+        "ui.handle_modal",
+        "ui.owned_first_save",
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -88,6 +103,8 @@ impl Skill {
             "ui.scroll_to" => Some(Self::ScrollTo),
             "ui.select_by_label" => Some(Self::SelectByLabel),
             "ui.select_row" => Some(Self::SelectRow),
+            "ui.handle_modal" => Some(Self::HandleModal),
+            "ui.owned_first_save" => Some(Self::OwnedFirstSave),
             _ => None,
         }
     }
@@ -104,6 +121,8 @@ impl Skill {
             Self::ScrollTo => "ui.scroll_to",
             Self::SelectByLabel => "ui.select_by_label",
             Self::SelectRow => "ui.select_row",
+            Self::HandleModal => "ui.handle_modal",
+            Self::OwnedFirstSave => "ui.owned_first_save",
         }
     }
 
@@ -118,6 +137,8 @@ impl Skill {
             Self::ScrollTo => (16, 17),
             Self::SelectByLabel => (2, 3),
             Self::SelectRow => (1, 2),
+            Self::HandleModal => (2, 4),
+            Self::OwnedFirstSave => (5, 7),
         };
         AttemptQuota {
             actions,
@@ -150,8 +171,40 @@ pub struct ActionPlan {
 /// binding, not a native Binding or Primitive.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrowserActionPlan {
-    pub binding: BrowserCheckboxBinding,
+    pub binding: BrowserTargetBinding,
     pub action: BrowserAction,
+}
+
+/// One bounded vertical wheel under the dedicated local row-viewport proof.
+/// This action is not a generic Primitive plan and cannot enter the ordinary
+/// pointer/AX dispatch path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowViewportScrollActionPlan {
+    pub binding: RowViewportScrollBinding,
+    pub kind: RowViewportScrollActionKind,
+    pub primitive: Primitive,
+    pub note: String,
+}
+
+/// One dedicated LIST-04 popup action. It is separate from a generic AX plan
+/// so a row popup proof cannot reach ordinary menu or native-input authority.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowPopupEditActionPlan {
+    pub binding: RowPopupEditBinding,
+    pub kind: RowPopupEditActionKind,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowPopupEditActionKind {
+    Open,
+    Choice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowViewportScrollActionKind {
+    PreparePointer,
+    Wheel,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -177,6 +230,14 @@ pub enum SkillStep {
     /// One proof-bound absolute AXSelected=true action. It is not a generic
     /// pointer or AXPress ActionPlan.
     SelectRow(Box<row::RowSelectionActionPlan>),
+    /// One proof-bound vertical wheel over a complete current local table
+    /// census. It has no generic Binding or native input fallback.
+    RowViewportScroll(Box<RowViewportScrollActionPlan>),
+    /// One proof-bound LIST-04 popup open or exact choice press. This has no
+    /// generic menu/AX fallback and uses its own Device purpose.
+    RowPopupEdit(Box<RowPopupEditActionPlan>),
+    /// One typed LIST-01 page-radio Press backed by its same-read census.
+    RowRevisitNavigation(Box<RowRevisitNavigationActionPlan>),
     /// Evidence observed at or after this time is needed to go on.
     AwaitEvidence {
         after_ms: u64,
@@ -247,6 +308,7 @@ pub struct SkillRun {
     actions: u32,
     home_page: Option<String>,
     scoped_revisit: Option<ScopedUiRevisit>,
+    row_revisit_scope: Option<RowRevisitScope>,
     scoped_form_text: bool,
     scoped_form_focus_source_sequence: Option<u64>,
     scoped_radio_choice: Option<ScopedRadioChoiceSpec>,
@@ -256,6 +318,7 @@ pub struct SkillRun {
     scroll: Option<scroll::ScrollRun>,
     scroll_pointer_preparation: bool,
     menu: Option<menu::MenuRun>,
+    row_popup_edit: Option<menu::RowPopupEditRun>,
     keyboard_context: Option<FocusContext>,
     row_target: Option<TargetSpec>,
     row_input_sequence: Option<u64>,
@@ -263,13 +326,17 @@ pub struct SkillRun {
     /// may refresh a covered continuity proof, so keep the action's original
     /// sequence separately for post-action focus verification.
     window_root_source_sequence: Option<u64>,
+    /// The exact inactive Source certificate that authorized MODAL parent
+    /// activation, retained for strict post-AXRaise comparison.
+    modal_parent_activation_scope: Option<AllowedModalScope>,
+    modal_parent_activation_context: Option<DeviceContextModalParentActivationV1>,
     background_input_source_sequence: Option<u64>,
     background_target_context_hash: Option<String>,
     /// The completed input's proof is retained only to compare stable
     /// BackgroundAX semantic context during read-only post-action verification.
     background_input_binding: Option<Binding>,
     browser_page_profile: Option<BrowserPageProfile>,
-    browser_original_binding: Option<BrowserCheckboxBinding>,
+    browser_original_binding: Option<BrowserTargetBinding>,
 }
 
 fn fail(code: FailureCode, reason: impl Into<String>) -> SkillStep {
@@ -285,6 +352,67 @@ fn label_of(object: &UiObject) -> &str {
         .as_deref()
         .or(object.description.as_deref())
         .unwrap_or("")
+}
+
+fn modal_parent_activation_context_for_current_read(
+    binding: &Binding,
+    env: &EnvSnapshot,
+    app: &str,
+    pid: u32,
+    parent_window_id: &str,
+    now_ms: u64,
+    max_age_ms: u64,
+) -> Option<DeviceContextModalParentActivationV1> {
+    let (
+        BindingProofScope::ModalParentActivationV1 {
+            allowed_scope,
+            parent_window_id: proof_parent_window_id,
+        },
+        DeviceContextWitness::ModalParentActivationV1 { context },
+    ) = (&binding.continuity.scope, &binding.device_context)
+    else {
+        return None;
+    };
+    let static_scope = ModalParentActivationBindingScope {
+        allowed_scope: allowed_scope.clone(),
+        parent_window_id: proof_parent_window_id.clone(),
+    };
+    if binding.rule != "window_activation"
+        || proof_parent_window_id != parent_window_id
+        || context.validate(&static_scope).is_err()
+        || context.app.bundle_id != app
+        || context.app.pid != pid
+        || context.parent.window_id != parent_window_id
+        || env.snapshot.app.bundle_id != app
+        || env.snapshot.app.pid != pid
+        || env.snapshot.snapshot_id != binding.snapshot_id
+        || env.snapshot.source_sequence != binding.continuity.source_sequence
+        || env.snapshot.observed_ms != binding.observed_ms
+        || env.revision < binding.env_revision
+        || env.layer_revision != binding.layer_revision
+        || env.snapshot.identity_boundary != binding.identity_boundary
+    {
+        return None;
+    }
+    let evidence = derive_modal_parent_activation_binding_evidence(
+        &env.snapshot,
+        allowed_scope,
+        parent_window_id,
+        now_ms,
+        max_age_ms.min(2_000),
+    )
+    .ok()?;
+    if evidence.instance != binding.instance
+        || evidence.fingerprint.digest() != binding.fingerprint_digest
+        || evidence.source_sequence != binding.continuity.source_sequence
+        || evidence.context_digest != binding.continuity.context_digest
+        || &evidence.device_context != context.as_ref()
+        || !binding.device_context.supports_window_activation()
+        || binding.device_context.supports_native_input()
+    {
+        return None;
+    }
+    Some(context.as_ref().clone())
 }
 
 fn background_object_in_scope<'a>(
@@ -1261,6 +1389,7 @@ impl SkillRun {
             actions: 0,
             home_page: None,
             scoped_revisit: None,
+            row_revisit_scope: None,
             scoped_form_text: false,
             scoped_form_focus_source_sequence: None,
             scoped_radio_choice: None,
@@ -1270,10 +1399,13 @@ impl SkillRun {
             scroll: None,
             scroll_pointer_preparation: false,
             menu: None,
+            row_popup_edit: None,
             keyboard_context: None,
             row_target: None,
             row_input_sequence: None,
             window_root_source_sequence: None,
+            modal_parent_activation_scope: None,
+            modal_parent_activation_context: None,
             background_input_source_sequence: None,
             background_target_context_hash: None,
             background_input_binding: None,
@@ -1392,6 +1524,13 @@ impl SkillRun {
             }
             return step;
         }
+        if self.skill == Skill::Revisit && self.row_revisit_scope.is_some() {
+            let step = self.advance_list01_row_revisit(view);
+            if let SkillStep::Done(result) = &step {
+                self.phase = Phase::Ended(result.clone());
+            }
+            return step;
+        }
         if self.scoped_radio_choice.is_some()
             && matches!(self.skill, Skill::ReadValue | Skill::SelectByLabel)
         {
@@ -1403,6 +1542,9 @@ impl SkillRun {
         }
         if self.skill == Skill::SelectRow {
             return self.advance_row_selection(view);
+        }
+        if self.row_popup_edit.is_some() {
+            return self.advance_row_popup_edit(view);
         }
         if self.skill == Skill::SelectByLabel {
             return self.advance_menu(view);
@@ -1624,6 +1766,10 @@ impl SkillRun {
         self.scoped_revisit = Some(pair);
         self
     }
+    pub(crate) fn with_row_revisit(mut self, scope: RowRevisitScope) -> Self {
+        self.row_revisit_scope = Some(scope);
+        self
+    }
     /// Enabled only by Engine for a Host-frozen, registered Form text target.
     pub(crate) fn with_scoped_form_text(mut self) -> Self {
         self.scoped_form_text = true;
@@ -1666,19 +1812,56 @@ impl SkillRun {
             _ => None,
         }
     }
+    pub(crate) fn row_revisit_action_transition(&self) -> Option<RowRevisitTransition> {
+        self.row_revisit_scope.as_ref()?;
+        match (&self.phase, self.actions) {
+            (Phase::AwaitingOutcome(Follow::Away), 1) => Some(RowRevisitTransition::HomeToAway),
+            (Phase::AwaitingOutcome(Follow::Back), 2) => Some(RowRevisitTransition::AwayToHome),
+            _ => None,
+        }
+    }
+    pub(crate) fn row_revisit_scope(&self) -> Option<&RowRevisitScope> {
+        self.row_revisit_scope.as_ref()
+    }
     pub fn with_browser_page_profile(mut self, profile: BrowserPageProfile) -> Self {
         self.browser_page_profile = Some(profile);
         self
     }
-    pub fn browser_original_binding(&self) -> Option<&BrowserCheckboxBinding> {
+    pub fn browser_original_binding(&self) -> Option<&BrowserTargetBinding> {
         self.browser_original_binding.as_ref()
     }
     pub fn with_scroll(mut self, spec: ScrollToSpec, destination: TargetSpec) -> Self {
         self.scroll = Some(scroll::ScrollRun::new(spec, destination));
         self
     }
+    pub(crate) fn with_row_viewport_scroll(mut self) -> Self {
+        if let Some(scroll) = self.scroll.as_mut() {
+            scroll.row_viewport_scroll = true;
+        }
+        self
+    }
+    pub(crate) fn row_viewport_scroll_enabled(&self) -> bool {
+        self.scroll
+            .as_ref()
+            .is_some_and(|scroll| scroll.row_viewport_scroll)
+    }
     pub fn with_select(mut self, spec: SelectByLabelSpec) -> Self {
         self.menu = Some(menu::MenuRun::new(spec));
+        self
+    }
+    pub(crate) fn with_row_popup_edit(
+        mut self,
+        scope: BindingProofScope,
+        target: TargetSpec,
+        attempt_id: interaction_contracts::desktop::ids::AttemptId,
+        attempt_deadline_ms: u64,
+    ) -> Self {
+        self.row_popup_edit = Some(menu::RowPopupEditRun::new(
+            scope,
+            target,
+            attempt_id,
+            attempt_deadline_ms,
+        ));
         self
     }
     pub(crate) fn with_scoped_radio_choice(mut self, spec: ScopedRadioChoiceSpec) -> Self {
@@ -1756,6 +1939,15 @@ impl SkillRun {
                 after_ms: self.input_floor.unwrap_or(0),
             };
         };
+        if let Phase::Judging(_, known) = self.phase.clone()
+            && self.modal_parent_activation_context.is_some()
+        {
+            let step = self.verify_modal_parent_activation(view, &app, pid, &window, known);
+            if let SkillStep::Done(result) = &step {
+                self.phase = Phase::Ended(result.clone());
+            }
+            return step;
+        }
         let step = match self.phase.clone() {
             Phase::Ended(result) => return SkillStep::Done(result),
             Phase::AwaitingOutcome(_) => fail(
@@ -1845,13 +2037,58 @@ impl SkillRun {
                             }
                         }
                     }
+                    BindingProofScope::ModalParentActivationV1 { allowed_scope, .. } => {
+                        let Some(source_context) = modal_parent_activation_context_for_current_read(
+                            &binding,
+                            env,
+                            &app,
+                            pid,
+                            &window,
+                            view.now_ms,
+                            view.max_age_ms,
+                        ) else {
+                            return fail(
+                                FailureCode::ContextUnresolved,
+                                "the exact inactive MODAL parent activation proof changed",
+                            );
+                        };
+                        self.window_root_source_sequence =
+                            Some(source_context.verified_source_sequence);
+                        self.modal_parent_activation_scope = Some(allowed_scope);
+                        self.modal_parent_activation_context = Some(source_context);
+                        self.phase = Phase::AwaitingOutcome(Follow::Verify);
+                        self.actions += 1;
+                        self.last_path = Some(ExecutionPath::Window);
+                        SkillStep::Act(Box::new(ActionPlan {
+                            binding,
+                            primitive: Primitive::ActivateWindow { app },
+                            path: ExecutionPath::Window,
+                            note: "activate the frozen MODAL parent window".into(),
+                        }))
+                    }
                     BindingProofScope::TableViewport { .. } => fail(
                         FailureCode::ContextUnresolved,
                         "row binding cannot activate a window",
                     ),
+                    BindingProofScope::TableViewportScroll { .. } => fail(
+                        FailureCode::ContextUnresolved,
+                        "a row viewport scroll proof cannot activate a window",
+                    ),
                     BindingProofScope::BackgroundAx { .. } => fail(
                         FailureCode::ContextUnresolved,
                         "a background AX binding cannot activate a window",
+                    ),
+                    BindingProofScope::RowPopupEdit { .. } => fail(
+                        FailureCode::ContextUnresolved,
+                        "a LIST-04 row popup proof cannot activate a window",
+                    ),
+                    BindingProofScope::ModalV1 { .. } => fail(
+                        FailureCode::ContextUnresolved,
+                        "a MODAL sheet proof cannot activate a window",
+                    ),
+                    BindingProofScope::RowRevisitNavigationV1 { .. } => fail(
+                        FailureCode::ContextUnresolved,
+                        "a LIST-01 row-revisit navigation proof cannot activate a window",
                     ),
                 }
             }
@@ -1935,9 +2172,29 @@ impl SkillRun {
                         FailureCode::ContextUnresolved,
                         "row binding cannot activate a window",
                     ),
+                    BindingProofScope::TableViewportScroll { .. } => fail(
+                        FailureCode::ContextUnresolved,
+                        "a row viewport scroll proof cannot verify a window activation",
+                    ),
                     BindingProofScope::BackgroundAx { .. } => fail(
                         FailureCode::ContextUnresolved,
                         "a background AX binding cannot activate a window",
+                    ),
+                    BindingProofScope::RowPopupEdit { .. } => fail(
+                        FailureCode::ContextUnresolved,
+                        "a LIST-04 row popup proof cannot activate a window",
+                    ),
+                    BindingProofScope::ModalV1 { .. } => fail(
+                        FailureCode::ContextUnresolved,
+                        "a MODAL sheet proof cannot verify a window activation",
+                    ),
+                    BindingProofScope::ModalParentActivationV1 { .. } => fail(
+                        FailureCode::ContextUnresolved,
+                        "MODAL parent activation lost its original source context",
+                    ),
+                    BindingProofScope::RowRevisitNavigationV1 { .. } => fail(
+                        FailureCode::ContextUnresolved,
+                        "a LIST-01 row-revisit navigation proof cannot verify window activation",
                     ),
                 }
             }
@@ -1948,11 +2205,110 @@ impl SkillRun {
         step
     }
 
+    fn verify_modal_parent_activation(
+        &self,
+        view: &SkillView<'_>,
+        app: &str,
+        pid: u32,
+        parent_window_id: &str,
+        known: Known,
+    ) -> SkillStep {
+        if known.unknown {
+            return fail(
+                FailureCode::EffectUnknown,
+                "the MODAL parent activation outcome is unknown; it will not be replayed",
+            );
+        }
+        let Some(original) = self.modal_parent_activation_context.as_ref() else {
+            return fail(
+                FailureCode::ContextUnresolved,
+                "MODAL activation lost its original inactive Source certificate",
+            );
+        };
+        let Some(original_scope) = self.modal_parent_activation_scope.as_ref() else {
+            return fail(
+                FailureCode::ContextUnresolved,
+                "MODAL activation lost its frozen control scope",
+            );
+        };
+        if original.app.bundle_id != app
+            || original.app.pid != pid
+            || original.parent.window_id != parent_window_id
+        {
+            return fail(
+                FailureCode::ContextUnresolved,
+                "MODAL activation no longer matches its frozen parent identity",
+            );
+        }
+        let input_floor = self.input_floor.unwrap_or(known.end_ms);
+        let after_ms = known
+            .end_ms
+            .saturating_add(1)
+            .max(input_floor.saturating_add(1))
+            .max(original.verified_observed_ms.saturating_add(1));
+        let Some(current) = view.state.latest_since(after_ms) else {
+            return SkillStep::AwaitEvidence { after_ms };
+        };
+        let snapshot = &current.snapshot;
+        if snapshot.observed_ms <= known.end_ms
+            || snapshot.observed_ms <= input_floor
+            || snapshot.source_sequence <= original.verified_source_sequence
+        {
+            return SkillStep::AwaitEvidence {
+                after_ms: snapshot.observed_ms.saturating_add(1).max(after_ms),
+            };
+        }
+        if snapshot.observed_ms > view.now_ms
+            || view.now_ms.saturating_sub(snapshot.observed_ms) >= view.max_age_ms.min(2_000)
+        {
+            return SkillStep::AwaitEvidence {
+                after_ms: view.now_ms,
+            };
+        }
+        if snapshot.app.bundle_id != app
+            || snapshot.app.pid != pid
+            || snapshot.session_epoch != original.session_epoch
+        {
+            return fail(
+                FailureCode::ContextUnresolved,
+                "fresh Source changed the MODAL application or session identity",
+            );
+        }
+        let Some(source) = snapshot.modal_context.as_ref() else {
+            return SkillStep::AwaitEvidence {
+                after_ms: snapshot.observed_ms.saturating_add(1),
+            };
+        };
+        if source.validate_against_snapshot(snapshot).is_err()
+            || source.allowed_scope != *original_scope
+            || source.source_session_id != original.source_session_id
+            || source.session_epoch != original.session_epoch
+            || source.process != original.process
+            || source.parent.window_id != original.parent.window_id
+            || source.parent.frame != original.parent.frame
+            || source.sheet.window_id != original.sheet.window_id
+            || source.sheet.parent_window_id != original.sheet.parent_window_id
+            || source.sheet.frame != original.sheet.frame
+            || source.focused_window_id != original.sheet.window_id
+            || source.verified_source_sequence != snapshot.source_sequence
+            || source.verified_observed_ms != snapshot.observed_ms
+            || source.verified_source_sequence <= original.verified_source_sequence
+            || source.verified_observed_ms <= known.end_ms
+            || source.verified_observed_ms <= input_floor
+        {
+            return fail(
+                FailureCode::ContextUnresolved,
+                "fresh active modal Source context differs from the exact inactive parent certificate",
+            );
+        }
+        SkillStep::Done(SkillResult::Succeeded)
+    }
+
     fn advance_headless_browser(&mut self, view: &mut SkillView<'_>) -> SkillStep {
         if self.skill != Skill::EnsureValue {
             return fail(
                 FailureCode::EffectNotAuthorized,
-                "the browser fixture supports only its fixed checkbox ensure_value step",
+                "the browser fixture supports only one fixed ensure_value step",
             );
         }
         let Some(profile) = self.browser_page_profile else {
@@ -1964,15 +2320,29 @@ impl SkillRun {
         if self.target.as_str() != profile.semantic_target() {
             return fail(
                 FailureCode::EffectNotAuthorized,
-                "the browser step does not name the frozen checkbox target",
+                "the browser step does not name the frozen target",
             );
         }
-        let desired = match self.desired.as_ref() {
-            Some(ExpectedValue::Bool { value }) => *value,
+        let action = match (profile.is_text_input(), self.desired.as_ref()) {
+            (false, Some(ExpectedValue::Bool { value })) => {
+                BrowserAction::SetCheckbox { checked: *value }
+            }
+            (true, Some(ExpectedValue::Text { value })) => {
+                let action = BrowserAction::SetText {
+                    value: value.clone(),
+                };
+                if action.validate().is_err() {
+                    return fail(
+                        FailureCode::ContextInsufficient,
+                        "the browser text input value is invalid or exceeds 2048 UTF-8 bytes",
+                    );
+                }
+                action
+            }
             _ => {
                 return fail(
                     FailureCode::ContextInsufficient,
-                    "the browser checkbox step needs a frozen boolean value",
+                    "the browser step needs the exact value type required by its frozen profile",
                 );
             }
         };
@@ -2003,16 +2373,17 @@ impl SkillRun {
                 if binding.semantic_target != self.target
                     || latest.scope_id != scope.scope_id
                     || latest.generation != scope.generation
-                    || latest.snapshot.snapshot_id != proof.snapshot_id
-                    || latest.snapshot.source_sequence != proof.source_sequence
-                    || latest.snapshot.observed_ms != proof.observed_ms
-                    || proof.context != scope.context
-                    || proof.clock_domain != scope.clock_domain
-                    || proof.role != profile.role()
-                    || proof.name != profile.label()
-                    || proof.read_finished_ms > view.now_ms
+                    || latest.snapshot.snapshot_id != proof.snapshot_id()
+                    || latest.snapshot.source_sequence != proof.source_sequence()
+                    || latest.snapshot.observed_ms != proof.observed_ms()
+                    || proof.context() != &scope.context
+                    || proof.clock_domain() != scope.clock_domain.as_str()
+                    || !BrowserTargetBinding::profile_binding(profile, proof)
+                    || proof.role() != profile.role()
+                    || proof.name() != profile.label()
+                    || proof.read_finished_ms() > view.now_ms
                     || max_age_ms == 0
-                    || view.now_ms.saturating_sub(proof.observed_ms) >= max_age_ms
+                    || view.now_ms.saturating_sub(proof.observed_ms()) >= max_age_ms
                     || proof.validate().is_err()
                 {
                     return SkillStep::AwaitEvidence {
@@ -2020,14 +2391,14 @@ impl SkillRun {
                     };
                 }
                 self.browser_original_binding = Some(proof.clone());
-                if proof.checked == desired {
+                if !action.changes_binding(proof) {
                     return SkillStep::Done(SkillResult::AlreadyDone);
                 }
                 self.phase = Phase::AwaitingOutcome(Follow::Verify);
                 self.actions += 1;
                 SkillStep::BrowserAct(Box::new(BrowserActionPlan {
                     binding: proof.clone(),
-                    action: BrowserAction::SetCheckbox { checked: desired },
+                    action,
                 }))
             }
             Phase::Judging(_, Known { unknown: true, .. }) => fail(
@@ -2222,6 +2593,34 @@ impl SkillRun {
         }))
     }
 
+    pub(super) fn act_row_viewport_scroll(
+        &mut self,
+        binding: RowViewportScrollBinding,
+        kind: RowViewportScrollActionKind,
+        primitive: Primitive,
+    ) -> SkillStep {
+        self.actions += 1;
+        let follow = match kind {
+            RowViewportScrollActionKind::PreparePointer => Follow::PrepareScroll,
+            RowViewportScrollActionKind::Wheel => Follow::Verify,
+        };
+        self.phase = Phase::AwaitingOutcome(follow);
+        SkillStep::RowViewportScroll(Box::new(RowViewportScrollActionPlan {
+            binding,
+            kind,
+            primitive,
+            note: match kind {
+                RowViewportScrollActionKind::PreparePointer => {
+                    "position the pointer at the exact row viewport center before scrolling".into()
+                }
+                RowViewportScrollActionKind::Wheel => {
+                    "scroll the exact frozen row table viewport once and inspect a newer local census"
+                        .into()
+                }
+            },
+        }))
+    }
+
     /// Press a control: the accessibility action when it declares one, a
     /// click otherwise.
     fn press(&mut self, binding: Binding, object: &UiObject, follow: Follow) -> SkillStep {
@@ -2344,6 +2743,8 @@ impl SkillRun {
             Skill::ScrollTo => unreachable!("scrolling uses its dedicated evidence path"),
             Skill::SelectByLabel => unreachable!("menu selection uses its dedicated evidence path"),
             Skill::SelectRow => unreachable!("row selection uses its dedicated viewport path"),
+            Skill::HandleModal => unreachable!("modal handling uses its dedicated evidence path"),
+            Skill::OwnedFirstSave => unreachable!("first-save uses its dedicated typed runtime"),
             Skill::Revisit => {
                 let Some(home) = env.page.clone() else {
                     return fail(
@@ -2631,6 +3032,226 @@ impl SkillRun {
                 return fail(
                     FailureCode::ContextUnresolved,
                     "row selection entered an invalid skill phase",
+                );
+            }
+        };
+        if let SkillStep::Done(result) = &step {
+            self.phase = Phase::Ended(result.clone());
+        }
+        step
+    }
+
+    fn row_revisit_action(
+        &mut self,
+        proof: interaction_contracts::desktop::row_revisit::RowRevisitNavigationProof,
+        follow: Follow,
+    ) -> SkillStep {
+        let source_sequence = proof.read.source_sequence;
+        let plan = match RowRevisitNavigationActionPlan::new(proof) {
+            Ok(plan) => plan,
+            Err(reason) => return fail(FailureCode::ContextUnresolved, reason),
+        };
+        self.row_input_sequence = Some(source_sequence);
+        self.phase = Phase::AwaitingOutcome(follow);
+        self.actions += 1;
+        SkillStep::RowRevisitNavigation(Box::new(plan))
+    }
+
+    fn advance_list01_row_revisit(&mut self, view: &mut SkillView<'_>) -> SkillStep {
+        let Some(scope) = self.row_revisit_scope.clone() else {
+            return fail(
+                FailureCode::ContextUnresolved,
+                "the frozen LIST-01 row revisit scope is missing",
+            );
+        };
+        let step = match self.phase.clone() {
+            Phase::Ended(result) => return SkillStep::Done(result),
+            Phase::AwaitingOutcome(_) => {
+                return fail(
+                    FailureCode::ContextUnresolved,
+                    "the previous LIST-01 navigation receipt is unresolved",
+                );
+            }
+            Phase::Start => {
+                if !view
+                    .state
+                    .row_revisit_usable(&scope, view.now_ms, view.max_age_ms)
+                {
+                    return fail(
+                        FailureCode::SourceInvalid,
+                        "LIST-01 navigation requires a fresh same-read page-pair census",
+                    );
+                }
+                let Some(env) = view.state.latest() else {
+                    return fail(
+                        FailureCode::SourceInvalid,
+                        "LIST-01 navigation has no current Source read",
+                    );
+                };
+                let Some(binding) = view.bindings.current_row(&self.target) else {
+                    return fail(
+                        FailureCode::ContextUnresolved,
+                        "the selected LIST-01 row has no current binding",
+                    );
+                };
+                if binding.binding_ref != self.binding
+                    || binding.table_scope != scope.target.table_scope
+                    || binding.snapshot_id != env.snapshot.snapshot_id
+                    || binding.source.source_sequence != env.snapshot.source_sequence
+                    || binding.source.selected != Some(true)
+                {
+                    return fail(
+                        FailureCode::ContextUnresolved,
+                        "the current selected row does not match the frozen LIST-01 read",
+                    );
+                }
+                let Some(projection) = env.snapshot.row_revisit.as_ref() else {
+                    return fail(
+                        FailureCode::ContextUnresolved,
+                        "the current Source read has no typed LIST-01 page pair",
+                    );
+                };
+                let proof = match projection.transition_for_current_page(&scope, &env.snapshot) {
+                    Ok(proof) if proof.transition == RowRevisitTransition::HomeToAway => proof,
+                    _ => {
+                        return fail(
+                            FailureCode::ContextUnresolved,
+                            "LIST-01 revisit must begin on its frozen Home page",
+                        );
+                    }
+                };
+                self.row_revisit_action(proof, Follow::Away)
+            }
+            Phase::Judging(Follow::Away, known) => {
+                if known.unknown {
+                    return fail(
+                        FailureCode::EffectUnknown,
+                        "the Away navigation receipt is unknown; it will not be replayed",
+                    );
+                }
+                let after_ms = known.end_ms.saturating_add(1);
+                let Some(env) = view.state.latest_since(after_ms) else {
+                    return SkillStep::AwaitEvidence { after_ms };
+                };
+                if !view
+                    .state
+                    .row_revisit_usable(&scope, view.now_ms, view.max_age_ms)
+                    || env.snapshot.observed_ms <= known.end_ms
+                    || env.snapshot.observed_ms > view.now_ms
+                    || env.snapshot.source_sequence <= self.row_input_sequence.unwrap_or(u64::MAX)
+                {
+                    return SkillStep::AwaitEvidence {
+                        after_ms: after_ms.max(env.snapshot.observed_ms.saturating_add(1)),
+                    };
+                }
+                let Some(projection) = env.snapshot.row_revisit.as_ref() else {
+                    return SkillStep::AwaitEvidence {
+                        after_ms: env.snapshot.observed_ms.saturating_add(1),
+                    };
+                };
+                let proof = match projection.transition_for_current_page(&scope, &env.snapshot) {
+                    Ok(proof) if proof.transition == RowRevisitTransition::AwayToHome => proof,
+                    Ok(_) if projection.current_page == RowRevisitPage::Home => {
+                        return fail(
+                            FailureCode::EffectUnknown,
+                            "the completed Away input was followed by a Home page without a new Away state",
+                        );
+                    }
+                    _ => {
+                        return fail(
+                            FailureCode::EffectUnknown,
+                            "fresh Source does not prove the frozen LIST-01 Away page",
+                        );
+                    }
+                };
+                self.row_revisit_action(proof, Follow::Back)
+            }
+            Phase::Judging(Follow::Back, known) => {
+                if known.unknown {
+                    return fail(
+                        FailureCode::EffectUnknown,
+                        "the Home navigation receipt is unknown; it will not be replayed",
+                    );
+                }
+                let after_ms = known.end_ms.saturating_add(1);
+                let Some(env) = view.state.latest_since(after_ms) else {
+                    return SkillStep::AwaitEvidence { after_ms };
+                };
+                if !view
+                    .state
+                    .row_revisit_usable(&scope, view.now_ms, view.max_age_ms)
+                    || env.snapshot.observed_ms <= known.end_ms
+                    || env.snapshot.observed_ms > view.now_ms
+                    || env.snapshot.source_sequence <= self.row_input_sequence.unwrap_or(u64::MAX)
+                {
+                    return SkillStep::AwaitEvidence {
+                        after_ms: after_ms.max(env.snapshot.observed_ms.saturating_add(1)),
+                    };
+                }
+                let Some(projection) = env.snapshot.row_revisit.as_ref() else {
+                    return SkillStep::AwaitEvidence {
+                        after_ms: env.snapshot.observed_ms.saturating_add(1),
+                    };
+                };
+                if projection.current_page != RowRevisitPage::Home
+                    || projection
+                        .validate_for_scope(&scope, &env.snapshot)
+                        .is_err()
+                {
+                    return fail(
+                        FailureCode::EffectUnknown,
+                        "fresh Source does not prove the selected row returned to LIST-01 Home",
+                    );
+                }
+                if !view.state.row_scope_usable(
+                    &scope.target.table_scope,
+                    view.now_ms,
+                    view.max_age_ms,
+                ) {
+                    return SkillStep::AwaitEvidence {
+                        after_ms: after_ms.max(env.snapshot.observed_ms.saturating_add(1)),
+                    };
+                }
+                let Some(target) = self
+                    .row_target
+                    .clone()
+                    .filter(|target| target.row.as_ref() == Some(&scope.target))
+                else {
+                    return fail(
+                        FailureCode::ContextUnresolved,
+                        "LIST-01 revisit has no exact frozen row target",
+                    );
+                };
+                let rebound =
+                    match view
+                        .bindings
+                        .bind_row(env, &target, view.now_ms, view.max_age_ms)
+                    {
+                        Ok(binding) => binding,
+                        Err(_) => {
+                            return fail(
+                                FailureCode::EffectUnknown,
+                                "fresh Home Source cannot rebind the frozen selected row",
+                            );
+                        }
+                    };
+                if rebound.table_scope != scope.target.table_scope
+                    || rebound.snapshot_id != env.snapshot.snapshot_id
+                    || rebound.source.source_sequence != env.snapshot.source_sequence
+                    || rebound.source.selected != Some(true)
+                {
+                    return fail(
+                        FailureCode::EffectUnknown,
+                        "fresh Home Source does not bind the exact selected LIST-01 row",
+                    );
+                }
+                self.binding = rebound.binding_ref;
+                SkillStep::Done(SkillResult::Succeeded)
+            }
+            Phase::Judging(_, _) => {
+                return fail(
+                    FailureCode::ContextUnresolved,
+                    "LIST-01 revisit entered an invalid skill phase",
                 );
             }
         };
@@ -3289,10 +3910,16 @@ mod tests {
             role_hint: Some("AXRow".into()),
             row: Some(RowTargetSpec {
                 table_scope: RowTableScope {
-                    scroll_path: vec![RowContainerScope {
-                        role: RowContainerRole::AxScrollArea,
-                        label: "Saved views".into(),
-                    }],
+                    scroll_path: vec![
+                        RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: "Preferences content".into(),
+                        },
+                        RowContainerScope {
+                            role: RowContainerRole::AxScrollArea,
+                            label: "Saved views".into(),
+                        },
+                    ],
                     column_headers: vec!["Entry".into()],
                 },
                 conditions: vec![RowColumnConditionSpec {
@@ -3342,6 +3969,7 @@ mod tests {
         root.frame = window_frame;
         root.identity_continuity = ObjectIdentityContinuity::NotificationCovered;
         let root_ref = root.instance_ref.clone();
+        let outer_scroll_ref = ObjectRef::new("row-preferences-scroll").unwrap();
         let scroll_ref = ObjectRef::new("row-scroll").unwrap();
         let table_ref = ObjectRef::new("row-table").unwrap();
         let column_ref = ObjectRef::new("row-column").unwrap();
@@ -3380,9 +4008,17 @@ mod tests {
                 identity_continuity: ObjectIdentityContinuity::NotificationCovered,
             }
         };
+        let mut outer_scroll = object(
+            outer_scroll_ref.as_str(),
+            Some(root_ref.clone()),
+            "AXScrollArea",
+            window_frame,
+            Some("Preferences content"),
+        );
+        outer_scroll.description = Some("Preferences content".into());
         let scroll = object(
             scroll_ref.as_str(),
-            Some(root_ref.clone()),
+            Some(outer_scroll_ref.clone()),
             "AXScrollArea",
             scroll_frame,
             Some("Saved views"),
@@ -3435,7 +4071,7 @@ mod tests {
             None,
         );
         cell.value = Some(UiValue::Text("Quarterly review".into()));
-        snapshot.objects = vec![root, scroll, table, column, header, row, cell];
+        snapshot.objects = vec![root, outer_scroll, scroll, table, column, header, row, cell];
         snapshot.observer_coverage = ObserverCoverage::for_projected_objects(&snapshot.objects);
         snapshot.table_viewports = vec![TableViewport {
             table_instance_ref: table_ref.clone(),
@@ -3479,6 +4115,7 @@ mod tests {
         }];
         let scope = row_target().row.unwrap().table_scope;
         snapshot.table_scope_search = Some(TableScopeSearch {
+            row_popup_edit: None,
             requested_scope: scope.clone(),
             process_id: snapshot.app.pid,
             window_id,
@@ -3486,11 +4123,18 @@ mod tests {
             candidates: vec![TableScopeCandidate {
                 table_instance_ref: table_ref,
                 scroll_container_instance_ref: scroll_ref.clone(),
-                scroll_path: vec![TableScopePathElement {
-                    instance_ref: scroll_ref,
-                    label: "Saved views".into(),
-                    frame: scroll_frame,
-                }],
+                scroll_path: vec![
+                    TableScopePathElement {
+                        instance_ref: outer_scroll_ref,
+                        label: "Preferences content".into(),
+                        frame: window_frame,
+                    },
+                    TableScopePathElement {
+                        instance_ref: scroll_ref,
+                        label: "Saved views".into(),
+                        frame: scroll_frame,
+                    },
+                ],
                 column_headers: scope.column_headers,
             }],
         });

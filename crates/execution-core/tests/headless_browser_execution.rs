@@ -9,9 +9,10 @@ use execution_core::backend::{
 };
 use execution_core::core::{CoreConfig, ExecutionCore};
 use interaction_contracts::desktop::browser::{
-    BrowserCheckboxBinding, BrowserObservedBool, BrowserPageNode, BrowserPageSnapshot,
-    BrowserReadScope, BrowserTargetContext, browser_target_context_hash,
-    derive_browser_checkbox_binding,
+    BrowserCheckboxBinding, BrowserObservedBool, BrowserObservedTextInput, BrowserPageNode,
+    BrowserPageSnapshot, BrowserReadScope, BrowserTargetBinding, BrowserTargetContext,
+    BrowserTextInputKind, browser_target_context_hash, derive_browser_checkbox_binding,
+    derive_browser_text_input_binding,
 };
 use interaction_contracts::desktop::browser_execution::{
     BrowserAction, BrowserActionIntent, BrowserExecutionObservation,
@@ -68,7 +69,7 @@ impl InputBackend for BrowserBackend {
             "the backend receives the same evidence that entered the core"
         );
         self.requests
-            .push((context.intent.intent_id.clone(), *action));
+            .push((context.intent.intent_id.clone(), action.clone()));
         match self.outcome {
             SubmitOutcome::Pending {
                 sequence,
@@ -162,6 +163,7 @@ fn page_snapshot(
                 name: Some("Owned Headless Source Fixture".into()),
                 disabled: BrowserObservedBool::Unknown,
                 checked: BrowserObservedBool::Unknown,
+                text_input: None,
             },
             BrowserPageNode {
                 ax_node_id: "checkbox-ax".into(),
@@ -173,6 +175,7 @@ fn page_snapshot(
                 name: Some("Background option".into()),
                 disabled,
                 checked,
+                text_input: None,
             },
         ],
     }
@@ -202,7 +205,69 @@ fn evidence(
             scope.context.session_epoch
         ))
         .unwrap(),
-        binding: Box::new(binding),
+        binding: Box::new(BrowserTargetBinding::Checkbox(binding)),
+        valid_until_ms,
+        freshness: SourceFreshness::Verified,
+        dependencies: BTreeMap::from([
+            ("authorization".into(), 1),
+            ("binding".into(), 1),
+            ("browser_scope".into(), 1),
+            ("document".into(), 1),
+        ]),
+    };
+    observation.validate()?;
+    Ok(observation)
+}
+
+fn text_input_evidence(
+    scope: &BrowserReadScope,
+    sequence: u64,
+    observed_ms: u64,
+    value: &str,
+    valid_until_ms: u64,
+) -> Result<BrowserExecutionObservation, String> {
+    let mut snapshot = page_snapshot(
+        scope,
+        sequence,
+        observed_ms,
+        BrowserObservedBool::False,
+        BrowserObservedBool::False,
+    );
+    snapshot.nodes[0]
+        .child_ax_node_ids
+        .push("text-input-ax".into());
+    snapshot.nodes.push(BrowserPageNode {
+        ax_node_id: "text-input-ax".into(),
+        backend_dom_node_id: Some(23),
+        parent_ax_node_id: Some("root-ax".into()),
+        child_ax_node_ids: Vec::new(),
+        ignored: false,
+        role: Some("textbox".into()),
+        name: Some("Text entry".into()),
+        disabled: BrowserObservedBool::False,
+        checked: BrowserObservedBool::Unknown,
+        text_input: Some(BrowserObservedTextInput {
+            kind: BrowserTextInputKind::InputText,
+            value: value.into(),
+            read_only: false,
+        }),
+    });
+    snapshot.validate()?;
+    let binding = derive_browser_text_input_binding(&snapshot, "Text entry")?;
+    let observation = BrowserExecutionObservation {
+        observation_id: snapshot.snapshot_id,
+        surface: SurfaceRef {
+            id: scope.context.page_target_id.clone(),
+            epoch: scope.context.session_epoch,
+        },
+        scope: Box::new(scope.clone()),
+        environment_revision: sequence,
+        binding_ref: BindingRef::new(format!(
+            "browser-text-binding-{}-{sequence}",
+            scope.context.session_epoch
+        ))
+        .unwrap(),
+        binding: Box::new(BrowserTargetBinding::TextInput(binding)),
         valid_until_ms,
         freshness: SourceFreshness::Verified,
         dependencies: BTreeMap::from([
@@ -271,9 +336,33 @@ fn browser_intent(
         session_epoch: core.session_epoch(),
         permit,
         evidence: Box::new(observation.clone()),
-        latest_start_ms: observation.binding.read_finished_ms + 10,
+        latest_start_ms: observation.binding.read_finished_ms() + 10,
         duration_ms: 100,
         action: BrowserAction::SetCheckbox { checked: true },
+    }
+}
+
+fn browser_text_intent(
+    core: &Core,
+    observation: &BrowserExecutionObservation,
+    permit: PermitRef,
+    id: &str,
+    value: &str,
+) -> BrowserActionIntent {
+    BrowserActionIntent {
+        intent_id: id.into(),
+        attempt_id: format!("attempt-{id}"),
+        task_id: "root-browser".into(),
+        task_revision: 1,
+        root_epoch: 1,
+        session_epoch: core.session_epoch(),
+        permit,
+        evidence: Box::new(observation.clone()),
+        latest_start_ms: observation.binding.read_finished_ms() + 10,
+        duration_ms: 100,
+        action: BrowserAction::SetText {
+            value: value.into(),
+        },
     }
 }
 
@@ -368,6 +457,78 @@ fn browser_checkbox_uses_the_shared_permit_queue_and_browser_receipt_variant() {
         core.backend().requests.len(),
         1,
         "duplicate intent IDs are never replayed"
+    );
+}
+
+#[test]
+fn browser_text_input_uses_one_typed_operation_and_duplicate_ids_are_never_replayed() {
+    let (mut core, scope) = new_core(7, true, BrowserBackend::default());
+    let observation = text_input_evidence(&scope, 1, 100, "", 1_000).unwrap();
+    core.observe(observation.clone()).unwrap();
+    let permit = grant(&mut core, &observation);
+    let intent = browser_text_intent(&core, &observation, permit, "browser-text-one", "Hello");
+
+    assert_eq!(
+        submit(&mut core, intent.clone()).status,
+        ReceiptStatus::Accepted
+    );
+    let completed = core.dispatch_next().unwrap();
+    assert_eq!(completed.status, ReceiptStatus::Completed);
+    assert!(matches!(
+        completed.submitted.as_slice(),
+        [interaction_contracts::desktop::device::SubmittedAction::Browser {
+            action: BrowserAction::SetText { value },
+            ..
+        }] if value == "Hello"
+    ));
+    assert_eq!(
+        core.backend().requests,
+        vec![(
+            "browser-text-one".into(),
+            BrowserAction::SetText {
+                value: "Hello".into(),
+            },
+        )]
+    );
+    assert_eq!(core.backend().native_calls, 0);
+
+    assert_eq!(submit(&mut core, intent).status, ReceiptStatus::Completed);
+    assert_eq!(
+        core.backend().requests.len(),
+        1,
+        "a committed text operation is not replayed for the same intent ID"
+    );
+}
+
+#[test]
+fn browser_text_unknown_submission_is_terminal_and_never_replayed() {
+    let backend = BrowserBackend {
+        outcome: SubmitOutcome::Unknown,
+        ..BrowserBackend::default()
+    };
+    let (mut core, scope) = new_core(7, true, backend);
+    let observation = text_input_evidence(&scope, 1, 100, "", 1_000).unwrap();
+    core.observe(observation.clone()).unwrap();
+    let permit = grant(&mut core, &observation);
+    let intent = browser_text_intent(&core, &observation, permit, "browser-text-unknown", "Hello");
+
+    assert_eq!(
+        submit(&mut core, intent.clone()).status,
+        ReceiptStatus::Accepted
+    );
+    let unknown = core.dispatch_next().unwrap();
+    assert_eq!(unknown.status, ReceiptStatus::Unknown);
+    assert!(
+        core.is_isolated(),
+        "an unknown submission quarantines the execution channel until explicit recovery"
+    );
+    assert_eq!(core.backend().requests.len(), 1);
+
+    assert_eq!(submit(&mut core, intent).status, ReceiptStatus::Unknown);
+    assert_eq!(
+        core.backend().requests.len(),
+        1,
+        "an unknown text write remains terminal under the same durable intent"
     );
 }
 
@@ -598,7 +759,7 @@ fn browser_read_must_finish_before_observation_and_exact_boundary_is_accepted() 
         1_000,
     )
     .unwrap();
-    assert_eq!(boundary.now_ms(), finished.binding.read_finished_ms);
+    assert_eq!(boundary.now_ms(), finished.binding.read_finished_ms());
     assert!(boundary.observe(finished).is_ok());
 }
 

@@ -1,5 +1,19 @@
 # 首个 MVP 交付跟踪
 
+2026-10-24 TextEdit 首次保存专用回执审计、普通 Main 业务驱动和独立 evaluator 已在本地接通，支持 01–10 的保存、注册转换、关闭重开与结算证据关联。组合回归使用真实 Engine/Core 持久数据库和实际测试文件，Main 确认、Stop 和原生输入仍为模拟；真实桌面测试按用户要求暂缓。详见[本地批次](validation/textedit-first-save-audit-local.md)。11–20 的覆盖确认与真实 100 fixture +20 TextEdit、原 §26/§28 门仍待完成，不计正式原生业务成功或完整 MVP。
+
+2026-10-24 修复当前 Host schema 13 的结果读取：业务证据导出器与普通控件工作流结果读取器同步当前迁移，继续拒绝旧/未知版本及混合专用权限；私有文档、路径和重开载荷不导出。92 项本地回归、Main 类型检查和 Electron 生产构建通过。详见[当前 Host 结果读取](validation/host-current-schema-local.md)。桌面测试仍按用户要求暂缓；专用 TextEdit 业务驱动与多回执独立审计未接齐，原 100 fixture +20 TextEdit 和完整 MVP 未完成。
+
+2026-10-21 TextEdit 保存后关闭重开已接通普通任务本地链路：保留原 Root，经 Main 文件身份与内容核验、关闭重开、轮换只读会话，在匹配 Source refresh ACK 后用新注册、新进程、新命名空间的新读验证，写入持久结果并完成 Root。证据与检查见[关闭重开产品批次](validation/textedit-close-reopen-product-local.md)。桌面测试按用户要求稍后进行，零真实模型调用、零桌面业务输入，正式原生业务成功仍为 0；原 100 fixture +20 TextEdit 与完整 MVP 均未完成。以下记录保留其历史范围。
+
+2026-10-21 TextEdit 首次保存普通任务链路已在本地接通：冻结任务入口、Goal 确认、Attempt admission、五阶段 Source/Core/Device 专用派发、Main 文件检查及注册转换、新只读会话读回后结算首次保存 Attempt。6 项普通链路回归与 177 项桌面侧相关回归通过；完整冻结 Root 仍需关闭重开，不能提前完成。实际 TextEdit 与跨进程面板布局留待桌面测试，当前 reader 仅支持严格闭合的英文同进程 sheet。证据与最终整合检查见[产品本地批次](validation/textedit-first-save-product-local.md)。零真实模型调用、零桌面业务输入，正式原生业务成功仍为 0；原 100 fixture +20 TextEdit 与完整 MVP 均未完成。以下记录保留其历史范围。
+
+2026-10-20 当前实现：行选择回执通道、MODAL 普通 Main 入口和 TextEdit 未命名文档只读观察链路已接齐；Source 120 项、Device 113 项、Core 163 项、Host 95 项和原生 Source 325 项离线检查通过。LIST-01 的专用局部观察入口及两项 Engine 生命周期回归已通过，覆盖单次 Attempt 往返、新 Home 行绑定及 Unknown 不重放；整合后 Engine 全量 590 项与四个受影响包的 all-target 严格 Clippy 通过，独立复核未发现可操作的权限绕过。真实桌面往返尚未验收。TextEdit 的首次 Save As、保存后注册转换、覆盖确认与关闭重开仍未完成。视觉历史纯模块已有 83 项通过（16 契约＋67 Engine），Host／真实图像附件尚未接齐。原生诊断 08 因键鼠事件触发人工接管，未开始任务；用户随后选择“先继续本地实现，稍后测试”，当前仅暂停桌面测试。正式业务成功仍为 0，MVP 未完成。证据、已保留失败和后续边界见[当前本地批次](validation/native-row-revisit-20261020.md)。下方设计增补与旧批次记录保留其各自历史范围。
+
+2026-10-20 视觉历史设计增补：用户选择“任务内工作记忆＋跨任务经验，分阶段落地”，保存授权任务窗口关键帧和 ROI，云端按需使用任务配置允许的 ROI；完整窗口出站单独授权。主设计已补充 [模型补取](design/complete-design.md#128-视觉上下文与有界历史补取设计待实现)、[视觉历史契约](design/complete-design.md#167-视觉工作记忆与经验记忆的边界设计待实现)、[专项验收](design/complete-design.md#2611-视觉历史消融与启用门禁设计待实现)和[实施批次](design/complete-design.md#2827-视觉历史与经验记忆增补2026-10-20文档设计)。本次仅修改文档：窗口关键帧库、真正图像回看、稳定跨会话 catalog、Teacher/S2 多模态补取和删除传播均待实现，尚无准确率提升证据。原 100 fixture＋20 TextEdit、知识冷启动、错误完成为 0、Stop 与发行门保持；跨任务经验的 warm-memory 结果单列。现有产品实现状态仍以下面的 2026-10-17 交接为准。
+
+2026-10-17 最新：用户批准按 OpenAI 远程路线验收，使用 `openai-chatgpt` / `gpt-6-luna`，记录未报告的远程版本与调用证据；本地模型晋级另作后续。原 100 fixture + 20 TextEdit 及质量、安全、恢复和发行门不变。已保存账号真实重连与干净退出通过；固定浏览器文本档案的两个根任务通过真实进程验收，一次实际输入；没有原生业务成功或完整 MVP 通过的结论。LIST-01/02 的精确范围、本地工作流/持久队列与 Tasks UI 已接齐；LIST-03 的局部表格滚动、MODAL、TextEdit 和完整现场验收继续实现。当前证据与失败边界见[最新实现记录](implementation/task-platform.md#2026-10-17-openai-acceptance-baseline-and-atomic-completion)及[当前交接](development-workflow.md)。下方旧暂停/重连状态均为历史。
+
 2026-10-10 接入多提供商配置、SDK 模型目录和任务区选模，并直接复用 LingXi Electron Settings 的列表/详情布局和凭据事务逻辑。设置只展示目录，模型在 Tasks 选择；Main 复验具体连接身份与授权。29个直接认证 SDK profile 可配置，支持目录的供应商通过 SDK 刷新；真实供应商与账号验收尚待用户登录。Rust/Host 受影响检查、严格 Clippy、生成、原生构建和 TS workspace 549通过/1跳过；最后设置界面有单独定向检查与可见验证。见 [本批 checkpoint](../artifacts/multi-provider-task-model-20261010/checkpoint.json) 和 [当前交接](development-workflow.md)。完整 MVP 未完成，100+20及原设计验收门保持。
 
 

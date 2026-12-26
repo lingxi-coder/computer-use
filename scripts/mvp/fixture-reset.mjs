@@ -3,6 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { isAbsolute } from 'node:path';
 import { fixtureTaskIds, textEditTaskIds } from './business-results.mjs';
 import { assignTaskVariants, canonicalSha256, projectTaskRequestForModel, sha256 } from './task-profiles.mjs';
+import { canonicalModelDescriptorSha256, modelRevisionUnpinned, validateModelDescriptor } from './model-descriptor.mjs';
 
 export const FIXTURE_APPLICATION = Object.freeze({
   name: 'Interaction Fixture', bundle_id: 'com.lingxi.computer-user.mvp-fixture', version: '1.0.0',
@@ -67,8 +68,10 @@ export function projectFixtureReset({ requestBytes, freezeBytes, taskId, seed })
   assert.ok(Buffer.isBuffer(freezeBytes) && freezeBytes.length > 0 && freezeBytes.length <= MAX_EXPORT_BYTES, 'freeze export exceeds bound');
   assert.ok(fixtureTaskIds.includes(taskId) && Number.isInteger(seed) && seed >= 1 && seed <= 5, 'fixture identity is outside the frozen denominator');
   const freeze = JSON.parse(freezeBytes.toString('utf8'));
-  exact(freeze, ['format_version', 'task_profile_version', 'plan_only', 'execution_started', 'business_results',
-    'environment', 'environment_sha256', 'denominators', 'export_hashes', 'freeze_content_sha256'], 'freeze');
+  const freezeKeys = ['format_version', 'task_profile_version', 'plan_only', 'execution_started', 'business_results',
+    'environment', 'environment_sha256', 'denominators', 'export_hashes', 'freeze_content_sha256'];
+  const hasRevisionFlag = Object.hasOwn(freeze, 'model_revision_unpinned');
+  exact(freeze, hasRevisionFlag ? [...freezeKeys, 'model_revision_unpinned'] : freezeKeys, 'freeze');
   assert.equal(freeze.format_version, 1);
   assert.equal(freeze.task_profile_version, 1);
   assert.equal(freeze.plan_only, true);
@@ -82,6 +85,14 @@ export function projectFixtureReset({ requestBytes, freezeBytes, taskId, seed })
   assert.deepEqual(freeze.environment.app, FIXTURE_APPLICATION, 'freeze targets a different fixture application');
   assert.equal(freeze.environment.textedit_app.bundle_id, 'com.apple.TextEdit');
   assert.equal(freeze.environment.knowledge.task_workflows_included, false);
+  const model = validateModelDescriptor(freeze.environment.model);
+  const revisionUnpinned = modelRevisionUnpinned(model);
+  if (hasRevisionFlag) assert.equal(freeze.model_revision_unpinned, revisionUnpinned, 'model revision flag differs from its descriptor');
+  else assert.equal(revisionUnpinned, null, 'remote model freeze must record whether its revision is unpinned');
+  if (model.descriptor_version === 2) {
+    assert.equal(freeze.environment.artifact_hashes.model, canonicalModelDescriptorSha256(model),
+      'frozen remote model descriptor hash differs from its artifact hash');
+  }
   assert.equal(sha256(requestBytes), freeze.export_hashes.online_requests_sha256, 'request export hash mismatch');
   const requests = JSON.parse(requestBytes.toString('utf8'));
   exact(requests, ['format_version', 'task_profile_version', 'records'], 'request export');
@@ -105,10 +116,31 @@ export function projectFixtureReset({ requestBytes, freezeBytes, taskId, seed })
     if (record.suite === 'fixture') {
       assert.deepEqual(initial.application, FIXTURE_APPLICATION, 'reset targets a different fixture application');
       assert.deepEqual(initial.variant, assignTaskVariants(fixtureTaskIds.indexOf(record.task_id), record.seed), 'reset variant differs from the frozen assignment');
-      exact(modelGoal.allowed_scope, ['application', 'targets', 'no_unrelated_controls'], 'fixture scope');
-      assert.equal(modelGoal.allowed_scope.application, FIXTURE_APPLICATION.name);
-      assert.equal(modelGoal.allowed_scope.no_unrelated_controls, true);
-      assert.ok(Array.isArray(modelGoal.allowed_scope.targets) && modelGoal.allowed_scope.targets.length === 1, 'fixture requires one bounded target scope');
+      if (record.task_id === 'LIST-01' || record.task_id === 'LIST-02' || record.task_id === 'LIST-03') {
+        exact(modelGoal, ['objective', 'allowed_row_scope'], 'fixture row model goal');
+        exact(modelGoal.allowed_row_scope, ['application', 'target', 'no_unrelated_rows'], 'fixture row scope');
+        assert.equal(modelGoal.allowed_row_scope.application, FIXTURE_APPLICATION.name);
+        assert.equal(modelGoal.allowed_row_scope.no_unrelated_rows, true);
+        exact(modelGoal.allowed_row_scope.target, ['conditions', 'table_scope'], 'fixture row target');
+      } else if (record.task_id === 'LIST-04') {
+        exact(modelGoal, ['objective', 'allowed_row_edit_scope'], 'fixture row-edit model goal');
+        exact(modelGoal.allowed_row_edit_scope, ['application', 'target', 'editor', 'desired', 'no_unrelated_rows', 'no_unrelated_controls'],
+          'fixture row-edit scope');
+        assert.equal(modelGoal.allowed_row_edit_scope.application, FIXTURE_APPLICATION.name);
+        assert.equal(modelGoal.allowed_row_edit_scope.no_unrelated_rows, true);
+        assert.equal(modelGoal.allowed_row_edit_scope.no_unrelated_controls, true);
+        exact(modelGoal.allowed_row_edit_scope.target, ['conditions', 'table_scope'], 'fixture row-edit target');
+      } else if (record.task_id.startsWith('MODAL-')) {
+        exact(modelGoal, ['objective', 'allowed_modal_scope'], 'fixture modal model goal');
+        assert.equal(modelGoal.allowed_modal_scope.application, FIXTURE_APPLICATION.name);
+        assert.equal(modelGoal.allowed_modal_scope.no_unrelated_controls, true);
+      } else {
+        exact(modelGoal, ['objective', 'allowed_scope'], 'fixture model goal');
+        exact(modelGoal.allowed_scope, ['application', 'targets', 'no_unrelated_controls'], 'fixture scope');
+        assert.equal(modelGoal.allowed_scope.application, FIXTURE_APPLICATION.name);
+        assert.equal(modelGoal.allowed_scope.no_unrelated_controls, true);
+        assert.ok(Array.isArray(modelGoal.allowed_scope.targets) && modelGoal.allowed_scope.targets.length === 1, 'fixture requires one bounded target scope');
+      }
       if (record.task_id === taskId && record.seed === seed) selected = { record, modelGoal };
     } else assert.deepEqual(initial.application, freeze.environment.textedit_app, 'TextEdit reset application mismatch');
   }

@@ -183,8 +183,9 @@ fn observation_shell(
         teacher_observation_terminal: false,
         computer: None,
         pending_supervisor_decisions: Default::default(),
-        queue: VecDeque::new(),
+        queue: ShellQueue::default(),
         owned_revisit: None,
+        first_save: None,
         suppress_model_results: Default::default(),
         owned_diagnostic_last: None,
         owned_diagnostic_count: 0,
@@ -405,7 +406,7 @@ fn stopping_a_pending_teacher_turn_records_only_its_cancel_terminal() {
 
     shell
         .queue
-        .push_back(Input::Operator(OperatorCommand::StopTask {
+        .push_back(Input::operator(OperatorCommand::StopTask {
             root_task_id: Some(request.root_task_id.clone()),
         }));
     shell.drain();

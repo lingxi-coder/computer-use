@@ -86,7 +86,12 @@ fn menu_snapshot() -> StructureSnapshot {
         clock_domain: "native/1/monotonic".into(),
         identity_boundary: None,
         frame_ref: None,
+        modal_context: None,
+        modal_completion_context: None,
+        modal_parent_activation_context: None,
+        row_revisit: None,
         owned_document_evidence: None,
+        owned_untitled_document_evidence: None,
         source_sequence: 2,
         observed_ms: 100,
         app: AppIdentity {
@@ -206,6 +211,8 @@ fn proof(item: bool) -> BindingProof {
             }
         }),
         focus_scope: None,
+        row_popup_scope: None,
+        modal_scope: None,
     }
 }
 

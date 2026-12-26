@@ -1,3 +1,21 @@
+import type { ProductTaskQueueSnapshot, TaskCenterSnapshot, TaskHistoryPageRequest, TaskHistoryPage, TaskRecord } from './taskCenter.js';
+import type {
+  WorkflowDraftRecord,
+  WorkflowDraftValidation,
+  WorkflowExecutionSnapshot,
+  WorkflowJsonValue,
+  WorkflowParameterValues,
+  WorkflowPublishedVersionSummary,
+  WorkflowRunSnapshot,
+} from './workflows.js';
+import type {
+  ScheduleCreateRequest,
+  ScheduleDefinition,
+  ScheduleOccurrence,
+  SchedulePreviewRequest,
+  ScheduleSnapshot,
+  ScheduleTriggerHistoryEntry,
+} from './scheduling.js';
 import type { AllowedControlScope, RunMode, UiProjection } from './generated/envelope.js';
 
 /**
@@ -155,8 +173,43 @@ export interface ScopedTaskRequest {
  * checks against the published schema before doing anything.
  */
 export interface DesktopApi {
+  taskHistory(): Promise<TaskCenterSnapshot>;
+  taskHistoryPage(request: TaskHistoryPageRequest): Promise<TaskHistoryPage>;
+  taskDetail(id: string): Promise<TaskRecord | null>;
+  renameTask(id: string, title: string): Promise<void>;
+  archiveTask(id: string, archived: boolean): Promise<void>;
+  deleteTask(id: string): Promise<void>;
+  onTaskHistory(listener: (snapshot: TaskCenterSnapshot) => void): () => void;
+  taskQueue(): Promise<ProductTaskQueueSnapshot>;
+  enqueueTask(text: string, taskId?: string): Promise<void>;
+  resumeTaskQueue(): Promise<void>;
+  pauseTaskQueue(): Promise<void>;
+  cancelQueuedTask(taskId: string, runId: string): Promise<void>;
+  onTaskQueue(listener: (snapshot: ProductTaskQueueSnapshot) => void): () => void;
+  workflowDrafts(): Promise<readonly WorkflowDraftRecord[]>;
+  createWorkflowDraft(definition: WorkflowJsonValue): Promise<WorkflowDraftRecord>;
+  saveWorkflowDraft(id: string, expectedRevision: number, definition: WorkflowJsonValue): Promise<WorkflowDraftRecord>;
+  deleteWorkflowDraft(id: string, expectedRevision: number): Promise<void>;
+  validateWorkflowDraft(definition: WorkflowJsonValue): Promise<WorkflowDraftValidation>;
+  onWorkflowDrafts(listener: (drafts: readonly WorkflowDraftRecord[]) => void): () => void;
+  workflowExecutionSnapshot(): Promise<WorkflowExecutionSnapshot>;
+  onWorkflowExecution(listener: (snapshot: WorkflowExecutionSnapshot) => void): () => void;
+  workflowVersions(id: string): Promise<readonly WorkflowPublishedVersionSummary[]>;
+  trialWorkflow(id: string, expectedRevision: number, parameters: WorkflowParameterValues): Promise<WorkflowRunSnapshot>;
+  publishWorkflow(id: string, expectedRevision: number, parameters: WorkflowParameterValues): Promise<WorkflowPublishedVersionSummary>;
+  executeWorkflow(id: string, version: number, parameters: WorkflowParameterValues): Promise<WorkflowRunSnapshot>;
+  stopWorkflow(id: string): Promise<void>;
+  scheduleSnapshot(): Promise<ScheduleSnapshot>;
+  createSchedule(request: ScheduleCreateRequest): Promise<ScheduleDefinition>;
+  previewSchedule(request: SchedulePreviewRequest): Promise<readonly ScheduleOccurrence[]>;
+  setScheduleActive(id: string, active: boolean): Promise<ScheduleDefinition>;
+  scheduleHistory(scheduleId?: string, limit?: number): Promise<readonly ScheduleTriggerHistoryEntry[]>;
+  /** Explicitly resumes schedule dispatch after Main latched a user Stop. */
+  resumeScheduleDispatch(): Promise<void>;
+  onSchedules(listener: (snapshot: ScheduleSnapshot) => void): () => void;
   /** Starts the one Main-configured local fixture browser profile. */
   selectBrowserPageProfile(): Promise<void>;
+  selectBrowserTextPageProfile(): Promise<void>;
   createTask(text: string): Promise<void>;
   /** Creates a user-authored one-control task when no frozen catalog is configured. */
   createScopedTask(request: ScopedTaskRequest): Promise<void>;

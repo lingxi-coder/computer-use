@@ -18,6 +18,7 @@ import {
   type HeadlessDiagnosticStage,
   type CdpAXTree,
   type HeadlessCheckboxState,
+  type HeadlessTextInputState,
   type HeadlessBrowserProvenance,
   type HeadlessDocumentIdentity,
   type HeadlessObservation,
@@ -51,6 +52,18 @@ function isRecord(value: unknown): value is JsonRecord {
 
 function requiredString(value: unknown, maxBytes = 4_096): value is string {
   return typeof value === 'string' && value.length > 0 && Buffer.byteLength(value, 'utf8') <= maxBytes;
+}
+
+function hasUnpairedSurrogate(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) return true;
+  }
+  return false;
 }
 
 function requireRecord(value: unknown): JsonRecord {
@@ -318,6 +331,28 @@ export interface OwnedBrowserCheckboxAction {
   readonly isSourceActive: () => boolean;
 }
 
+export interface OwnedBrowserTextInputAction {
+  readonly expectedDocument: HeadlessDocumentIdentity;
+  readonly backendDOMNodeId: number;
+  readonly expectedValue: string;
+  readonly desiredValue: string;
+  readonly expectedSourceSequence: number;
+  readonly inputDeadlineMonotonicMs: number;
+  readonly isSourceActive: () => boolean;
+}
+
+export interface OwnedBrowserTextInputSnapshotState {
+  readonly backendDOMNodeId: number;
+  readonly kind: 'input_text' | 'textarea' | null;
+  readonly nativeTextInput: boolean;
+  readonly value: string | null;
+  readonly valueEvidencePresent: boolean;
+  readonly disabled: boolean;
+  readonly readOnly: boolean;
+  readonly blocked: boolean;
+  readonly frameUrl: string;
+}
+
 export interface OwnedBrowserCheckboxSnapshotState {
   readonly backendDOMNodeId: number;
   readonly nodeName: string;
@@ -342,6 +377,8 @@ interface ActionSnapshotDocument {
   readonly nodes: readonly ActionSnapshotNode[];
   readonly children: readonly (readonly number[])[];
   readonly checked: ReadonlyMap<number, boolean>;
+  /** DOMSnapshot values keyed by backend node ID; absence is not interpreted as empty. */
+  readonly textValues: ReadonlyMap<number, string>;
   readonly layout: ReadonlyMap<number, { readonly bounds: readonly number[]; readonly styles: readonly string[] }>;
   readonly frameUrl: string;
 }
@@ -363,18 +400,43 @@ function indexedAttributeValue(value: unknown, strings: readonly string[]): stri
   return value === -1 ? '' : indexedString(value, strings);
 }
 
+function rareStringValues(value: unknown, strings: readonly string[], nodeCount: number): ReadonlyMap<number, string> {
+  if (value === undefined) return new Map();
+  const rare = requireRecord(value);
+  if (!exactRecordKeys(rare, ['index', 'value']) || !Array.isArray(rare.index) || !Array.isArray(rare.value)
+    || rare.index.length !== rare.value.length || rare.index.length > nodeCount) {
+    throw new HeadlessBrowserError('protocol_error');
+  }
+  const values = new Map<number, string>();
+  for (let offset = 0; offset < rare.index.length; offset += 1) {
+    const index = rare.index[offset];
+    if (!Number.isInteger(index) || Number(index) < 0 || Number(index) >= nodeCount || values.has(Number(index))) {
+      throw new HeadlessBrowserError('protocol_error');
+    }
+    values.set(Number(index), indexedAttributeValue(rare.value[offset], strings));
+  }
+  return values;
+}
+
 function diagnosedActionSnapshotPart<T>(
   reason: HeadlessDiagnosticReason,
   operation: () => T,
+  stage: 'checkbox_action_snapshot' | 'text_input_action_snapshot' = 'checkbox_action_snapshot',
 ): T {
   try { return operation(); }
   catch (error) {
-    throw toHeadlessError(error).withDiagnostic({ stage: 'checkbox_action_snapshot', reason });
+    throw toHeadlessError(error).withDiagnostic({ stage, reason });
   }
 }
 
-function actionSnapshotDocument(value: unknown, expectedUrl: string): ActionSnapshotDocument {
-  const { strings, documents } = diagnosedActionSnapshotPart('top_level', () => {
+function actionSnapshotDocument(
+  value: unknown,
+  expectedUrl: string,
+  stage: 'checkbox_action_snapshot' | 'text_input_action_snapshot' = 'checkbox_action_snapshot',
+): ActionSnapshotDocument {
+  const part = <T>(reason: HeadlessDiagnosticReason, operation: () => T): T =>
+    diagnosedActionSnapshotPart(reason, operation, stage);
+  const { strings, documents } = part('top_level', () => {
     const snapshot = requireRecord(value);
     if (!exactRecordKeys(snapshot, ['documents', 'strings']) || !Array.isArray(snapshot.strings)
       || snapshot.strings.length > 65_536 || !snapshot.strings.every((item) => typeof item === 'string')
@@ -389,14 +451,14 @@ function actionSnapshotDocument(value: unknown, expectedUrl: string): ActionSnap
     }
     return { strings, documents: snapshot.documents as unknown[] };
   });
-  const document = diagnosedActionSnapshotPart('top_level', () => requireRecord(documents[0]));
-  diagnosedActionSnapshotPart('document_url_index', () => {
+  const document = part('top_level', () => requireRecord(documents[0]));
+  part('document_url_index', () => {
     const documentUrl = indexedString(document.documentURL, strings);
     if (documentUrl !== expectedUrl) throw new HeadlessBrowserError('document_changed');
   });
-  const nodeTree = diagnosedActionSnapshotPart('node_tables', () => requireRecord(document.nodes));
+  const nodeTree = part('node_tables', () => requireRecord(document.nodes));
   const { backendIds, nodeTypes, nodeNames, parentIndices, attributes } =
-    diagnosedActionSnapshotPart('node_tables', () => {
+    part('node_tables', () => {
       const backendIds = nodeTree.backendNodeId;
       const nodeTypes = nodeTree.nodeType;
       const nodeNames = nodeTree.nodeName;
@@ -412,7 +474,7 @@ function actionSnapshotDocument(value: unknown, expectedUrl: string): ActionSnap
       return { backendIds, nodeTypes, nodeNames, parentIndices, attributes };
     });
 
-  diagnosedActionSnapshotPart('shadow_data', () => {
+  part('shadow_data', () => {
     if (!Object.hasOwn(nodeTree, 'shadowRootType')) return;
     const roots = requireRecord(nodeTree.shadowRootType);
     if (!exactRecordKeys(roots, ['index', 'value']) || !Array.isArray(roots.index) || !Array.isArray(roots.value)
@@ -425,7 +487,7 @@ function actionSnapshotDocument(value: unknown, expectedUrl: string): ActionSnap
   const backendToIndex = new Map<number, number>();
   const children: number[][] = Array.from({ length: backendIds.length }, () => []);
   let roots = 0;
-  diagnosedActionSnapshotPart('node_row', () => {
+  part('node_row', () => {
     for (let index = 0; index < backendIds.length; index += 1) {
       const backendDOMNodeId = backendIds[index];
       const nodeType = nodeTypes[index];
@@ -440,7 +502,7 @@ function actionSnapshotDocument(value: unknown, expectedUrl: string): ActionSnap
       }
       if (parent === -1) roots += 1;
       else children[Number(parent)]!.push(index);
-      const parsedAttributes = diagnosedActionSnapshotPart('attributes', () => {
+      const parsedAttributes = part('attributes', () => {
         const rawAttributes = attributes[index];
         if (!Array.isArray(rawAttributes) || rawAttributes.length % 2 !== 0 || rawAttributes.length > 512) {
           throw new HeadlessBrowserError('protocol_error');
@@ -468,7 +530,7 @@ function actionSnapshotDocument(value: unknown, expectedUrl: string): ActionSnap
       backendToIndex.set(node.backendDOMNodeId, index);
     }
   });
-  diagnosedActionSnapshotPart('root_graph', () => {
+  part('root_graph', () => {
     if (roots !== 1 || nodes[0]?.nodeType !== 9) throw new HeadlessBrowserError('protocol_error');
     for (let index = 0; index < nodes.length; index += 1) {
       let current = index;
@@ -480,8 +542,28 @@ function actionSnapshotDocument(value: unknown, expectedUrl: string): ActionSnap
     }
   });
 
+  const textValues = new Map<number, string>();
+  part('node_tables', () => {
+    const inputValues = rareStringValues(nodeTree.inputValue, strings, nodes.length);
+    const textareaValues = rareStringValues(nodeTree.textValue, strings, nodes.length);
+    for (const [index, text] of inputValues) {
+      const node = nodes[index]!;
+      if (node.nodeType !== 1 || node.nodeName !== 'INPUT') throw new HeadlessBrowserError('protocol_error');
+      if (node.attributes.get('type')?.trim().toLowerCase() === 'text') {
+        textValues.set(node.backendDOMNodeId, text);
+      }
+    }
+    for (const [index, text] of textareaValues) {
+      const node = nodes[index]!;
+      if (node.nodeType !== 1 || node.nodeName !== 'TEXTAREA' || textValues.has(node.backendDOMNodeId)) {
+        throw new HeadlessBrowserError('protocol_error');
+      }
+      textValues.set(node.backendDOMNodeId, text);
+    }
+  });
+
   const checked = new Map<number, boolean>();
-  diagnosedActionSnapshotPart('checked_data', () => {
+  part('checked_data', () => {
     if (!Object.hasOwn(nodeTree, 'inputChecked')) return;
     const rare = requireRecord(nodeTree.inputChecked);
     // DOMSnapshot.RareBooleanData represents true values by index membership;
@@ -511,7 +593,7 @@ function actionSnapshotDocument(value: unknown, expectedUrl: string): ActionSnap
   });
 
   const layout = new Map<number, { bounds: readonly number[]; styles: readonly string[] }>();
-  const layoutTables = diagnosedActionSnapshotPart('layout_tables', () => {
+  const layoutTables = part('layout_tables', () => {
     if (document.layout === undefined) return null;
     const layoutTree = requireRecord(document.layout);
     if (!Array.isArray(layoutTree.nodeIndex) || !Array.isArray(layoutTree.bounds)
@@ -529,7 +611,7 @@ function actionSnapshotDocument(value: unknown, expectedUrl: string): ActionSnap
     };
   });
   if (layoutTables !== null) {
-    diagnosedActionSnapshotPart('layout_row_style', () => {
+    part('layout_row_style', () => {
       for (let offset = 0; offset < layoutTables.nodeIndexes.length; offset += 1) {
         const index = layoutTables.nodeIndexes[offset];
         const bounds = layoutTables.boundsRows[offset];
@@ -551,7 +633,7 @@ function actionSnapshotDocument(value: unknown, expectedUrl: string): ActionSnap
       }
     });
   }
-  return { nodes, children, checked, layout, frameUrl: expectedUrl };
+  return { nodes, children, checked, textValues, layout, frameUrl: expectedUrl };
 }
 
 /** Pure, bounded DOMSnapshot interpretation used to gate one fixed native checkbox. */
@@ -623,6 +705,98 @@ export function inspectOwnedBrowserCheckboxSnapshot(
     ariaCheckedPresent,
     frameUrl: document.frameUrl,
   });
+}
+
+function textInputSnapshotStateForNode(
+  document: ActionSnapshotDocument,
+  backendDOMNodeId: number,
+): OwnedBrowserTextInputSnapshotState {
+  const targetIndex = document.nodes.findIndex((node) => node.backendDOMNodeId === backendDOMNodeId);
+  if (targetIndex < 0) throw new HeadlessBrowserError('document_changed');
+  const target = document.nodes[targetIndex]!;
+  const kind = target.nodeType === 1 && target.nodeName === 'INPUT'
+    && target.attributes.get('type')?.trim().toLowerCase() === 'text'
+    ? 'input_text' : target.nodeType === 1 && target.nodeName === 'TEXTAREA' ? 'textarea' : null;
+  const nativeTextInput = kind !== null;
+
+  const ancestors = new Set<number>();
+  let current = targetIndex;
+  while (current >= 0) {
+    ancestors.add(current);
+    if (current === 0) break;
+    current = document.nodes[current]!.parent;
+  }
+  let disabled = target.attributes.has('disabled');
+  let readOnly = target.attributes.has('readonly')
+    || target.attributes.get('aria-readonly')?.trim().toLowerCase() === 'true';
+  let blocked = false;
+  for (const index of ancestors) {
+    const node = document.nodes[index]!;
+    blocked ||= node.attributes.has('inert') || node.attributes.get('aria-disabled')?.trim().toLowerCase() === 'true';
+    readOnly ||= node.attributes.get('aria-readonly')?.trim().toLowerCase() === 'true';
+    if (index === targetIndex || node.nodeName !== 'FIELDSET' || !node.attributes.has('disabled')) continue;
+    const firstLegend = document.children[index]!.find((child) => document.nodes[child]!.nodeType === 1
+      && document.nodes[child]!.nodeName === 'LEGEND') ?? -1;
+    if (firstLegend < 0 || !ancestors.has(firstLegend)) disabled = true;
+  }
+
+  if (!document.layout.has(targetIndex)) blocked = true;
+  for (const index of ancestors) {
+    const layout = document.layout.get(index);
+    if (!layout) continue;
+    const [x, y, width, height] = layout.bounds;
+    if (index === targetIndex && (width! <= 0 || height! <= 0)) blocked = true;
+    if (index === 0 && document.nodes[index]!.nodeType === 9) {
+      if (![x, y, width, height].every((item) => typeof item === 'number' && Number.isFinite(item))) {
+        throw new HeadlessBrowserError('protocol_error');
+      }
+      continue;
+    }
+    const [display, visibility, opacity, pointerEvents] = layout.styles.map((item) => item.toLowerCase());
+    const opacityValue = Number.parseFloat(opacity!);
+    if (display === 'none' || visibility === 'hidden' || visibility === 'collapse'
+      || pointerEvents === 'none' || !Number.isFinite(opacityValue) || opacityValue <= 0) blocked = true;
+    if (![x, y, width, height].every((item) => typeof item === 'number' && Number.isFinite(item))) {
+      throw new HeadlessBrowserError('protocol_error');
+    }
+  }
+  if (!nativeTextInput) disabled = true;
+  const valueEvidencePresent = document.textValues.has(backendDOMNodeId);
+  return Object.freeze({
+    backendDOMNodeId,
+    kind,
+    nativeTextInput,
+    value: document.textValues.get(backendDOMNodeId) ?? null,
+    valueEvidencePresent,
+    disabled,
+    readOnly,
+    blocked,
+    frameUrl: document.frameUrl,
+  });
+}
+
+function inspectOwnedBrowserTextInputSnapshotStates(
+  value: unknown,
+  expectedUrl: string,
+  backendDOMNodeIds: readonly number[],
+): readonly OwnedBrowserTextInputSnapshotState[] {
+  if (!requiredString(expectedUrl, 4_096) || !Array.isArray(backendDOMNodeIds)
+    || backendDOMNodeIds.length === 0 || backendDOMNodeIds.length > 32
+    || !backendDOMNodeIds.every((id) => Number.isInteger(id) && id > 0 && id <= 2_147_483_647)
+    || new Set(backendDOMNodeIds).size !== backendDOMNodeIds.length) {
+    throw new HeadlessBrowserError('invalid_input');
+  }
+  const document = actionSnapshotDocument(value, expectedUrl, 'text_input_action_snapshot');
+  return backendDOMNodeIds.map((backendDOMNodeId) => textInputSnapshotStateForNode(document, backendDOMNodeId));
+}
+
+/** Pure, bounded DOMSnapshot interpretation for one owned native text control. */
+export function inspectOwnedBrowserTextInputSnapshot(
+  value: unknown,
+  expectedUrl: string,
+  backendDOMNodeId: number,
+): OwnedBrowserTextInputSnapshotState {
+  return inspectOwnedBrowserTextInputSnapshotStates(value, expectedUrl, [backendDOMNodeId])[0]!;
 }
 
 function validateDocumentIdentity(value: unknown): HeadlessDocumentIdentity {
@@ -712,6 +886,7 @@ export interface OwnedBrowserSession {
   observe(): Promise<HeadlessObservation>;
   capturePng(expectedDocument: HeadlessDocumentIdentity): Promise<HeadlessPngCapture>;
   setCheckbox(action: OwnedBrowserCheckboxAction): Promise<OwnedBrowserCheckboxResult>;
+  setText(action: OwnedBrowserTextInputAction): Promise<OwnedBrowserCheckboxResult>;
   /** Synchronously retires the CDP transport and signals only this owned Chrome child to exit. */
   retireNow(): void;
   close(): Promise<void>;
@@ -819,6 +994,38 @@ function checkboxAXState(value: unknown, backendDOMNodeId: number, frameId: stri
     } else throw new HeadlessBrowserError('protocol_error', { stage: 'checkbox_action_ax' });
   }
   return { checked, disabled };
+}
+
+function textInputAXState(value: unknown, backendDOMNodeId: number, frameId: string): {
+  readonly value: string | null;
+  readonly valuePresent: boolean;
+  readonly disabled: boolean | null;
+  readonly focused: boolean | null;
+} {
+  const tree = validateAXTree(value);
+  const matches = tree.nodes.filter((node) => node.backendDOMNodeId === backendDOMNodeId);
+  if (matches.length !== 1) throw new HeadlessBrowserError('protocol_error', { stage: 'text_input_ax' });
+  const node = matches[0]!;
+  if (node.ignored || (node.frameId !== undefined && node.frameId !== frameId)
+    || node.role?.value !== 'textbox' || node.name?.value !== 'Text entry') {
+    throw new HeadlessBrowserError('invalid_input');
+  }
+
+  const boolProperty = (name: 'disabled' | 'focused'): boolean | null => {
+    const properties = node.properties?.filter((property) => property.name === name) ?? [];
+    if (properties.length > 1) throw new HeadlessBrowserError('protocol_error', { stage: 'text_input_ax' });
+    if (properties.length === 0) return null;
+    const property = properties[0]!.value;
+    if ((property.type === 'boolean' || property.type === 'booleanOrUndefined')
+      && typeof property.value === 'boolean') return property.value;
+    if (property.type === 'booleanOrUndefined' && (property.value === undefined || property.value === null)) return null;
+    throw new HeadlessBrowserError('protocol_error', { stage: 'text_input_ax' });
+  };
+  const valuePresent = Object.hasOwn(node, 'value');
+  const actualValue = node.value?.value;
+  const textValue = typeof actualValue === 'string' && Buffer.byteLength(actualValue, 'utf8') <= 2_048
+    && !actualValue.includes('\0') ? actualValue : null;
+  return { value: textValue, valuePresent, disabled: boolProperty('disabled'), focused: boolProperty('focused') };
 }
 
 class OwnedBrowserSessionImpl implements OwnedBrowserSession {
@@ -933,6 +1140,45 @@ class OwnedBrowserSessionImpl implements OwnedBrowserSession {
         // Custom ARIA checkboxes remain AX-only: this probe establishes native HTML state only.
         if (state.nativeCheckbox) checkboxStates.push(state);
       }
+      const textInputNodes = rawAX.nodes.filter(node => !node.ignored && node.role?.value === 'textbox'
+        && Number.isInteger(node.backendDOMNodeId) && node.backendDOMNodeId! > 0
+        && node.backendDOMNodeId! <= 2_147_483_647);
+      if (textInputNodes.length > MAX_CHECKBOX_STATE_READS) throw new HeadlessBrowserError('protocol_error');
+      const textBackendIds = textInputNodes.map((node) => node.backendDOMNodeId!);
+      if (new Set(textBackendIds).size !== textBackendIds.length) throw new HeadlessBrowserError('protocol_error');
+      const textFacts = textBackendIds.length === 0 ? [] : await this.pipe.readTextInputStates(
+        this.requireSessionId(), textBackendIds,
+      );
+      if (textFacts.length !== textInputNodes.length) throw new HeadlessBrowserError('protocol_error');
+      const domTextStates = textBackendIds.length === 0 ? [] : inspectOwnedBrowserTextInputSnapshotStates(
+        await this.pipe.captureActionSnapshot(this.requireSessionId(), 'text_input_identity'),
+        before.url,
+        textBackendIds,
+      );
+      if (domTextStates.length !== textInputNodes.length) throw new HeadlessBrowserError('protocol_error');
+      const textInputStates: HeadlessTextInputState[] = [];
+      for (let index = 0; index < textFacts.length; index += 1) {
+        const node = textInputNodes[index]!;
+        const state = textFacts[index]!;
+        const domState = domTextStates[index]!;
+        const actualValue = domState.value;
+        if (state.backendDOMNodeId !== node.backendDOMNodeId || state.documentUrl !== before.url) {
+          throw new HeadlessBrowserError('document_changed');
+        }
+        if (state.nativeTextInput !== domState.nativeTextInput || state.kind !== domState.kind) {
+          throw new HeadlessBrowserError('document_changed');
+        }
+        if (!state.connected || !state.topDocument || !state.nativeTextInput || state.kind === null
+          || !domState.valueEvidencePresent || actualValue === null
+          || typeof actualValue !== 'string' || Buffer.byteLength(actualValue, 'utf8') > 2_048
+          || actualValue.includes('\0') || hasUnpairedSurrogate(actualValue)) continue;
+        if (Object.hasOwn(node, 'value')
+          && (node.value?.type !== 'string' || typeof node.value.value !== 'string'
+            || node.value.value !== actualValue)) {
+          throw new HeadlessBrowserError('document_changed');
+        }
+        textInputStates.push(Object.freeze({ ...state, value: actualValue }));
+      }
       const rawMetrics = await this.pipe.layoutMetrics(this.requireSessionId());
       const after = await this.readDocumentIdentity();
       this.requireStableDocument(before, after);
@@ -942,6 +1188,7 @@ class OwnedBrowserSessionImpl implements OwnedBrowserSession {
         document: before,
         rawAX,
         checkboxStates,
+        textInputStates,
         layoutMetrics,
       };
     });
@@ -1132,6 +1379,179 @@ class OwnedBrowserSessionImpl implements OwnedBrowserSession {
           } as const;
         }
         throw new OwnedBrowserActionOutcomeUnknown(submittedMonotonicMs ?? performance.now());
+      }
+      const actualSubmittedAt = submittedMonotonicMs;
+      if (actualSubmittedAt === null) throw new OwnedBrowserActionOutcomeUnknown(performance.now());
+      const inputEndMonotonicMs = performance.now();
+      if (this.closing || this.closed || this.childClosed || this.pipe.isRetired) {
+        throw new OwnedBrowserActionOutcomeUnknown(actualSubmittedAt, inputEndMonotonicMs);
+      }
+      return { outcome: 'completed', submittedMonotonicMs: actualSubmittedAt, inputEndMonotonicMs } as const;
+    });
+  }
+
+  setText(action: OwnedBrowserTextInputAction): Promise<OwnedBrowserCheckboxResult> {
+    let expected: HeadlessDocumentIdentity;
+    const boundedValue = (value: unknown): value is string => typeof value === 'string'
+      && Buffer.byteLength(value, 'utf8') <= 2_048 && !value.includes('\0') && !hasUnpairedSurrogate(value);
+    try {
+      expected = validateDocumentIdentity(action.expectedDocument);
+      if (!Number.isInteger(action.backendDOMNodeId) || action.backendDOMNodeId <= 0
+        || action.backendDOMNodeId > 2_147_483_647 || !boundedValue(action.expectedValue)
+        || !boundedValue(action.desiredValue) || !Number.isSafeInteger(action.expectedSourceSequence)
+        || action.expectedSourceSequence <= 0 || !Number.isFinite(action.inputDeadlineMonotonicMs)
+        || action.inputDeadlineMonotonicMs < 0 || typeof action.isSourceActive !== 'function') {
+        throw new HeadlessBrowserError('invalid_input');
+      }
+    } catch (error) {
+      return Promise.reject(error);
+    }
+
+    return this.enqueue(async () => {
+      if (this.sequence !== action.expectedSourceSequence) {
+        return { outcome: 'rejected', failureCode: 'evidence_expired' } as const;
+      }
+      if (action.expectedValue === action.desiredValue) {
+        return { outcome: 'rejected', failureCode: 'input_rejected' } as const;
+      }
+      const sessionId = this.requireSessionId();
+      const before = await this.readDocumentIdentity();
+      this.requireStableDocument(expected, before);
+
+      const readTarget = async (): Promise<{
+        readonly state: OwnedBrowserTextInputSnapshotState;
+        readonly value: string | null;
+        readonly focused: boolean | null;
+        readonly axDisabled: boolean | null;
+        readonly diagnostic?: HeadlessBrowserDiagnostic;
+      }> => {
+        const snapshot = await diagnosedCommand(
+          this.pipe.captureActionSnapshot(sessionId, 'text_input_action_snapshot'),
+          'text_input_action_snapshot',
+          'DOMSnapshot.captureSnapshot',
+        );
+        const state = diagnosedParse(
+          () => inspectOwnedBrowserTextInputSnapshot(snapshot, expected.url, action.backendDOMNodeId),
+          'text_input_action_snapshot',
+          'DOMSnapshot.captureSnapshot',
+        );
+        if (!state.nativeTextInput) {
+          return { state: { ...state, disabled: true }, value: null, focused: null, axDisabled: null };
+        }
+        if (!state.valueEvidencePresent || state.value === null) {
+          return { state, value: null, focused: null, axDisabled: null };
+        }
+        const ax = await diagnosedCommand(
+          this.pipe.partialAXTreeForBackendNode(sessionId, action.backendDOMNodeId),
+          'text_input_ax',
+          'Accessibility.getPartialAXTree',
+        );
+        try {
+          const axState = diagnosedParse(
+            () => textInputAXState(ax, action.backendDOMNodeId, expected.frameId),
+            'text_input_ax',
+            'Accessibility.getPartialAXTree',
+          );
+          if (axState.valuePresent && axState.value !== state.value) {
+            throw new HeadlessBrowserError('document_changed', {
+              stage: 'text_input_ax', commandMethod: 'Accessibility.getPartialAXTree',
+            });
+          }
+          return { state, value: state.value, axDisabled: axState.disabled, focused: axState.focused };
+        } catch (error) {
+          if (error instanceof HeadlessBrowserError && error.code === 'invalid_input') {
+            return {
+              state: { ...state, nativeTextInput: false, disabled: true },
+              value: null,
+              focused: null,
+              axDisabled: null,
+              ...(error.diagnostic ? { diagnostic: error.diagnostic } : {}),
+            };
+          }
+          throw error;
+        }
+      };
+
+      const initial = await readTarget();
+      if (!initial.state.nativeTextInput) {
+        return { outcome: 'rejected', failureCode: 'source_invalid',
+          ...(initial.diagnostic ? { diagnostic: initial.diagnostic } : {}) } as const;
+      }
+      if (initial.value === null || initial.value !== action.expectedValue) {
+        return { outcome: 'rejected', failureCode: 'evidence_expired' } as const;
+      }
+      if (initial.axDisabled === true || initial.state.disabled || initial.state.readOnly) {
+        return { outcome: 'rejected', failureCode: 'input_rejected' } as const;
+      }
+      if (initial.state.blocked) return { outcome: 'rejected', failureCode: 'target_occluded' } as const;
+
+      const metricsValue = await diagnosedCommand(
+        this.pipe.layoutMetrics(sessionId, 'text_input_focus'),
+        'text_input_focus',
+        'Page.getLayoutMetrics',
+      );
+      const metrics = diagnosedParse(() => validateMetrics(metricsValue), 'text_input_focus', 'Page.getLayoutMetrics');
+      const viewport = actionViewport(metrics);
+      const quads = await diagnosedCommand(this.pipe.contentQuadsForBackendNode(sessionId, action.backendDOMNodeId),
+        'text_input_focus', 'DOM.getContentQuads');
+      const point = viewport ? chooseOwnedCheckboxTapPoint(quads, viewport) : null;
+      if (!point) return { outcome: 'rejected', failureCode: 'target_occluded' } as const;
+      const hit = await diagnosedCommand(this.pipe.nodeForLocation(sessionId, point.x, point.y),
+        'text_input_focus', 'DOM.getNodeForLocation');
+      if (hit.backendNodeId !== action.backendDOMNodeId || hit.frameId !== expected.frameId) {
+        return { outcome: 'rejected', failureCode: 'target_occluded' } as const;
+      }
+
+      const beforeFocus = await readTarget();
+      if (!beforeFocus.state.nativeTextInput || beforeFocus.value !== action.expectedValue
+        || beforeFocus.axDisabled === true || beforeFocus.state.disabled || beforeFocus.state.readOnly) {
+        return { outcome: 'rejected', failureCode: 'evidence_expired' } as const;
+      }
+      if (beforeFocus.state.blocked) return { outcome: 'rejected', failureCode: 'target_occluded' } as const;
+      const finalMetricsValue = await diagnosedCommand(
+        this.pipe.layoutMetrics(sessionId, 'text_input_focus'), 'text_input_focus', 'Page.getLayoutMetrics',
+      );
+      const finalMetrics = diagnosedParse(() => validateMetrics(finalMetricsValue), 'text_input_focus', 'Page.getLayoutMetrics');
+      const finalViewport = actionViewport(finalMetrics);
+      const finalQuads = await diagnosedCommand(this.pipe.contentQuadsForBackendNode(sessionId, action.backendDOMNodeId),
+        'text_input_focus', 'DOM.getContentQuads');
+      const finalPoint = finalViewport ? chooseOwnedCheckboxTapPoint(finalQuads, finalViewport) : null;
+      if (!finalPoint) return { outcome: 'rejected', failureCode: 'target_occluded' } as const;
+      const finalHit = await diagnosedCommand(this.pipe.nodeForLocation(sessionId, finalPoint.x, finalPoint.y),
+        'text_input_focus', 'DOM.getNodeForLocation');
+      if (finalHit.backendNodeId !== action.backendDOMNodeId || finalHit.frameId !== expected.frameId) {
+        return { outcome: 'rejected', failureCode: 'target_occluded' } as const;
+      }
+      const beforeFocusIdentity = await this.readDocumentIdentity();
+      this.requireStableDocument(expected, beforeFocusIdentity);
+
+      await diagnosedCommand(this.pipe.focusTextInput(sessionId, action.backendDOMNodeId),
+        'text_input_focus', 'DOM.focus');
+      const focused = await readTarget();
+      if (!focused.state.nativeTextInput || focused.value !== action.expectedValue
+        || focused.axDisabled === true || focused.state.disabled || focused.state.readOnly
+        || focused.focused !== true) {
+        return { outcome: 'rejected', failureCode: 'evidence_expired' } as const;
+      }
+      if (focused.state.blocked) return { outcome: 'rejected', failureCode: 'target_occluded' } as const;
+      const afterFocus = await this.readDocumentIdentity();
+      this.requireStableDocument(expected, afterFocus);
+
+      let submittedMonotonicMs: number | null = null;
+      try {
+        await this.pipe.replaceFocusedText(sessionId, action.desiredValue, {
+          deadlineMonotonicMs: action.inputDeadlineMonotonicMs,
+          isActive: action.isSourceActive,
+          onWriteStart: (time) => { submittedMonotonicMs ??= time; },
+        });
+      } catch (error) {
+        if (error instanceof HeadlessBrowserInputNotSubmitted && submittedMonotonicMs === null) {
+          return {
+            outcome: 'rejected',
+            failureCode: error.reason === 'deadline_expired' ? 'evidence_expired' : 'source_invalid',
+          } as const;
+        }
+        throw new OwnedBrowserActionOutcomeUnknown(submittedMonotonicMs ?? performance.now(), performance.now());
       }
       const actualSubmittedAt = submittedMonotonicMs;
       if (actualSubmittedAt === null) throw new OwnedBrowserActionOutcomeUnknown(performance.now());

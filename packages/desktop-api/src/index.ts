@@ -66,3 +66,7 @@ export {
 } from './browserControlValidate.js';
 
 export type { ProviderModel, ModelProviderDefinition, ProviderConnection, ProviderSettingsSnapshot, ConfigureProviderRequest, TaskModelSelection } from './api.js';
+
+export type * from './taskCenter.js';
+export type * from './workflows.js';
+export type * from './scheduling.js';

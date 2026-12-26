@@ -1,3 +1,4 @@
+import type { TaskJournal } from './taskJournal.js';
 import type { ProviderSettingsSnapshot, ConfigureProviderRequest, TaskModelSelection } from '@computer-use/desktop-api';
 import type { ProviderSettings } from './providerSettings.js';
 import type { OperatorCommand, RunMode, UiProjection, ObservationImage, NativeAuthorization, ModelAuthorizationStatus, ModelAuthorizationRequest, OpenAiLoginRequest, ModelPurpose, OwnedDocumentStatus, ScopedTaskRequest } from '@computer-use/desktop-api';
@@ -5,10 +6,14 @@ import type { OperatorCommand, RunMode, UiProjection, ObservationImage, NativeAu
 import type { StopBridge } from './stopBridge.js';
 
 type CreateFrozenTaskCommand = Extract<OperatorCommand, { command: 'create_frozen_task' }>;
+type CreateFrozenRowTaskCommand = Extract<OperatorCommand, { command: 'create_frozen_row_task' }>;
+type CreateFrozenRowEditTaskCommand = Extract<OperatorCommand, { command: 'create_frozen_row_edit_task' }>;
+type CreateFrozenModalTaskCommand = Extract<OperatorCommand, { command: 'create_frozen_modal_task' }>;
+type CreateFrozenOwnedDocumentTaskCommand = Extract<OperatorCommand, { command: 'create_frozen_owned_document_task' }>;
 
 /** What the bridge needs of the link to cu-host. */
 export interface HostLink {
-  operator(command: OperatorCommand): void | Promise<void>;
+  operator(command: OperatorCommand): void | Promise<void | UiProjection>;
   readonly projection: UiProjection | null;
   image?(frameId: string): ObservationImage | null;
 }
@@ -18,6 +23,17 @@ export interface NativeControl {
   authorizeNativeWindow(snapshotId: string): Promise<void>;
   refreshNativeObservation(): Promise<void>;
   revokeNativeWindow(): Promise<void>;
+  /** Installs the frozen LIST-04 Source-only popup ceiling before Host admission. */
+  prepareFrozenRowEditTask?(command: CreateFrozenRowEditTaskCommand): Promise<void>;
+  /** Installs the frozen LIST-01 Source-only navigation census before Host admission. */
+  prepareFrozenRowRevisitTask?(command: CreateFrozenRowTaskCommand): Promise<void>;
+  /** Installs the fixed-parent MODAL Source scope before its explicit Host admission. */
+  prepareFrozenModalObservation?(command: CreateFrozenModalTaskCommand): Promise<void>;
+  /** Main-only path to admit one prepared MODAL command; generic operator stays closed. */
+  submitFrozenModalTask?(command: CreateFrozenModalTaskCommand): Promise<UiProjection>;
+  /** Prepares one frozen TextEdit untitled owner, then admits its typed first-save Root. */
+  prepareFrozenOwnedDocumentTask?(command: CreateFrozenOwnedDocumentTaskCommand): Promise<void>;
+  submitFrozenOwnedDocumentTask?(command: CreateFrozenOwnedDocumentTaskCommand): Promise<UiProjection>;
   /** Optional so existing observe-only controls and test doubles remain valid. */
   readonly ownedDocumentStatus?: OwnedDocumentStatus;
   createOwnedDocument?(): Promise<void>;
@@ -42,14 +58,19 @@ export interface ModelControl {
  * that it reaches the device first.
  */
 export class HostBridge {
+  private frozenRowSubmission = false;
+  private frozenModalSubmission = false;
+  private frozenOwnedDocumentSubmission = false;
+
   constructor(
     private readonly host: HostLink,
     private readonly stop: StopBridge,
     private readonly native?: NativeControl,
     private readonly currentPresentation: () => 'console' | 'indicator' = () => 'console',
     private readonly models?: ModelControl,
-    private readonly selectBrowserPageProfile?: () => Promise<void>,
+    private readonly selectBrowserPageProfile?: (kind?: 'text') => Promise<void>,
     private readonly providers?: ProviderSettings,
+    private readonly taskJournal?: TaskJournal,
   ) {}
 
   /** Starts only Main's fixed local browser fixture; renderer input never names a profile or path. */
@@ -62,7 +83,16 @@ export class HostBridge {
     return this.selectBrowserPageProfile();
   }
 
-  private requireTaskModel(): void {
+  selectFixtureBrowserTextProfile(): Promise<void> {
+    if (!this.selectBrowserPageProfile) throw new Error('The fixture browser profile is unavailable.');
+    const model = this.models?.authorization;
+    if (!model || model.phase !== 'not_configured' || model.authorized_purposes.length !== 0) {
+      throw new Error('Revoke the model connection before selecting the fixture browser profile.');
+    }
+    return this.selectBrowserPageProfile('text');
+  }
+
+  requireTaskModel(): void {
     if (!this.providers) throw new Error('Provider settings are unavailable.');
     const settings = this.providers.snapshot;
     if (settings.connections.length === 0) {
@@ -90,19 +120,172 @@ export class HostBridge {
       throw new Error('Choose a connected provider and task model before starting a task.');
     }
   }
-  createTask(text: string): void {
+  createTask(text: string): void | Promise<void | UiProjection> {
     this.requireTaskModel();
-    this.host.operator({ command: 'create_task', text });
+    return this.submitTask(text, () => this.host.operator({ command: 'create_task', text }));
   }
 
-  createScopedTask(request: ScopedTaskRequest): void {
+  createScopedTask(request: ScopedTaskRequest): void | Promise<void | UiProjection> {
     this.requireTaskModel();
-    this.host.operator({ command: 'create_scoped_task', objective: request.objective, allowed_scope: request.allowed_scope });
+    return this.submitTask(request.objective, () => this.host.operator({ command: 'create_scoped_task', objective: request.objective, allowed_scope: request.allowed_scope }));
   }
 
-  createFrozenTask(command: CreateFrozenTaskCommand): void | Promise<void> {
+  /** Main-owned workflow admission; retains the exact correlated Host acknowledgement after journaling. */
+  async createScopedTaskAdmission(request: ScopedTaskRequest): Promise<UiProjection> {
     this.requireTaskModel();
-    return this.host.operator(command);
+    let admitted: UiProjection | undefined;
+    await this.submitTask(request.objective, async () => {
+      const result = await this.host.operator({ command: 'create_scoped_task', objective: request.objective, allowed_scope: request.allowed_scope });
+      if (!result?.root) throw new Error('Host task admission was not confirmed.');
+      admitted = result;
+      return result;
+    });
+    if (!admitted) throw new Error('Host task admission was not confirmed.');
+    return admitted;
+  }
+
+  createFrozenTask(command: CreateFrozenTaskCommand): void | Promise<void | UiProjection> {
+    this.requireTaskModel();
+    return this.submitTask(command.objective, () => this.host.operator(command));
+  }
+
+  async createFrozenRowTask(command: CreateFrozenRowTaskCommand): Promise<void | UiProjection> {
+    this.requireTaskModel();
+    if (command.profile.task_id !== 'LIST-01') {
+      return this.submitTask(command.objective, () => this.host.operator(command));
+    }
+    if (!this.native?.prepareFrozenRowRevisitTask) {
+      throw new Error('The LIST-01 native Source scope is unavailable.');
+    }
+    if (this.frozenRowSubmission) {
+      throw new Error('A LIST task admission is already in progress.');
+    }
+    this.frozenRowSubmission = true;
+    try {
+      await this.native.prepareFrozenRowRevisitTask(command);
+      this.requireTaskModel();
+      let authorization = this.native.authorization;
+      const candidate = authorization.candidate;
+      const alreadyGranted = authorization.phase === 'authorized'
+        && authorization.authorized_domain === 'foreground_native'
+        && authorization.authorized !== null && candidate !== null
+        && authorization.authorized.app === candidate.app
+        && authorization.authorized.pid === candidate.pid
+        && authorization.authorized.window_id === candidate.window_id;
+      if (!alreadyGranted) {
+        if (authorization.phase !== 'observing' || !authorization.can_authorize || !candidate) {
+          throw new Error('A fresh Interaction Fixture window observation is required before starting LIST-01.');
+        }
+        await this.native.authorizeNativeWindow(candidate.snapshot_id);
+        authorization = this.native.authorization;
+      }
+      const currentCandidate = authorization.candidate;
+      if (authorization.phase !== 'authorized' || authorization.authorized_domain !== 'foreground_native'
+        || !authorization.authorized || !currentCandidate
+        || authorization.authorized.app !== currentCandidate.app
+        || authorization.authorized.pid !== currentCandidate.pid
+        || authorization.authorized.window_id !== currentCandidate.window_id) {
+        throw new Error('The Interaction Fixture window was not authorized; the LIST-01 task was not created.');
+      }
+      this.requireTaskModel();
+      return await this.submitTask(command.objective, () => this.host.operator(command));
+    } finally {
+      this.frozenRowSubmission = false;
+    }
+  }
+
+  async createFrozenRowEditTask(command: CreateFrozenRowEditTaskCommand): Promise<void | UiProjection> {
+    this.requireTaskModel();
+    if (!this.native?.prepareFrozenRowEditTask) {
+      throw new Error('The LIST-04 native Source scope is unavailable.');
+    }
+    if (this.frozenRowSubmission) {
+      throw new Error('A LIST-04 task admission is already in progress.');
+    }
+    this.frozenRowSubmission = true;
+    try {
+      await this.native.prepareFrozenRowEditTask(command);
+      this.requireTaskModel();
+      const candidate = this.native.authorization.candidate;
+      if (this.native.authorization.phase !== 'observing' || !this.native.authorization.can_authorize || !candidate) {
+        throw new Error('A fresh Interaction Fixture window observation is required before starting LIST-04.');
+      }
+      await this.native.authorizeNativeWindow(candidate.snapshot_id);
+      const authorized = this.native.authorization;
+      if (authorized.phase !== 'authorized' || authorized.authorized_domain !== 'foreground_native' || !authorized.authorized
+        || authorized.authorized.app !== candidate.app || authorized.authorized.pid !== candidate.pid
+        || authorized.authorized.window_id !== candidate.window_id) {
+        throw new Error('The Interaction Fixture window was not authorized; the LIST-04 task was not created.');
+      }
+      // Provider selection or authorization may change while Source restarts.
+      this.requireTaskModel();
+      return await this.submitTask(command.objective, () => this.host.operator(command));
+    } finally {
+      this.frozenRowSubmission = false;
+    }
+  }
+
+  async createFrozenModalTask(command: CreateFrozenModalTaskCommand): Promise<void | UiProjection> {
+    this.requireTaskModel();
+    const native = this.native;
+    if (!native?.prepareFrozenModalObservation || !native.submitFrozenModalTask) {
+      throw new Error('The MODAL native Source scope is unavailable.');
+    }
+    if (this.frozenModalSubmission) throw new Error('A MODAL task admission is already in progress.');
+    this.frozenModalSubmission = true;
+    try {
+      await native.prepareFrozenModalObservation(command);
+      this.requireTaskModel();
+      let authorization = native.authorization;
+      const candidate = authorization.candidate;
+      const alreadyGranted = authorization.phase === 'authorized'
+        && authorization.authorized_domain === 'foreground_native'
+        && authorization.authorized !== null && candidate !== null
+        && authorization.authorized.app === candidate.app
+        && authorization.authorized.pid === candidate.pid
+        && authorization.authorized.window_id === candidate.window_id;
+      if (!alreadyGranted) {
+        if (authorization.phase !== 'observing' || !authorization.can_authorize || !candidate) {
+          throw new Error('A fresh Interaction Fixture parent-window observation is required before starting MODAL.');
+        }
+        await native.authorizeNativeWindow(candidate.snapshot_id);
+        authorization = native.authorization;
+      }
+      const currentCandidate = authorization.candidate;
+      if (authorization.phase !== 'authorized' || authorization.authorized_domain !== 'foreground_native'
+        || !authorization.authorized || !currentCandidate
+        || authorization.authorized.app !== currentCandidate.app
+        || authorization.authorized.pid !== currentCandidate.pid
+        || authorization.authorized.window_id !== currentCandidate.window_id) {
+        throw new Error('The Interaction Fixture parent window was not authorized; the MODAL task was not created.');
+      }
+      // Model identity is rechecked after Source replacement and native consent.
+      this.requireTaskModel();
+      return await this.submitTask(command.objective, () => native.submitFrozenModalTask!(command));
+    } finally {
+      this.frozenModalSubmission = false;
+    }
+  }
+
+  async createFrozenOwnedDocumentTask(command: CreateFrozenOwnedDocumentTaskCommand): Promise<void | UiProjection> {
+    this.requireTaskModel();
+    const native = this.native;
+    if (!native?.prepareFrozenOwnedDocumentTask || !native.submitFrozenOwnedDocumentTask) {
+      throw new Error('The frozen TextEdit first-save session is unavailable.');
+    }
+    if (this.frozenOwnedDocumentSubmission) throw new Error('A TextEdit first-save task admission is already in progress.');
+    this.frozenOwnedDocumentSubmission = true;
+    try {
+      await native.prepareFrozenOwnedDocumentTask(command);
+      this.requireTaskModel();
+      return await this.submitTask(command.objective, () => native.submitFrozenOwnedDocumentTask!(command));
+    } finally {
+      this.frozenOwnedDocumentSubmission = false;
+    }
+  }
+
+  private submitTask(objective: string, dispatch: () => void | Promise<void | UiProjection>): void | Promise<void | UiProjection> {
+    return this.taskJournal ? this.taskJournal.submit(objective, this.host.projection, this.providers?.snapshot, dispatch) : dispatch();
   }
 
   confirm(confirmationId: string, approved: boolean): void {
@@ -117,7 +300,7 @@ export class HostBridge {
     this.host.operator({ command: 'resume_task', root_task_id: rootTaskId });
   }
 
-  setMode(mode: RunMode): void | Promise<void> {
+  setMode(mode: RunMode): void | Promise<void | UiProjection> {
     return this.host.operator({ command: 'set_mode', mode });
   }
 

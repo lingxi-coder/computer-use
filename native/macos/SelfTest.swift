@@ -1,6 +1,5 @@
 import Foundation
 import CoreGraphics
-import CoreText
 import ApplicationServices
 
 private let visiblePrivacyEmptyGroupTestFrame = Rect(CGRect(x: 930, y: 285, width: 120, height: 40))
@@ -59,6 +58,49 @@ private func runBackgroundAXWireTests() throws -> [String] {
         "background_ax_watch_wire_rejects_noncanonical_or_partial_scope",
         "background_ax_watch_wire_rejects_wrong_pid_and_cross_scope",
     ]
+}
+
+private func runVisionOCRWorkerGateTests() throws -> [String] {
+    var gate = VisionOCRFlightGate()
+    let firstFrame = UUID()
+    let queuedFrame = UUID()
+    try requireTest(gate.begin(firstFrame, deadlineUptimeNs: 100), "one accurate OCR worker starts")
+    try requireTest(!gate.begin(queuedFrame, deadlineUptimeNs: 100), "a busy accurate OCR worker never queues another frame")
+    try requireTest(gate.timeout(firstFrame), "the frame caller detaches at its bounded deadline")
+    try requireTest(gate.complete(firstFrame, nowUptimeNs: 101) == .discarded,
+                    "late OCR bytes are discarded after the caller detaches")
+
+    let nextFrame = UUID()
+    try requireTest(gate.begin(nextFrame, deadlineUptimeNs: 200), "a fresh frame can start after the old worker returns")
+    try requireTest(gate.complete(nextFrame, nowUptimeNs: 199) == .deliver,
+                    "only a still-waiting frame receives its OCR result")
+    try requireTest(!gate.timeout(nextFrame), "a completed frame cannot later become a timeout")
+
+    let timerRaceFrame = UUID()
+    try requireTest(gate.begin(timerRaceFrame, deadlineUptimeNs: 300), "a new OCR deadline can be armed")
+    try requireTest(gate.complete(timerRaceFrame, nowUptimeNs: 300) == .expired,
+                    "completion after the absolute deadline times out even before its timer callback")
+    try requireTest(!gate.timeout(timerRaceFrame), "late completion consumes its own deadline timer state")
+    let cancelledFrame = UUID()
+    try requireTest(gate.begin(cancelledFrame, deadlineUptimeNs: 350), "a cancellable OCR frame starts")
+    try requireTest(gate.complete(cancelledFrame, nowUptimeNs: 349, callerCancelled: true) == .cancelled,
+                    "cancellation racing a timely Vision return still discards the OCR result")
+    let expiredBeforeClaimFrame = UUID()
+    try requireTest(gate.begin(expiredBeforeClaimFrame, deadlineUptimeNs: 375),
+                    "an OCR job can expire before its serial worker claims the image")
+    try requireTest(gate.timeout(expiredBeforeClaimFrame)
+                    && gate.discard(expiredBeforeClaimFrame)
+                    && gate.deadlineUptimeNs == nil,
+                    "a post-deadline worker claim skips Vision and releases the retained slot")
+    let afterTimerRaceFrame = UUID()
+    try requireTest(gate.begin(afterTimerRaceFrame, deadlineUptimeNs: 400),
+                    "late completion releases the single-flight slot for a fresh frame")
+    try requireTest(gate.complete(afterTimerRaceFrame, nowUptimeNs: 399) == .deliver,
+                    "fresh frame OCR remains bound to its own timely result")
+    return ["vision_ocr_singleflight_drops_late_frame_results",
+            "vision_ocr_completion_enforces_deadline_before_timer_callback",
+            "vision_ocr_cancellation_discards_completion_race",
+            "vision_ocr_worker_claim_after_expiry_releases_slot"]
 }
 
 private func runBackgroundAXActionNameTests() throws -> [String] {
@@ -268,6 +310,7 @@ func visiblePrivacyAuxiliarySelfTestRead(
 /// not read AX, capture a display, grant permissions, or write an asset.
 func runSelfTests() throws -> SelfTestResponse {
     var tests: [String] = []
+    tests.append(contentsOf: try runVisionOCRWorkerGateTests())
     tests.append(contentsOf: try runBackgroundAXWireTests())
     tests.append(contentsOf: try runBackgroundAXActionNameTests())
     tests.append(contentsOf: try runGlobalFocusReconciliationTests())
@@ -538,6 +581,163 @@ func runSelfTests() throws -> SelfTestResponse {
     try requireTest(captureReadPrivacyStatus(extraWindowRead,
                     window: auxiliaryStandardWindow) == .windowMetadataMismatch,
                     "an unregistered third root/window cannot share the pixel exception")
+    try requireTest(captureReadPrivacyMetadataDetail(extraWindowRead,
+                        window: auxiliaryStandardWindow) == .some(.auxiliaryWindowCount),
+                    "window-metadata diagnostics distinguish an extra auxiliary root count")
+    let staleRankWindow = WindowInfo(window_id: auxiliaryStandardWindow.window_id,
+        title: auxiliaryStandardWindow.title, frame: auxiliaryStandardWindow.frame,
+        z_index: auxiliaryStandardWindow.z_index + 1, kind: auxiliaryStandardWindow.kind,
+        modal: auxiliaryStandardWindow.modal, owner_bundle_id: auxiliaryStandardWindow.owner_bundle_id)
+    try requireTest(captureReadPrivacyStatus(auxiliaryPrivacyRead,
+                        window: staleRankWindow) == .eligible
+                    && captureReadPrivacyMetadataDetail(auxiliaryPrivacyRead,
+                        window: staleRankWindow) == nil,
+                    "a selected window rank change does not invalidate exact scoped privacy coverage")
+
+    let wrongSelectedIdentity = WindowInfo(window_id: "window-99",
+        title: auxiliaryStandardWindow.title, frame: auxiliaryStandardWindow.frame,
+        z_index: auxiliaryStandardWindow.z_index, kind: auxiliaryStandardWindow.kind,
+        modal: auxiliaryStandardWindow.modal, owner_bundle_id: auxiliaryStandardWindow.owner_bundle_id)
+    let wrongSelectedFrame = WindowInfo(window_id: auxiliaryStandardWindow.window_id,
+        title: auxiliaryStandardWindow.title,
+        frame: Rect(CGRect(x: auxiliaryStandardWindow.frame.x + 1, y: auxiliaryStandardWindow.frame.y,
+                           width: auxiliaryStandardWindow.frame.width, height: auxiliaryStandardWindow.frame.height)),
+        z_index: auxiliaryStandardWindow.z_index, kind: auxiliaryStandardWindow.kind,
+        modal: auxiliaryStandardWindow.modal, owner_bundle_id: auxiliaryStandardWindow.owner_bundle_id)
+    let wrongSelectedTitle = WindowInfo(window_id: auxiliaryStandardWindow.window_id,
+        title: "Changed title", frame: auxiliaryStandardWindow.frame,
+        z_index: auxiliaryStandardWindow.z_index, kind: auxiliaryStandardWindow.kind,
+        modal: auxiliaryStandardWindow.modal, owner_bundle_id: auxiliaryStandardWindow.owner_bundle_id)
+    let wrongSelectedKind = WindowInfo(window_id: auxiliaryStandardWindow.window_id,
+        title: auxiliaryStandardWindow.title, frame: auxiliaryStandardWindow.frame,
+        z_index: auxiliaryStandardWindow.z_index, kind: "dialog",
+        modal: auxiliaryStandardWindow.modal, owner_bundle_id: auxiliaryStandardWindow.owner_bundle_id)
+    let wrongSelectedModal = WindowInfo(window_id: auxiliaryStandardWindow.window_id,
+        title: auxiliaryStandardWindow.title, frame: auxiliaryStandardWindow.frame,
+        z_index: auxiliaryStandardWindow.z_index, kind: auxiliaryStandardWindow.kind,
+        modal: true, owner_bundle_id: auxiliaryStandardWindow.owner_bundle_id)
+    let wrongSelectedOwner = WindowInfo(window_id: auxiliaryStandardWindow.window_id,
+        title: auxiliaryStandardWindow.title, frame: auxiliaryStandardWindow.frame,
+        z_index: auxiliaryStandardWindow.z_index, kind: auxiliaryStandardWindow.kind,
+        modal: auxiliaryStandardWindow.modal, owner_bundle_id: "other.bundle")
+    try requireTest(captureReadPrivacyStatus(auxiliaryPrivacyRead,
+                        window: wrongSelectedIdentity) == .windowMismatch
+                    && captureReadPrivacyStatus(auxiliaryPrivacyRead,
+                        window: wrongSelectedFrame) == .windowMismatch
+                    && captureReadPrivacyStatus(auxiliaryPrivacyRead,
+                        window: wrongSelectedTitle) == .windowMetadataMismatch
+                    && captureReadPrivacyMetadataDetail(auxiliaryPrivacyRead,
+                        window: wrongSelectedTitle) == .some(.selectedWindowTitle)
+                    && captureReadPrivacyStatus(auxiliaryPrivacyRead,
+                        window: wrongSelectedKind) == .windowMetadataMismatch
+                    && captureReadPrivacyMetadataDetail(auxiliaryPrivacyRead,
+                        window: wrongSelectedKind) == .some(.selectedWindowKind)
+                    && captureReadPrivacyStatus(auxiliaryPrivacyRead,
+                        window: wrongSelectedModal) == .windowMetadataMismatch
+                    && captureReadPrivacyMetadataDetail(auxiliaryPrivacyRead,
+                        window: wrongSelectedModal) == .some(.selectedWindowModal)
+                    && captureReadPrivacyStatus(auxiliaryPrivacyRead,
+                        window: wrongSelectedOwner) == .windowMetadataMismatch
+                    && captureReadPrivacyMetadataDetail(auxiliaryPrivacyRead,
+                        window: wrongSelectedOwner) == .some(.selectedWindowOwner),
+                    "identity, frame, title, kind, modal and owner mismatches remain closed")
+
+    var changedSelectedIdentityRead = auxiliaryPrivacyRead
+    if let index = changedSelectedIdentityRead.structure.windows.firstIndex(where: {
+        $0.window_id == auxiliaryStandardWindow.window_id
+    }) {
+        let old = changedSelectedIdentityRead.structure.windows[index]
+        changedSelectedIdentityRead.structure.windows[index] = WindowInfo(window_id: "window-99",
+            title: old.title, frame: old.frame, z_index: old.z_index, kind: old.kind,
+            modal: old.modal, owner_bundle_id: old.owner_bundle_id)
+    }
+    var changedSelectedFrameRead = auxiliaryPrivacyRead
+    if let index = changedSelectedFrameRead.structure.windows.firstIndex(where: {
+        $0.window_id == auxiliaryStandardWindow.window_id
+    }) {
+        let old = changedSelectedFrameRead.structure.windows[index]
+        changedSelectedFrameRead.structure.windows[index] = WindowInfo(window_id: old.window_id,
+            title: old.title,
+            frame: Rect(CGRect(x: old.frame.x + 1, y: old.frame.y,
+                               width: old.frame.width, height: old.frame.height)),
+            z_index: old.z_index, kind: old.kind, modal: old.modal, owner_bundle_id: old.owner_bundle_id)
+    }
+    var changedSelectedOwnerRead = auxiliaryPrivacyRead
+    if let index = changedSelectedOwnerRead.structure.windows.firstIndex(where: {
+        $0.window_id == auxiliaryStandardWindow.window_id
+    }) {
+        let old = changedSelectedOwnerRead.structure.windows[index]
+        changedSelectedOwnerRead.structure.windows[index] = WindowInfo(window_id: old.window_id,
+            title: old.title, frame: old.frame, z_index: old.z_index,
+            kind: old.kind, modal: old.modal, owner_bundle_id: "other.bundle")
+    }
+    var changedSelectedModalRead = auxiliaryPrivacyRead
+    if let index = changedSelectedModalRead.structure.windows.firstIndex(where: {
+        $0.window_id == auxiliaryStandardWindow.window_id
+    }) {
+        let old = changedSelectedModalRead.structure.windows[index]
+        changedSelectedModalRead.structure.windows[index] = WindowInfo(window_id: old.window_id,
+            title: old.title, frame: old.frame, z_index: old.z_index,
+            kind: old.kind, modal: true, owner_bundle_id: old.owner_bundle_id)
+    }
+    var changedActiveLayerRead = auxiliaryPrivacyRead
+    changedActiveLayerRead.structure.active_layer = "window-2"
+    var mismatchedProcessStructure = Structure(app: AppIdentity(
+        bundle_id: auxiliaryPrivacyRead.structure.app.bundle_id,
+        name: auxiliaryPrivacyRead.structure.app.name,
+        pid: auxiliaryPrivacyRead.structure.app.pid + 1))
+    mismatchedProcessStructure.windows = auxiliaryPrivacyRead.structure.windows
+    mismatchedProcessStructure.active_layer = auxiliaryPrivacyRead.structure.active_layer
+    mismatchedProcessStructure.complete = auxiliaryPrivacyRead.structure.complete
+    mismatchedProcessStructure.incomplete_reason = auxiliaryPrivacyRead.structure.incomplete_reason
+    mismatchedProcessStructure.objects = auxiliaryPrivacyRead.structure.objects
+    mismatchedProcessStructure.table_viewports = auxiliaryPrivacyRead.structure.table_viewports
+    mismatchedProcessStructure.table_scope_search = auxiliaryPrivacyRead.structure.table_scope_search
+    let mismatchedProcessRead = StructureRead(structure: mismatchedProcessStructure,
+        started: auxiliaryPrivacyRead.started, finished: auxiliaryPrivacyRead.finished,
+        secureFrames: auxiliaryPrivacyRead.secureFrames, visiblePrivacy: auxiliaryPrivacyRead.visiblePrivacy)
+    try requireTest(captureReadPrivacyStatus(changedSelectedIdentityRead,
+                        window: auxiliaryStandardWindow) == .windowMetadataMismatch
+                    && captureReadPrivacyMetadataDetail(changedSelectedIdentityRead,
+                        window: auxiliaryStandardWindow) == .some(.selectedWindowRecord)
+                    && captureReadPrivacyStatus(changedSelectedFrameRead,
+                        window: auxiliaryStandardWindow) == .windowMetadataMismatch
+                    && captureReadPrivacyMetadataDetail(changedSelectedFrameRead,
+                        window: auxiliaryStandardWindow) == .some(.selectedWindowFrame)
+                    && captureReadPrivacyStatus(changedSelectedOwnerRead,
+                        window: auxiliaryStandardWindow) == .windowMetadataMismatch
+                    && captureReadPrivacyMetadataDetail(changedSelectedOwnerRead,
+                        window: auxiliaryStandardWindow) == .some(.selectedWindowRecordOwner)
+                    && captureReadPrivacyStatus(changedSelectedModalRead,
+                        window: auxiliaryStandardWindow) == .windowMetadataMismatch
+                    && captureReadPrivacyMetadataDetail(changedSelectedModalRead,
+                        window: auxiliaryStandardWindow) == .some(.selectedWindowRecordModal)
+                    && captureReadPrivacyStatus(changedActiveLayerRead,
+                        window: auxiliaryStandardWindow) == .activeLayerMismatch
+                    && captureReadPrivacyStatus(mismatchedProcessRead,
+                        window: auxiliaryStandardWindow) == .identityMismatch,
+                    "fresh read still rejects changed identity, frame, owner, modal, active layer and process")
+    var changedAuxiliaryRecordRead = auxiliaryPrivacyRead
+    if let index = changedAuxiliaryRecordRead.structure.windows.firstIndex(where: {
+        $0.window_id != auxiliaryStandardWindow.window_id
+    }) {
+        let auxiliaryWindow = changedAuxiliaryRecordRead.structure.windows[index]
+        changedAuxiliaryRecordRead.structure.windows[index] = WindowInfo(
+            window_id: auxiliaryWindow.window_id, title: "Changed auxiliary title",
+            frame: auxiliaryWindow.frame, z_index: auxiliaryWindow.z_index,
+            kind: auxiliaryWindow.kind, modal: auxiliaryWindow.modal,
+            owner_bundle_id: auxiliaryWindow.owner_bundle_id)
+    }
+    try requireTest(captureReadPrivacyStatus(changedAuxiliaryRecordRead,
+                        window: auxiliaryStandardWindow) == .windowMetadataMismatch
+                    && captureReadPrivacyMetadataDetail(changedAuxiliaryRecordRead,
+                        window: auxiliaryStandardWindow) == .some(.auxiliaryWindowRecord),
+                    "window-metadata diagnostics distinguish an audited auxiliary record mismatch")
+    try requireTest(captureReadPrivacyMetadataDetail(auxiliaryPrivacyRead,
+                        window: auxiliaryStandardWindow) == nil
+                    && captureReadPrivacyMetadataDetail(unknownRootRead,
+                        window: auxiliaryStandardWindow) == nil,
+                    "metadata details are emitted only for the existing window-metadata failure status")
     tests.append("scoped_visible_privacy_gate_and_cross_read_fingerprint")
     tests.append("registered_auxiliary_dialog_visible_privacy_fingerprint")
     tests.append("capture_read_privacy_status_matches_existing_eligibility_gate")
@@ -1222,30 +1422,12 @@ func runSelfTests() throws -> SelfTestResponse {
                     "changed scroll metrics reject mismatched capture context")
     tests.append("changed_scroll_metrics_reject_mismatched_capture_context")
 
-    guard let context = CGContext(data: nil, width: 640, height: 160, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-        throw NativeFailure("offline bitmap allocation failed")
-    }
-    context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-    context.fill(CGRect(x: 0, y: 0, width: 640, height: 160))
-    let attributes: [NSAttributedString.Key: Any] = [
-        NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Helvetica" as CFString, 42, nil),
-        NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 0, green: 0, blue: 0, alpha: 1)
-    ]
-    let line = CTLineCreateWithAttributedString(NSAttributedString(string: "NATIVE SOURCE 42", attributes: attributes))
-    context.textPosition = CGPoint(x: 40, y: 70)
-    CTLineDraw(line, context)
-    guard let image = context.makeImage() else { throw NativeFailure("offline bitmap unavailable") }
-    let ocr = recognizeText(image: image, window: Rect(CGRect(x: 200, y: -120, width: 320, height: 80)), maxBlocks: 128)
-    try requireTest(ocr.complete, "Vision offline OCR completes (\(ocr.reason ?? "unknown"))")
-    let recognized = ocr.blocks.map(\.text).joined(separator: " ").uppercased()
-    try requireTest(recognized.contains("NATIVE SOURCE 42"), "Vision generated text recognition")
-    try requireTest(ocr.blocks.allSatisfy { $0.frame.x >= 200 && $0.frame.y >= -120 && $0.frame.width > 0 },
-                    "Vision mapped global frame")
-    tests.append("vision_generated_image_recognition_and_geometry")
-    let capped = recognizeText(image: image, window: frame, maxBlocks: 0)
-    try requireTest(!capped.complete && capped.blocks.isEmpty && capped.reason != nil, "OCR overflow explicit incomplete")
-    tests.append("ocr_overflow_explicit_incomplete")
+    // The accurate generated-image model diagnostic remains a separate cold
+    // Vision command because first-use compilation can exceed this process's
+    // hard 10-second self-test deadline. This self-test covers only the
+    // bounded worker lifecycle; timeout is never reported as OCR accuracy.
+    // Run the separate diagnostic with:
+    // xcrun swift -module-cache-path target/native-macos/module-cache artifacts/task-platform-mvp-20261017/vision-offline-warmup.swift
     func allowsWindowOwnedGroupParentMismatch(
         expectedParentRole: String? = kAXButtonRole,
         expectedParentWasVisited: Bool = true,
@@ -1384,9 +1566,13 @@ func runSelfTests() throws -> SelfTestResponse {
     tests.append(contentsOf: try runAXSessionTests())
     tests.append(contentsOf: try runTableViewportTests())
     tests.append(contentsOf: try runTableScopeSearchTests())
+    tests.append(contentsOf: try runRowPopupScopeWireTests())
+    tests.append(contentsOf: try runModalContextTests())
     tests.append(contentsOf: try runAuxiliaryTransitionTests())
     tests.append(contentsOf: try runOwnedDocumentReceiverTests())
     tests.append(contentsOf: try runOwnedDocumentBootstrapTests())
+    tests.append(contentsOf: try runOwnedUntitledDocumentReceiverTests())
+    tests.append(contentsOf: try runOwnedFirstSaveSourceTests())
     tests.append(contentsOf: try runMenuHistoryDiagnosticTests())
     tests.append(contentsOf: try runOtherWindowDestructionProofTests())
     tests.append(contentsOf: try runFocusContextTests())
