@@ -24,7 +24,7 @@ M2 的[被动设备守卫](docs/architecture/m2-device-guards.md)已接入人工
 
 ## 开发
 
-需要 `rust-toolchain.toml` 固定的 Rust（1.94.0）和 Node 22 或更新版本。
+需要 `rust-toolchain.toml` 固定的 Rust（1.95.0）和 Node 22 或更新版本。
 
 ```sh
 ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci   # 一次即可；不需要 Electron 二进制，所有检查都不会打开窗口
