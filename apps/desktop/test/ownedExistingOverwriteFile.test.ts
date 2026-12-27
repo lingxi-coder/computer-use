@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, closeSync, constants, fchmodSync, fsyncSync, lstatSync, mkdtempSync, openSync,
-  readFileSync, rmdirSync, unlinkSync, writeSync,
+  readFileSync, realpathSync, rmdirSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,7 +20,7 @@ const taskId = 'TEXTEDIT-11';
 const desiredText = 'Lingxi TextEdit verification TEXTEDIT-11.\nThis is new content.\n';
 
 function withTarget(run: (target: OwnedExistingOverwriteTarget) => void): void {
-  const directory = mkdtempSync(join(tmpdir(), 'cu-overwrite-file-test-'));
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'cu-overwrite-file-test-')));
   chmodSync(directory, 0o700);
   const directoryStat = lstatSync(directory);
   const target = Object.freeze({

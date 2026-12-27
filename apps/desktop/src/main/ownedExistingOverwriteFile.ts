@@ -60,7 +60,7 @@ export function createOwnedExistingOverwriteFile(
   const initialHash = createHash('sha256').update(initialBytes).digest('hex');
   let directoryFd: number | null = null;
   let fileFd: number | null = null;
-  let createdIdentity: { dev: number; ino: number } | null = null;
+  let createdIdentity: OwnedExistingOverwriteExpectedIdentity | null = null;
   let succeeded = false;
   try {
     directoryFd = openDirectory(target.outputDirectory);
@@ -79,7 +79,7 @@ export function createOwnedExistingOverwriteFile(
     const opened = fstatSync(fileFd, { bigint: true });
     const openedDev = safeNumber(opened.dev), openedIno = safeNumber(opened.ino);
     if (openedDev === null || openedIno === null) return null;
-    createdIdentity = { dev: openedDev, ino: openedIno };
+    createdIdentity = { fileDev: openedDev, fileIno: openedIno };
     if (!eligibleCreatedFile(opened, target)) return null;
     writeAll(fileFd, initialBytes);
     fsyncSync(fileFd);
@@ -293,11 +293,11 @@ function readAtMost(fd: number, buffer: Buffer): number {
   return total;
 }
 
-function removeCreatedPartialFile(target: OwnedExistingOverwriteTarget, expected: { dev: number; ino: number }): void {
+function removeCreatedPartialFile(target: OwnedExistingOverwriteTarget, expected: OwnedExistingOverwriteExpectedIdentity): void {
   try {
     const current = lstatSync(target.documentPath, { bigint: true });
-    if (eligibleOwnedPath(current, target) && safeNumber(current.dev) === expected.dev
-      && safeNumber(current.ino) === expected.ino && directoryIsExactSingleFile(target)) {
+    if (eligibleOwnedPath(current, target) && safeNumber(current.dev) === expected.fileDev
+      && safeNumber(current.ino) === expected.fileIno && directoryIsExactSingleFile(target)) {
       unlinkSync(target.documentPath);
     }
   } catch { /* Leave uncertain files in place for inspection. */ }
