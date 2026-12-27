@@ -807,6 +807,9 @@ impl Engine {
                     interaction_contracts::desktop::device::ObservationPurpose::OwnedFirstSave,
                 )
                 | Some(
+                    interaction_contracts::desktop::device::ObservationPurpose::OwnedDocumentOverwrite,
+                )
+                | Some(
                     interaction_contracts::desktop::device::ObservationPurpose::BackgroundAxAction,
                 )
                 | Some(

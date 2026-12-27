@@ -18,6 +18,7 @@ use super::error::FailureCode;
 use super::modal::ModalBindingScope;
 use super::owned_input::OwnedDocumentBindingProof;
 use super::owned_first_save::OwnedFirstSaveOneShotGrant;
+use super::owned_overwrite::OwnedDocumentOverwriteOneShotGrant;
 use super::primitive::{AxActionKind, Primitive, PrimitivePolicy};
 use super::require_nonempty;
 use super::source::validate_menu_id;
@@ -91,6 +92,8 @@ pub enum ObservationPurpose {
     HeadlessBrowserAction,
     /// One exact native operation authorized by a typed TextEdit first-save grant.
     OwnedFirstSave,
+    /// One exact stage of an approved overwrite of an existing TextEdit document.
+    OwnedDocumentOverwrite,
     /// Reserved for a future real app-integration adapter.
     AppIntegrationAction,
 }
@@ -124,7 +127,9 @@ impl ObservationPurpose {
                     ExecutionDomain::ForegroundNative | ExecutionDomain::Simulated
                 )
             }
-            Self::OwnedFirstSave => domain == ExecutionDomain::ForegroundNative,
+            Self::OwnedFirstSave | Self::OwnedDocumentOverwrite => {
+                domain == ExecutionDomain::ForegroundNative
+            }
         }
     }
 }
@@ -170,6 +175,11 @@ pub enum ExecutionObservation {
         surface: SurfaceRef,
         dependencies: BTreeMap<String, u64>,
     },
+    OwnedDocumentOverwrite {
+        grant: Box<OwnedDocumentOverwriteOneShotGrant>,
+        surface: SurfaceRef,
+        dependencies: BTreeMap<String, u64>,
+    },
 }
 
 impl ExecutionObservation {
@@ -180,6 +190,9 @@ impl ExecutionObservation {
             Self::OwnedFirstSave { grant, .. } => {
                 grant.source_proof.read.snapshot_id.as_str()
             }
+            Self::OwnedDocumentOverwrite { grant, .. } => {
+                grant.source_proof.receiver.provenance.snapshot_id.as_str()
+            }
         }
     }
 
@@ -188,6 +201,7 @@ impl ExecutionObservation {
             Self::Native { observation } => observation.session_epoch,
             Self::Browser { observation } => observation.session_epoch(),
             Self::OwnedFirstSave { grant, .. } => grant.scope.session_epoch,
+            Self::OwnedDocumentOverwrite { grant, .. } => grant.scope.session_epoch,
         }
     }
 
@@ -195,7 +209,8 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => &observation.surface,
             Self::Browser { observation } => observation.surface(),
-            Self::OwnedFirstSave { surface, .. } => surface,
+            Self::OwnedFirstSave { surface, .. }
+            | Self::OwnedDocumentOverwrite { surface, .. } => surface,
         }
     }
 
@@ -204,6 +219,7 @@ impl ExecutionObservation {
             Self::Native { observation } => &observation.target_ref,
             Self::Browser { observation } => observation.target_ref(),
             Self::OwnedFirstSave { grant, .. } => &grant.source_proof.target_ref,
+            Self::OwnedDocumentOverwrite { grant, .. } => grant.source_proof.binding.as_str(),
         }
     }
 
@@ -212,6 +228,7 @@ impl ExecutionObservation {
             Self::Native { observation } => &observation.clock_domain,
             Self::Browser { observation } => observation.clock_domain(),
             Self::OwnedFirstSave { grant, .. } => &grant.source_proof.read.clock_domain,
+            Self::OwnedDocumentOverwrite { grant, .. } => &grant.scope.clock_domain,
         }
     }
 
@@ -220,6 +237,9 @@ impl ExecutionObservation {
             Self::Native { observation } => observation.source_sequence,
             Self::Browser { observation } => observation.source_sequence(),
             Self::OwnedFirstSave { grant, .. } => grant.source_proof.read.source_sequence,
+            Self::OwnedDocumentOverwrite { grant, .. } => {
+                grant.source_proof.receiver.provenance.source_sequence
+            }
         }
     }
 
@@ -228,6 +248,7 @@ impl ExecutionObservation {
             Self::Native { observation } => observation.observed_ms,
             Self::Browser { observation } => observation.observed_ms(),
             Self::OwnedFirstSave { grant, .. } => grant.source_proof.read.observed_ms,
+            Self::OwnedDocumentOverwrite { grant, .. } => grant.source_proof.snapshot_observed_ms,
         }
     }
 
@@ -236,6 +257,7 @@ impl ExecutionObservation {
             Self::Native { observation } => observation.valid_until_ms,
             Self::Browser { observation } => observation.valid_until_ms(),
             Self::OwnedFirstSave { grant, .. } => grant.expires_ms,
+            Self::OwnedDocumentOverwrite { grant, .. } => grant.expires_ms,
         }
     }
 
@@ -243,7 +265,9 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => observation.freshness,
             Self::Browser { observation } => observation.freshness(),
-            Self::OwnedFirstSave { .. } => SourceFreshness::Verified,
+            Self::OwnedFirstSave { .. } | Self::OwnedDocumentOverwrite { .. } => {
+                SourceFreshness::Verified
+            }
         }
     }
 
@@ -251,7 +275,9 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => observation.execution_domain,
             Self::Browser { .. } => ExecutionDomain::HeadlessBrowser,
-            Self::OwnedFirstSave { .. } => ExecutionDomain::ForegroundNative,
+            Self::OwnedFirstSave { .. } | Self::OwnedDocumentOverwrite { .. } => {
+                ExecutionDomain::ForegroundNative
+            }
         }
     }
 
@@ -260,6 +286,7 @@ impl ExecutionObservation {
             Self::Native { observation } => observation.purpose,
             Self::Browser { .. } => ObservationPurpose::HeadlessBrowserAction,
             Self::OwnedFirstSave { .. } => ObservationPurpose::OwnedFirstSave,
+            Self::OwnedDocumentOverwrite { .. } => ObservationPurpose::OwnedDocumentOverwrite,
         }
     }
 
@@ -267,20 +294,25 @@ impl ExecutionObservation {
         match self {
             Self::Native { observation } => &observation.dependencies,
             Self::Browser { observation } => observation.dependencies(),
-            Self::OwnedFirstSave { dependencies, .. } => dependencies,
+            Self::OwnedFirstSave { dependencies, .. }
+            | Self::OwnedDocumentOverwrite { dependencies, .. } => dependencies,
         }
     }
 
     pub fn native(&self) -> Option<&Observation> {
         match self {
             Self::Native { observation } => Some(observation),
-            Self::Browser { .. } | Self::OwnedFirstSave { .. } => None,
+            Self::Browser { .. }
+            | Self::OwnedFirstSave { .. }
+            | Self::OwnedDocumentOverwrite { .. } => None,
         }
     }
 
     pub fn browser(&self) -> Option<&BrowserExecutionObservation> {
         match self {
-            Self::Native { .. } | Self::OwnedFirstSave { .. } => None,
+            Self::Native { .. }
+            | Self::OwnedFirstSave { .. }
+            | Self::OwnedDocumentOverwrite { .. } => None,
             Self::Browser { observation } => Some(observation),
         }
     }
@@ -288,7 +320,14 @@ impl ExecutionObservation {
     pub fn owned_first_save_grant(&self) -> Option<&OwnedFirstSaveOneShotGrant> {
         match self {
             Self::OwnedFirstSave { grant, .. } => Some(grant),
-            Self::Native { .. } | Self::Browser { .. } => None,
+            Self::Native { .. } | Self::Browser { .. } | Self::OwnedDocumentOverwrite { .. } => None,
+        }
+    }
+
+    pub fn owned_document_overwrite_grant(&self) -> Option<&OwnedDocumentOverwriteOneShotGrant> {
+        match self {
+            Self::OwnedDocumentOverwrite { grant, .. } => Some(grant),
+            Self::Native { .. } | Self::Browser { .. } | Self::OwnedFirstSave { .. } => None,
         }
     }
 
@@ -303,6 +342,17 @@ impl ExecutionObservation {
             } => {
                 grant.validate()?;
                 require_nonempty("surface.id", &surface.id)?;
+                validate_dependencies(dependencies)
+            }
+            Self::OwnedDocumentOverwrite {
+                grant,
+                surface,
+                dependencies,
+            } => {
+                grant.validate()?;
+                if surface != &grant.source_proof.surface {
+                    return Err("overwrite observation differs from the bound Source surface".into());
+                }
                 validate_dependencies(dependencies)
             }
         }
@@ -1194,6 +1244,9 @@ impl Observation {
         }
         if self.purpose == ObservationPurpose::OwnedFirstSave {
             return Err("owned first-save evidence must use its typed observation variant".into());
+        }
+        if self.purpose == ObservationPurpose::OwnedDocumentOverwrite {
+            return Err("owned overwrite evidence must use its typed observation variant".into());
         }
         if matches!(
             self.execution_domain,
@@ -3516,6 +3569,33 @@ mod tests {
         action.binding_proof = Some(changed_proof);
         assert!(action.validate().is_ok());
         assert!(action.validate_against_observation(&observation).is_err());
+    }
+
+    #[test]
+    fn owned_overwrite_requires_typed_foreground_evidence() {
+        let purpose = ObservationPurpose::OwnedDocumentOverwrite;
+        assert_eq!(
+            serde_json::to_value(purpose).unwrap(),
+            "owned_document_overwrite"
+        );
+        assert!(purpose.supports_execution_domain(ExecutionDomain::ForegroundNative));
+        assert!(!purpose.supports_execution_domain(ExecutionDomain::Simulated));
+        assert!(!purpose.supports_execution_domain(ExecutionDomain::BackgroundAx));
+        assert!(!purpose.supports_execution_domain(ExecutionDomain::HeadlessBrowser));
+        assert!(!purpose.supports_execution_domain(ExecutionDomain::AppIntegration));
+
+        let mut native = modal_parent_activation_observation();
+        native.validate().unwrap();
+        native.purpose = purpose;
+        let observation = ExecutionObservation::from(native);
+        assert!(observation.owned_document_overwrite_grant().is_none());
+        assert!(observation.validate().is_err());
+        assert!(serde_json::from_value::<ExecutionObservation>(serde_json::json!({
+            "kind": "owned_document_overwrite",
+            "surface": { "id": "surface", "epoch": 1 },
+            "dependencies": {}
+        }))
+        .is_err());
     }
 
     #[test]
