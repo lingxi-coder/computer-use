@@ -640,6 +640,83 @@ fn a_stop_releases_held_input_without_waiting_for_anything() {
 }
 
 #[test]
+fn a_stop_attempts_every_release_and_only_retries_outstanding_inputs() {
+    let mut core = production_with_held();
+    let permit = ready(&mut core, "root", "target");
+    let mut holding = intent(
+        &core,
+        &permit,
+        "root",
+        "hold",
+        vec![
+            step(0, Primitive::KeyDown { key: "A".into() }),
+            step(1, Primitive::KeyDown { key: "W".into() }),
+        ],
+    );
+    holding.binding_fingerprint = None;
+    holding.binding_proof = None;
+    start(&mut core, holding);
+    core.advance_to(1).unwrap();
+    assert_eq!(core.held_input_count(), 2);
+    core.backend_mut().fail_next_release();
+
+    let ack = core.stop(&stop_all("stop"));
+    assert_eq!(ack.cleanup, ReleaseStatus::Failed);
+    assert!(core.is_isolated());
+    assert_eq!(core.held_input_count(), 1);
+    assert_eq!(core.backend().held_tokens(), ["key:A"]);
+    let failed = receipt(&core, "hold");
+    assert_eq!(failed.status, ReceiptStatus::Unknown);
+    assert_eq!(failed.release_status, ReleaseStatus::Failed);
+    assert_eq!(failed.submitted.iter().filter(|e| e.cleanup()).count(), 1);
+
+    core.recover_channel().unwrap();
+    assert!(core.backend().held_tokens().is_empty());
+    assert_eq!(core.held_input_count(), 0);
+    assert_eq!(
+        core.backend().events().iter().filter(|e| e.cleanup).count(),
+        2
+    );
+    assert_eq!(
+        receipt(&core, "hold").release_status,
+        ReleaseStatus::Released
+    );
+    assert_eq!(core.permit_state(&permit.id), Some(PermitState::Revoked));
+}
+
+#[test]
+fn stop_all_still_reports_unreleased_input_from_a_cancelled_root() {
+    let mut core = production_with_held();
+    let permit = ready(&mut core, "root", "target");
+    let mut holding = intent(
+        &core,
+        &permit,
+        "root",
+        "hold",
+        vec![step(0, Primitive::KeyDown { key: "W".into() })],
+    );
+    holding.binding_fingerprint = None;
+    holding.binding_proof = None;
+    start(&mut core, holding);
+    core.backend_mut().set_release_failure(true);
+    let mut cancel = stop_all("cancel");
+    cancel.disposition = StopDisposition::Cancel;
+    assert_eq!(core.stop(&cancel).cleanup, ReleaseStatus::Failed);
+    assert_eq!(
+        core.stop(&stop_all("stop again")).cleanup,
+        ReleaseStatus::Failed
+    );
+    assert_eq!(core.held_input_count(), 1);
+
+    core.backend_mut().set_release_failure(false);
+    core.recover_channel().unwrap();
+    assert_eq!(
+        core.stop(&stop_all("after recovery")).cleanup,
+        ReleaseStatus::NotNeeded
+    );
+}
+
+#[test]
 fn an_unconfirmed_release_during_a_stop_is_reported_and_isolates_the_channel() {
     let mut core = production_with_held();
     let permit = ready(&mut core, "root", "target");

@@ -158,6 +158,9 @@ export class ScheduleService {
     if (this.closed) return Promise.resolve();
     const generation = ++this.lifecycleGeneration;
     this.suspended = true;
+    // A pending resume belongs to the previous sleep cycle. Its generation
+    // guard prevents rearming, and activeTick still owns any work it started.
+    this.resumeTask = null;
     this.disarmTimer();
     const pending = this.activeTick;
     const task = pending ? pending.catch((error: unknown) => this.reportError(error)).then(() => undefined) : Promise.resolve();

@@ -181,6 +181,30 @@ test('wake checks only the latest due occurrence and does not burst after sleep'
   assert.equal(timers.count, 1);
 });
 
+test('a new wake supersedes a pending wake from the previous sleep cycle', async (context) => {
+  const files = databasePath();
+  context.after(() => rmSync(files.directory, { recursive: true, force: true }));
+  const timers = new ManualTimers();
+  let ticks = 0;
+  const service = new ScheduleService({
+    databasePath: files.path,
+    admission: schedulePort(),
+    timers,
+    onTick: () => { ticks += 1; },
+  });
+  context.after(() => service.close());
+  await service.start();
+  await service.suspend();
+  const firstWake = service.resume();
+  const nextSleep = service.suspend();
+  const latestWake = service.resume();
+  assert.equal(service.resume(), latestWake, 'duplicate wake requests share the current tick');
+  await Promise.all([firstWake, nextSleep, latestWake]);
+  assert.equal(service.snapshot().suspended, false);
+  assert.equal(ticks, 1);
+  assert.equal(timers.count, 1);
+});
+
 test('close latches admissions, waits for an in-flight tick, then closes the database', async (context) => {
   const files = databasePath();
   context.after(() => rmSync(files.directory, { recursive: true, force: true }));
@@ -227,6 +251,26 @@ test('close latches admissions, waits for an in-flight tick, then closes the dat
     reopened.close();
   }
   now += 1;
+});
+
+test('concurrent schedule creation cannot exceed the durable startup limit', async (context) => {
+  const files = databasePath();
+  context.after(() => rmSync(files.directory, { recursive: true, force: true }));
+  const options = { databasePath: files.path, admission: schedulePort(), timers: new ManualTimers() };
+  const service = new ScheduleService(options);
+  context.after(() => service.close());
+  await service.start();
+  const creations = Array.from({ length: 129 }, (_, index) => service.activate(onceSchedule(`once-${index}`, 1)));
+  const results = await Promise.allSettled(creations);
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 128);
+  await service.setActive('once-0', false);
+  await service.close();
+
+  const reopened = new ScheduleService(options);
+  context.after(() => reopened.close());
+  await reopened.start();
+  assert.equal(reopened.list().length, 128);
+  assert.equal(reopened.list().find(schedule => schedule.id === 'once-0')?.active, false);
 });
 
 test('trigger history query is newest-first and bounded', async (context) => {

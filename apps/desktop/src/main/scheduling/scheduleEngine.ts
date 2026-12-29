@@ -69,7 +69,7 @@ export type ScheduleTickResult = ScheduleOccurrence & {
   status: 'fired' | 'missed' | 'workflow_active' | 'duplicate' | 'dispatch_failed' | 'stale';
 };
 
-const MAX_SCHEDULES = 128;
+export const MAX_SCHEDULES = 128;
 const MAX_ID_LENGTH = 128;
 const MIN_INTERVAL_MS = 60_000;
 const MAX_INTERVAL_MS = 365 * 24 * 60 * 60 * 1000;
@@ -127,7 +127,7 @@ export function validateSchedule(value: unknown): ScheduleDefinition {
   const invalid = () => new Error('Invalid schedule definition.');
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid();
   const row = value as Record<string, unknown>;
-const allowed = new Set(['id', 'version', 'workflow_id', 'workflow_version', 'active', 'recurrence']);
+  const allowed = new Set(['id', 'version', 'workflow_id', 'workflow_version', 'active', 'recurrence']);
   if (Object.keys(row).length !== allowed.size || Object.keys(row).some((key) => !allowed.has(key))) throw invalid();
   if (typeof row.id !== 'string' || !ID_PATTERN.test(row.id) || row.id.length > MAX_ID_LENGTH
     || typeof row.workflow_id !== 'string' || !ID_PATTERN.test(row.workflow_id)
@@ -289,7 +289,9 @@ function nextRecurringOccurrences(schedule: ScheduleDefinition, afterMs: number,
     return Array.from({ length: count }, (_, index) => first + index * recurrence.every_ms).filter(validEpoch);
   }
 
-  const localStart = localDateAt(afterMs, recurrence.time_zone);
+  const localAfter = localDateAt(afterMs, recurrence.time_zone);
+  const firstAllowed = recurrence.start_date ? parseDate(recurrence.start_date) : null;
+  const localStart = firstAllowed && compareDate(firstAllowed, localAfter) > 0 ? firstAllowed : localAfter;
   const candidates = recurrenceCandidates(schedule, localStart, MAX_LOCAL_DATE_SCAN_DAYS, afterMs, count);
   return candidates.slice(0, count);
 }

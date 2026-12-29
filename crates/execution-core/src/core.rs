@@ -2215,7 +2215,7 @@ impl<B: InputBackend> ExecutionCore<B> {
                 state.fenced = true;
             }
         }
-        let owed_before = self.owned_in_scope(&roots);
+        let owed_before = self.has_owned_input(&command.scope);
         let seq = self.latch.latch(command.disposition, &roots);
         let code = if command.source == StopSource::HumanInput {
             FailureCode::HumanInputDetected
@@ -2240,12 +2240,12 @@ impl<B: InputBackend> ExecutionCore<B> {
             }
         }
         self.enforce_guards();
-        let cleanup = if owed_before == 0 {
+        let cleanup = if !owed_before {
             ReleaseStatus::NotNeeded
-        } else if self.owned_in_scope(&roots) == 0 {
-            ReleaseStatus::Released
-        } else {
+        } else if self.has_owned_input(&command.scope) {
             ReleaseStatus::Failed
+        } else {
+            ReleaseStatus::Released
         };
         let ack = StopAck {
             stop_seq: seq,
@@ -2368,20 +2368,16 @@ impl<B: InputBackend> ExecutionCore<B> {
         }
     }
 
-    /// Held inputs owned by records that belong to these roots.
-    fn owned_in_scope(&self, roots: &[String]) -> usize {
-        self.ledger
-            .record_keys()
-            .iter()
-            .filter(|key| {
-                self.records.get(*key).is_some_and(|record| {
-                    roots
-                        .iter()
-                        .any(|root| root.as_str() == record.intent.task_id())
-                })
-            })
-            .map(|key| self.ledger.tokens_of(key).len())
-            .sum()
+    /// A cancelled root can still owe releases after a failed cleanup.
+    fn has_owned_input(&self, scope: &StopScope) -> bool {
+        match scope {
+            StopScope::All => !self.ledger.is_empty(),
+            StopScope::Root { root_id } => self.ledger.record_keys().iter().any(|key| {
+                self.records
+                    .get(key)
+                    .is_some_and(|record| record.intent.task_id() == root_id)
+            }),
+        }
     }
 
     fn check_latch(&self, acked_stop_seq: u64, root: &str) -> Result<(), Denial> {
@@ -4459,15 +4455,9 @@ impl<B: InputBackend> ExecutionCore<B> {
                 }
             }
             OwnedDocumentOverwriteStage::SaveDocument => {
-                if attempt.save_intent_id.as_deref() != Some(receipt.intent_id.as_str())
-                    || attempt.edit_receipt.is_none()
-                    || receipt.input_end_ms.is_none()
-                    || receipt.submitted.len() != 1
-                {
-                    attempt.fenced = true;
-                } else {
-                    attempt.fenced = true;
-                }
+                // Save is the last one-shot stage. Even a successful save
+                // permanently consumes the attempt.
+                attempt.fenced = true;
             }
         }
     }
@@ -4477,6 +4467,7 @@ impl<B: InputBackend> ExecutionCore<B> {
         if tokens.is_empty() {
             return true;
         }
+        let mut released_all = true;
         for token in tokens {
             let release = self
                 .ledger
@@ -4489,10 +4480,9 @@ impl<B: InputBackend> ExecutionCore<B> {
                         reason: "input release could not be confirmed".into(),
                     });
                 }
-                if let Some(record) = self.records.get_mut(key) {
-                    record.receipt.release_status = ReleaseStatus::Failed;
-                }
-                return false;
+                // Leave this token for recovery and still try the others.
+                released_all = false;
+                continue;
             }
             self.ledger.take(&token);
             if let Some(record) = self.records.get_mut(key) {
@@ -4501,11 +4491,17 @@ impl<B: InputBackend> ExecutionCore<B> {
                     primitive: release,
                     cleanup: true,
                 });
-                record.receipt.release_status = ReleaseStatus::Released;
                 record.receipt.at_ms = self.now_ms;
             }
         }
-        true
+        if let Some(record) = self.records.get_mut(key) {
+            record.receipt.release_status = if released_all {
+                ReleaseStatus::Released
+            } else {
+                ReleaseStatus::Failed
+            };
+        }
+        released_all
     }
 
     fn complete_ended_action(&mut self) {

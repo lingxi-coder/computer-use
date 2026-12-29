@@ -32,6 +32,7 @@ pub struct SimBackend {
     faults: BTreeMap<u64, SimFault>,
     submission_calls: u64,
     release_failure: bool,
+    fail_next_release: bool,
     hit_test: SimHitTest,
 }
 
@@ -49,6 +50,7 @@ impl SimBackend {
             faults: BTreeMap::new(),
             submission_calls: 0,
             release_failure: false,
+            fail_next_release: false,
             hit_test: SimHitTest::Match,
         }
     }
@@ -69,6 +71,11 @@ impl SimBackend {
 
     pub fn set_release_failure(&mut self, fail: bool) {
         self.release_failure = fail;
+    }
+
+    /// Fail just one cleanup operation while allowing the remaining releases.
+    pub fn fail_next_release(&mut self) {
+        self.fail_next_release = true;
     }
 
     /// Fail the `call_index`-th submission that reaches the backend (1-based).
@@ -150,7 +157,7 @@ impl InputBackend for SimBackend {
     }
 
     fn release(&mut self, at_ms: u64, release: &Primitive) -> Result<(), ReleaseFailure> {
-        if self.release_failure {
+        if std::mem::take(&mut self.fail_next_release) || self.release_failure {
             return Err(ReleaseFailure);
         }
         self.apply(at_ms, release.clone(), true, None);

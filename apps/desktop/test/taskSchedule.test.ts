@@ -81,6 +81,21 @@ test('interval previews return the next three stable fire times', () => {
   ]);
 });
 
+test('recurring previews begin at a future start date beyond the scan window', () => {
+  const recurrence = {
+    start_date: '2029-01-01', time: { hour: 9, minute: 0 }, time_zone: 'Asia/Shanghai',
+  };
+  const after = Date.parse('2026-01-02T12:00:00Z');
+  const daily = intervalSchedule({ recurrence: { ...recurrence, kind: 'daily' } });
+  const weekly = intervalSchedule({ recurrence: { ...recurrence, kind: 'weekly', weekdays: [2] } });
+  assert.deepEqual(previewSchedule(daily, after).map((item) => item.fire_time_ms), [
+    Date.parse('2029-01-01T01:00:00Z'), Date.parse('2029-01-02T01:00:00Z'), Date.parse('2029-01-03T01:00:00Z'),
+  ]);
+  assert.deepEqual(previewSchedule(weekly, after).map((item) => item.fire_time_ms), [
+    Date.parse('2029-01-02T01:00:00Z'), Date.parse('2029-01-09T01:00:00Z'), Date.parse('2029-01-16T01:00:00Z'),
+  ]);
+});
+
 test('daily schedules skip nonexistent DST wall times', () => {
   const schedule: ScheduleDefinition = {
     id: 'spring-daily', version: 4, workflow_id: 'workflow-a', workflow_version: 2, active: true,

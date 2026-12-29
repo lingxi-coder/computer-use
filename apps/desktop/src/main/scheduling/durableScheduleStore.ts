@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import {
+  MAX_SCHEDULES,
   validateSchedule,
   type ScheduleDefinition,
   type ScheduleStore,
@@ -121,6 +122,12 @@ export class SQLiteScheduleStore implements ScheduleStore {
         this.database.prepare('UPDATE schedules SET version = ?, definition_json = ? WHERE id = ?')
           .run(schedule.version, definition, schedule.id);
       } else {
+        // Concurrent activations can all pass the engine's in-memory check
+        // before the saved definitions are published. Enforce the same limit
+        // under the write transaction so the store always reopens.
+        if (this.database.prepare('SELECT 1 FROM schedules LIMIT 1 OFFSET ?').get(MAX_SCHEDULES - 1)) {
+          throw new Error('The schedule limit has been reached.');
+        }
         this.database.prepare('INSERT INTO schedules (id, version, definition_json) VALUES (?, ?, ?)')
           .run(schedule.id, schedule.version, definition);
       }
