@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { KeychainStore, ModelStub } from './providerFixtures.js';
 import test from 'node:test';
 import type {
-  ModelAuthorizationStatus,
   ModelPurpose,
   ModelProviderDefinition,
   ModelRoute,
   ProviderModel,
-  SavedModelConnection,
 } from '@computer-use/desktop-api';
-import { ModelAccess, type ModelKeyStore } from '../src/main/modelAccess.js';
+import { ModelAccess } from '../src/main/modelAccess.js';
 import { connectionId } from '../src/main/modelKeyStore.js';
 import type { ModelCredential } from '../src/main/modelBootstrap.js';
 import { ProviderSettings, type ProviderCredential } from '../src/main/providerSettings.js';
@@ -38,58 +36,8 @@ const openAiOAuth: ModelProviderDefinition = {
   auth: 'openai_oauth', models: [{ id: 'gpt-account-test', label: 'Account model', selectable: true }], directory_supported: false,
 };
 
-class Store implements ModelKeyStore {
-  available = true;
-  readonly rows: SavedModelConnection[] = [];
-  readonly keys = new Map<string, string>();
-  readonly calls: string[] = [];
-  async list(): Promise<SavedModelConnection[]> { this.calls.push('list'); return structuredClone(this.rows); }
-  async save(route: ModelRoute, key: string): Promise<SavedModelConnection> {
-    this.calls.push('save');
-    const saved = { id: connectionId(route), route: structuredClone(route) };
-    this.keys.set(saved.id, key);
-    const index = this.rows.findIndex((row) => row.id === saved.id);
-    if (index >= 0) this.rows.splice(index, 1);
-    this.rows.push(saved);
-    return structuredClone(saved);
-  }
-  async load(id: string): Promise<{ route: ModelRoute; api_key: string } | null> {
-    this.calls.push('load');
-    const row = this.rows.find((item) => item.id === id);
-    const key = this.keys.get(id);
-    return row && key ? { route: structuredClone(row.route), api_key: key } : null;
-  }
-  async forget(id: string): Promise<void> {
-    this.calls.push('forget');
-    this.keys.delete(id);
-    const index = this.rows.findIndex((row) => row.id === id);
-    if (index >= 0) this.rows.splice(index, 1);
-  }
-}
-
-class ModelStub extends EventEmitter {
-  authorization: ModelAuthorizationStatus = {
-    phase: 'not_configured', route: null, credential_kind: null, storage: null,
-    authorized_purposes: [], can_authorize: true, can_save: true, planning_available: false,
-    saved: [], reason: null,
-  };
-  providerConnectionId: string | null = null;
-  readonly activations: Array<{ route: ModelRoute; credential: ModelCredential; purposes: ModelPurpose[] }> = [];
-  revoked = 0;
-  async activateProvider(route: ModelRoute, credential: ModelCredential, purposes: ModelPurpose[], storage: 'memory' | 'keychain', providerConnectionId: string): Promise<void> {
-    this.activations.push({ route: structuredClone(route), credential: structuredClone(credential), purposes: [...purposes] });
-    this.providerConnectionId = providerConnectionId;
-    this.authorization = { ...this.authorization, phase: 'authorized', route: structuredClone(route),
-      credential_kind: credential.kind, storage, authorized_purposes: [...purposes] };
-    this.emit('status', this.authorization);
-  }
-  async revoke(): Promise<void> {
-    this.revoked += 1;
-    this.providerConnectionId = null;
-    this.authorization = { ...this.authorization, phase: 'not_configured', route: null,
-      credential_kind: null, storage: null, authorized_purposes: [] };
-    this.emit('status', this.authorization);
-  }
+class Store extends KeychainStore {
+  readonly keys = this.values;
 }
 
 function setup(options: {

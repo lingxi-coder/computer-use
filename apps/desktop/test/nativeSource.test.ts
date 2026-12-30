@@ -190,28 +190,33 @@ test('initial row scope uses an independent read-only Source window and forwards
   } finally { f.dispose(); }
 });
 
+function listPopupFixture() {
+  const profile: FrozenTaskProfile = {
+    catalog_id: 'a'.repeat(64), goals_sha256: 'b'.repeat(64), seed: 1, selector: 'c'.repeat(64),
+    source_freeze_sha256: 'd'.repeat(64), source_request_sha256: 'e'.repeat(64), suite: 'fixture', task_id: 'LIST-04',
+  };
+  const tableScope: RowTableScope = {
+    scroll_path: [
+      { role: 'ax_scroll_area', label: 'Preferences content' },
+      { role: 'ax_scroll_area', label: 'Records' },
+    ],
+    column_headers: ['Record', 'Status', 'Updated'],
+  };
+  const allowedScope: AllowedRowEditScope = {
+    application: 'Interaction Fixture',
+    target: { table_scope: tableScope, conditions: [
+      { column_name: 'Record', value: { type: 'text', value: 'North team record 01' } },
+    ] },
+    editor: 'Status', desired: 'Reviewed', no_unrelated_rows: true, no_unrelated_controls: true,
+  };
+  const rowPopupScope = rowPopupScopeForFrozenTask(profile, allowedScope);
+  return { profile, tableScope, rowPopupScope };
+}
+
 test('LIST-04 Source popup ceiling is projected from a frozen seed-bound goal and stays read-only', () => {
   const f = fixture();
   try {
-    const profile: FrozenTaskProfile = {
-      catalog_id: 'a'.repeat(64), goals_sha256: 'b'.repeat(64), seed: 1, selector: 'c'.repeat(64),
-      source_freeze_sha256: 'd'.repeat(64), source_request_sha256: 'e'.repeat(64), suite: 'fixture', task_id: 'LIST-04',
-    };
-    const tableScope: RowTableScope = {
-      scroll_path: [
-        { role: 'ax_scroll_area', label: 'Preferences content' },
-        { role: 'ax_scroll_area', label: 'Records' },
-      ],
-      column_headers: ['Record', 'Status', 'Updated'],
-    };
-    const allowedScope: AllowedRowEditScope = {
-      application: 'Interaction Fixture',
-      target: { table_scope: tableScope, conditions: [
-        { column_name: 'Record', value: { type: 'text', value: 'North team record 01' } },
-      ] },
-      editor: 'Status', desired: 'Reviewed', no_unrelated_rows: true, no_unrelated_controls: true,
-    };
-    const rowPopupScope = rowPopupScopeForFrozenTask(profile, allowedScope);
+    const { profile, tableScope, rowPopupScope } = listPopupFixture();
     const readOnly = validateNativeSource({
       helperPath: f.helperPath, bundleId: 'com.lingxi.computer-user.mvp-fixture', pid: 42,
       sourceReadWindowId: 'window-9', tableScope, rowPopupScope,
@@ -313,25 +318,7 @@ test('MODAL Source configuration is a fixed-parent, mutually exclusive observati
 test('Native Source rejects a popup ceiling without its matching fixed row table and registered fixture process', () => {
   const f = fixture();
   try {
-    const profile: FrozenTaskProfile = {
-      catalog_id: 'a'.repeat(64), goals_sha256: 'b'.repeat(64), seed: 1, selector: 'c'.repeat(64),
-      source_freeze_sha256: 'd'.repeat(64), source_request_sha256: 'e'.repeat(64), suite: 'fixture', task_id: 'LIST-04',
-    };
-    const tableScope: RowTableScope = {
-      scroll_path: [
-        { role: 'ax_scroll_area', label: 'Preferences content' },
-        { role: 'ax_scroll_area', label: 'Records' },
-      ],
-      column_headers: ['Record', 'Status', 'Updated'],
-    };
-    const allowedScope: AllowedRowEditScope = {
-      application: 'Interaction Fixture',
-      target: { table_scope: tableScope, conditions: [
-        { column_name: 'Record', value: { type: 'text', value: 'North team record 01' } },
-      ] },
-      editor: 'Status', desired: 'Reviewed', no_unrelated_rows: true, no_unrelated_controls: true,
-    };
-    const rowPopupScope = rowPopupScopeForFrozenTask(profile, allowedScope);
+    const { tableScope, rowPopupScope } = listPopupFixture();
     assert.throws(() => validateNativeSource({ helperPath: f.helperPath,
       bundleId: 'com.lingxi.computer-user.mvp-fixture', pid: 42, tableScope, rowPopupScope }), /Source-only fixed window/);
     assert.throws(() => validateNativeSource({ helperPath: f.helperPath,

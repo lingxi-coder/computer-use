@@ -21,10 +21,10 @@ use interaction_contracts::desktop::decision::{
 };
 use interaction_contracts::desktop::device::{
     BackendKind, CapabilityManifest, CapabilityState, CommandAck, DependencyVersions, DeviceEvent,
-    DeviceEventKind, ExecutionDomainCapability, GrantOutcome, Observation, Receipt, ReceiptStatus,
-    ReleaseStatus, StopCommand, StopDisposition, StopScope, StopSource, SurfaceRef,
+    DeviceEventKind, GrantOutcome, Observation, Receipt, ReceiptStatus, ReleaseStatus, StopCommand,
+    StopDisposition, StopScope, StopSource, SurfaceRef,
 };
-use interaction_contracts::desktop::domain::{DomainAction, ExecutionDomain};
+use interaction_contracts::desktop::domain::ExecutionDomain;
 use interaction_contracts::desktop::operator::{OperatorCommand, RunMode, UiProjection};
 use interaction_contracts::desktop::planning::PlanningRequest;
 use interaction_contracts::desktop::primitive::{Primitive, PrimitivePolicy};
@@ -39,58 +39,9 @@ use interaction_engine::tasks::TaskConfig;
 use sim_world::app::{Applied, ApplyEffect, SimApp, SnapshotMeta};
 use sim_world::policy::{ScriptedPlanner, ScriptedTeacher};
 
-/// Build a closed five-slot capability vector for the selected fixture trust
-/// profile. This file is also included directly by desktop-host tests, so the
-/// helper lives beside the shared world rather than in its caller's module.
-pub fn domain_capabilities_for_test_profile(
-    active_domain: ExecutionDomain,
-) -> Vec<ExecutionDomainCapability> {
-    ExecutionDomain::ALL
-        .into_iter()
-        .map(|domain| {
-            let actions = if domain == active_domain {
-                match domain {
-                    ExecutionDomain::ForegroundNative => vec![
-                        DomainAction::NativePointer,
-                        DomainAction::NativeKeyboard,
-                        DomainAction::NativeScroll,
-                        DomainAction::WindowActivation,
-                        DomainAction::ForegroundAx,
-                    ],
-                    ExecutionDomain::BackgroundAx => vec![DomainAction::BackgroundAxPress],
-                    ExecutionDomain::HeadlessBrowser => {
-                        vec![DomainAction::HeadlessBrowserAction]
-                    }
-                    ExecutionDomain::AppIntegration => {
-                        vec![DomainAction::AppIntegrationAction]
-                    }
-                    ExecutionDomain::Simulated => vec![DomainAction::SimulatedAction],
-                }
-            } else {
-                Vec::new()
-            };
-            let supported = matches!(
-                domain,
-                ExecutionDomain::ForegroundNative
-                    | ExecutionDomain::BackgroundAx
-                    | ExecutionDomain::Simulated
-            );
-            ExecutionDomainCapability {
-                domain,
-                state: if domain == active_domain && supported {
-                    CapabilityState::Available
-                } else {
-                    CapabilityState::Unavailable
-                },
-                actions: if domain == active_domain && supported {
-                    actions
-                } else {
-                    Vec::new()
-                },
-            }
-        })
-        .collect()
-}
+#[path = "profile.rs"]
+mod profile;
+pub use profile::domain_capabilities_for_test_profile;
 
 /// One input the simulated operating system received.
 #[derive(Debug, Clone)]

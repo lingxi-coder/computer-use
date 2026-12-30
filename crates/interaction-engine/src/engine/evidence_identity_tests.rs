@@ -1143,20 +1143,17 @@ fn source_session_replacement_and_disconnect_force_an_out_of_band_scope_clear() 
     assert!(!engine.state.refresh_pending());
 }
 
-#[test]
-fn clear_only_refresh_health_and_late_ack_do_not_create_a_business_wait() {
-    const EXPLICIT_REFRESH_REASON: &str =
-        "an explicit refresh invalidated the previous source stream";
+const EXPLICIT_REFRESH_REASON: &str = "an explicit refresh invalidated the previous source stream";
 
-    let mut engine = fixture_engine(false);
-    add_existing_permits(&mut engine);
-    engine.source_scope_command_state = SourceScopeCommandState::Scoped;
-    for source in [
-        SourceKind::Screenshot,
-        SourceKind::Ax,
-        SourceKind::AxObserver,
-        SourceKind::Ocr,
-    ] {
+const REFRESH_SOURCES: [SourceKind; 4] = [
+    SourceKind::Screenshot,
+    SourceKind::Ax,
+    SourceKind::AxObserver,
+    SourceKind::Ocr,
+];
+
+fn seed_source_health(engine: &mut Engine, stream_id: &str) {
+    for source in REFRESH_SOURCES {
         engine
             .state
             .note_health(
@@ -1167,7 +1164,7 @@ fn clear_only_refresh_health_and_late_ack_do_not_create_a_business_wait() {
                     at_ms: 11,
                     provenance: Some(SourceStamp {
                         session_epoch: 1,
-                        stream_id: "watch-before-clear".into(),
+                        stream_id: stream_id.into(),
                         source_sequence: 1,
                     }),
                 },
@@ -1175,6 +1172,60 @@ fn clear_only_refresh_health_and_late_ack_do_not_create_a_business_wait() {
             )
             .unwrap();
     }
+}
+
+fn invalidate_source_streams(engine: &mut Engine, stream_id: &str) {
+    for (sequence, source) in REFRESH_SOURCES.into_iter().enumerate() {
+        engine.now_ms = 20 + sequence as u64;
+        let at_ms = engine.now_ms;
+        engine
+            .on_health(SourceHealth {
+                source,
+                state: SourceState::Unavailable,
+                reason: Some(EXPLICIT_REFRESH_REASON.into()),
+                at_ms,
+                provenance: Some(SourceStamp {
+                    session_epoch: 1,
+                    stream_id: stream_id.into(),
+                    source_sequence: 2,
+                }),
+            })
+            .unwrap();
+    }
+}
+
+fn refreshing_ax_engine() -> Engine {
+    let mut engine = fixture_engine(false);
+    add_existing_permits(&mut engine);
+    install_frozen_row_scope(&mut engine);
+    engine
+        .state
+        .note_health(
+            SourceHealth {
+                source: SourceKind::Ax,
+                state: SourceState::Available,
+                reason: None,
+                at_ms: 11,
+                provenance: Some(SourceStamp {
+                    session_epoch: 1,
+                    stream_id: "watch".into(),
+                    source_sequence: 1,
+                }),
+            },
+            11,
+        )
+        .unwrap();
+    engine.now_ms = 12;
+    engine.send_refresh().unwrap();
+    engine
+}
+
+#[test]
+fn clear_only_refresh_health_and_late_ack_do_not_create_a_business_wait() {
+    let mut engine = fixture_engine(false);
+    add_existing_permits(&mut engine);
+    engine.source_scope_command_state = SourceScopeCommandState::Scoped;
+    seed_source_health(&mut engine, "watch-before-clear");
 
     engine.now_ms = 12;
     engine.clear_source_table_scope(true);
@@ -1189,31 +1240,7 @@ fn clear_only_refresh_health_and_late_ack_do_not_create_a_business_wait() {
     assert!(!engine.state.refresh_pending());
     engine.outputs.clear();
 
-    for (sequence, source) in [
-        SourceKind::Screenshot,
-        SourceKind::Ax,
-        SourceKind::AxObserver,
-        SourceKind::Ocr,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        engine.now_ms = 20 + sequence as u64;
-        let at_ms = engine.now_ms;
-        engine
-            .on_health(SourceHealth {
-                source,
-                state: SourceState::Unavailable,
-                reason: Some(EXPLICIT_REFRESH_REASON.into()),
-                at_ms,
-                provenance: Some(SourceStamp {
-                    session_epoch: 1,
-                    stream_id: "watch-before-clear".into(),
-                    source_sequence: 2,
-                }),
-            })
-            .unwrap();
-    }
+    invalidate_source_streams(&mut engine, "watch-before-clear");
     assert!(refresh_scopes(&engine).is_empty());
     assert!(!engine.state.refresh_pending());
     assert_eq!(
@@ -1247,36 +1274,10 @@ fn clear_only_refresh_health_and_late_ack_do_not_create_a_business_wait() {
 
 #[test]
 fn business_refresh_stream_restart_health_does_not_clear_its_frozen_scope() {
-    const EXPLICIT_REFRESH_REASON: &str =
-        "an explicit refresh invalidated the previous source stream";
-
     let mut engine = fixture_engine(false);
     add_existing_permits(&mut engine);
     install_frozen_row_scope(&mut engine);
-    for source in [
-        SourceKind::Screenshot,
-        SourceKind::Ax,
-        SourceKind::AxObserver,
-        SourceKind::Ocr,
-    ] {
-        engine
-            .state
-            .note_health(
-                SourceHealth {
-                    source,
-                    state: SourceState::Available,
-                    reason: None,
-                    at_ms: 11,
-                    provenance: Some(SourceStamp {
-                        session_epoch: 1,
-                        stream_id: "watch-before-refresh".into(),
-                        source_sequence: 1,
-                    }),
-                },
-                11,
-            )
-            .unwrap();
-    }
+    seed_source_health(&mut engine, "watch-before-refresh");
 
     engine.now_ms = 12;
     engine.send_refresh().unwrap();
@@ -1284,31 +1285,7 @@ fn business_refresh_stream_restart_health_does_not_clear_its_frozen_scope() {
     assert!(engine.state.refresh_pending());
     engine.outputs.clear();
 
-    for (sequence, source) in [
-        SourceKind::Screenshot,
-        SourceKind::Ax,
-        SourceKind::AxObserver,
-        SourceKind::Ocr,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        engine.now_ms = 20 + sequence as u64;
-        let at_ms = engine.now_ms;
-        engine
-            .on_health(SourceHealth {
-                source,
-                state: SourceState::Unavailable,
-                reason: Some(EXPLICIT_REFRESH_REASON.into()),
-                at_ms,
-                provenance: Some(SourceStamp {
-                    session_epoch: 1,
-                    stream_id: "watch-before-refresh".into(),
-                    source_sequence: 2,
-                }),
-            })
-            .unwrap();
-    }
+    invalidate_source_streams(&mut engine, "watch-before-refresh");
     assert!(refresh_scopes(&engine).is_empty());
     assert_eq!(
         engine.source_scope_command_state,
@@ -1342,28 +1319,7 @@ fn business_refresh_stream_restart_health_does_not_clear_its_frozen_scope() {
 
 #[test]
 fn real_unavailable_clears_once_while_pending_and_repeated_health_does_not_resend() {
-    let mut engine = fixture_engine(false);
-    add_existing_permits(&mut engine);
-    install_frozen_row_scope(&mut engine);
-    engine
-        .state
-        .note_health(
-            SourceHealth {
-                source: SourceKind::Ax,
-                state: SourceState::Available,
-                reason: None,
-                at_ms: 11,
-                provenance: Some(SourceStamp {
-                    session_epoch: 1,
-                    stream_id: "watch".into(),
-                    source_sequence: 1,
-                }),
-            },
-            11,
-        )
-        .unwrap();
-    engine.now_ms = 12;
-    engine.send_refresh().unwrap();
+    let mut engine = refreshing_ax_engine();
     engine.outputs.clear();
 
     engine.now_ms = 20;
@@ -1403,35 +1359,12 @@ fn real_unavailable_clears_once_while_pending_and_repeated_health_does_not_resen
 
 #[test]
 fn explicit_refresh_unavailable_without_a_pending_ack_is_treated_as_a_real_failure() {
-    let mut engine = fixture_engine(false);
-    add_existing_permits(&mut engine);
-    install_frozen_row_scope(&mut engine);
-    engine
-        .state
-        .note_health(
-            SourceHealth {
-                source: SourceKind::Ax,
-                state: SourceState::Available,
-                reason: None,
-                at_ms: 11,
-                provenance: Some(SourceStamp {
-                    session_epoch: 1,
-                    stream_id: "watch".into(),
-                    source_sequence: 1,
-                }),
-            },
-            11,
-        )
-        .unwrap();
-    engine.now_ms = 12;
-    engine.send_refresh().unwrap();
+    let mut engine = refreshing_ax_engine();
     let (generation, _) = last_refresh(&engine);
     engine.on_refresh_started(generation, true).unwrap();
     assert!(!engine.state.refresh_pending());
     engine.outputs.clear();
 
-    const EXPLICIT_REFRESH_REASON: &str =
-        "an explicit refresh invalidated the previous source stream";
     engine.now_ms = 20;
     engine
         .on_health(SourceHealth {

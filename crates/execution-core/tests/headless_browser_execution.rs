@@ -350,19 +350,10 @@ fn browser_text_intent(
     value: &str,
 ) -> BrowserActionIntent {
     BrowserActionIntent {
-        intent_id: id.into(),
-        attempt_id: format!("attempt-{id}"),
-        task_id: "root-browser".into(),
-        task_revision: 1,
-        root_epoch: 1,
-        session_epoch: core.session_epoch(),
-        permit,
-        evidence: Box::new(observation.clone()),
-        latest_start_ms: observation.binding.read_finished_ms() + 10,
-        duration_ms: 100,
         action: BrowserAction::SetText {
             value: value.into(),
         },
+        ..browser_intent(core, observation, permit, id)
     }
 }
 
@@ -945,12 +936,14 @@ fn browser_pending_unknown_isolated_and_duplicate_intent_is_not_replayed() {
     assert_eq!(core.backend().requests.len(), 1);
 }
 
-#[test]
-fn malformed_browser_completion_keeps_the_expected_submission_fenced() {
-    let (mut core, intent) = pending_browser_submission(19);
-    let session_epoch = core.session_epoch();
+fn queue_applied_reply(
+    core: &mut Core,
+    intent: &BrowserActionIntent,
+    session_epoch: u64,
+    sequence: u64,
+) {
     core.backend_mut().replies.push_back(SubmitCompletion {
-        sequence: 2,
+        sequence,
         session_epoch,
         intent_id: intent.intent_id.clone(),
         outcome: SubmitOutcome::Applied,
@@ -958,6 +951,13 @@ fn malformed_browser_completion_keeps_the_expected_submission_fenced() {
         input_end_ms: Some(106),
         failure_code: None,
     });
+}
+
+#[test]
+fn malformed_browser_completion_keeps_the_expected_submission_fenced() {
+    let (mut core, intent) = pending_browser_submission(19);
+    let session_epoch = core.session_epoch();
+    queue_applied_reply(&mut core, &intent, session_epoch, 2);
     core.advance_to(106).unwrap();
     assert_eq!(
         core.query_receipt(core.session_epoch(), &intent.intent_id)
@@ -968,15 +968,7 @@ fn malformed_browser_completion_keeps_the_expected_submission_fenced() {
     assert!(core.recover_channel().is_err());
     assert_eq!(core.backend().requests.len(), 1);
 
-    core.backend_mut().replies.push_back(SubmitCompletion {
-        sequence: 1,
-        session_epoch,
-        intent_id: intent.intent_id.clone(),
-        outcome: SubmitOutcome::Applied,
-        submitted_at_ms: Some(105),
-        input_end_ms: Some(106),
-        failure_code: None,
-    });
+    queue_applied_reply(&mut core, &intent, session_epoch, 1);
     core.advance_to(107).unwrap();
     let receipt = core
         .query_receipt(core.session_epoch(), &intent.intent_id)
@@ -994,15 +986,7 @@ fn malformed_browser_completion_keeps_the_expected_submission_fenced() {
 fn malformed_browser_completion_stays_fenced_until_mock_abandon_deadline() {
     let (mut core, intent) = pending_browser_submission(20);
     let session_epoch = core.session_epoch();
-    core.backend_mut().replies.push_back(SubmitCompletion {
-        sequence: 2,
-        session_epoch,
-        intent_id: intent.intent_id.clone(),
-        outcome: SubmitOutcome::Applied,
-        submitted_at_ms: Some(105),
-        input_end_ms: Some(106),
-        failure_code: None,
-    });
+    queue_applied_reply(&mut core, &intent, session_epoch, 2);
     core.advance_to(106).unwrap();
     assert!(core.recover_channel().is_err());
     assert_eq!(
@@ -1039,15 +1023,7 @@ fn malformed_browser_completion_stays_fenced_until_mock_abandon_deadline() {
 fn malformed_browser_reply_at_deadline_abandons_without_accepting_or_replaying() {
     let (mut core, intent) = pending_browser_submission(21);
     let session_epoch = core.session_epoch();
-    core.backend_mut().replies.push_back(SubmitCompletion {
-        sequence: 2,
-        session_epoch,
-        intent_id: intent.intent_id.clone(),
-        outcome: SubmitOutcome::Applied,
-        submitted_at_ms: Some(105),
-        input_end_ms: Some(106),
-        failure_code: None,
-    });
+    queue_applied_reply(&mut core, &intent, session_epoch, 2);
 
     let reply_deadline = 105 + intent.duration_ms + 500;
     // The fake backend records only the abandon hook; it does not prove real
@@ -1087,15 +1063,7 @@ fn browser_pending_stop_keeps_late_applied_result_unknown_without_replay() {
     );
 
     let session_epoch = core.session_epoch();
-    core.backend_mut().replies.push_back(SubmitCompletion {
-        sequence: 1,
-        session_epoch,
-        intent_id: intent.intent_id.clone(),
-        outcome: SubmitOutcome::Applied,
-        submitted_at_ms: Some(105),
-        input_end_ms: Some(106),
-        failure_code: None,
-    });
+    queue_applied_reply(&mut core, &intent, session_epoch, 1);
     core.advance_to(106).unwrap();
 
     assert_eq!(
@@ -1121,15 +1089,7 @@ fn browser_pending_lease_expiry_keeps_late_applied_result_unknown_without_replay
     );
 
     let session_epoch = core.session_epoch();
-    core.backend_mut().replies.push_back(SubmitCompletion {
-        sequence: 1,
-        session_epoch,
-        intent_id: intent.intent_id.clone(),
-        outcome: SubmitOutcome::Applied,
-        submitted_at_ms: Some(105),
-        input_end_ms: Some(106),
-        failure_code: None,
-    });
+    queue_applied_reply(&mut core, &intent, session_epoch, 1);
     core.advance_to(156).unwrap();
 
     assert_eq!(

@@ -2,6 +2,9 @@
 //! the real Engine, TaskRuntime and ExecutionCore own admission and receipts.
 
 mod common;
+#[path = "common/workflow.rs"]
+mod workflow;
+use workflow::click_at as navigation_click_at;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -13,105 +16,28 @@ use execution_core::backend::{
 };
 use execution_core::core::{CoreConfig, CoreEvent, ExecutionCore};
 use interaction_contracts::desktop::binding::instance_fingerprint;
-use interaction_contracts::desktop::device::{
-    BackendKind, CapabilityManifest, CapabilityState, CommandAck, GrantOutcome, PermitRef,
-};
+use interaction_contracts::desktop::device::PermitRef;
 use interaction_contracts::desktop::domain::ExecutionDomain;
 use interaction_contracts::desktop::effect::EffectClass;
 use interaction_contracts::desktop::ids::{ObjectRef, SemanticTargetRef};
 use interaction_contracts::desktop::operator::{OperatorCommand, RunMode, UiProjection};
 use interaction_contracts::desktop::planning::{
-    Dependency, GoalDraft, PlanBundle, PlanProposal, PlannerOutput, PlanningReason,
-    ScrollDirection, ScrollToSpec, Subgoal,
+    Dependency, GoalDraft, PlanBundle, PlanProposal, ScrollDirection, ScrollToSpec, Subgoal,
 };
-use interaction_contracts::desktop::primitive::{
-    Modifiers, MouseButton, Primitive, PrimitivePolicy,
-};
+use interaction_contracts::desktop::primitive::{Modifiers, MouseButton, Primitive};
 use interaction_contracts::desktop::source::{
-    AxActionName, FrameMeta, FrameProvenance, FrameStatus, FrameStreamInfo, GlobalFocusObservation,
-    ObjectIdentityContinuity, ObservationFact, Rect, ScrollAxisState, ScrollState,
-    StructureSnapshot, UiObject, UiValue,
+    AxActionName, GlobalFocusObservation, ObjectIdentityContinuity, ObservationFact, Rect,
+    ScrollAxisState, ScrollState, StructureSnapshot, UiObject, UiValue,
 };
 use interaction_contracts::desktop::task::{
     ConfirmationScope, ExpectedValue, RootState, TargetSpec,
 };
 use interaction_engine::engine::{Engine, EngineConfig, Input, Output};
 use interaction_engine::environment::pack::{AppPack, EffectRule};
-use interaction_engine::execution::{DeviceCommand, DeviceNotice, DeviceReply};
+use interaction_engine::execution::{DeviceCommand, DeviceNotice};
 use interaction_engine::infrastructure::storage::Storage;
 use interaction_engine::tasks::TaskConfig;
 use sim_world::app::{SimApp, SnapshotMeta};
-use sim_world::policy::ScriptedTeacher;
-
-/// Pair each synthetic foreground Source tree with a complete frame from its
-/// exact globally focused target window.
-fn frame_for_snapshot(snapshot: &StructureSnapshot) -> Option<FrameMeta> {
-    let window_id = snapshot
-        .global_focus
-        .known_window_for_app(&snapshot.app)?
-        .to_owned();
-    let window_frame = snapshot
-        .windows
-        .iter()
-        .find(|window| window.window_id == window_id)?
-        .frame;
-    let display_time_ns = snapshot
-        .observed_ms
-        .checked_mul(1_000_000)?
-        .checked_add(snapshot.source_sequence)?;
-    let width_px = window_frame.width.round();
-    let height_px = window_frame.height.round();
-    if display_time_ns == 0
-        || !width_px.is_finite()
-        || !height_px.is_finite()
-        || width_px < 1.0
-        || height_px < 1.0
-        || width_px > 8192.0
-        || height_px > 8192.0
-    {
-        return None;
-    }
-    Some(FrameMeta {
-        frame_id: format!("scroll-image-{}", snapshot.source_sequence),
-        session_epoch: snapshot.session_epoch,
-        surface: snapshot.surface.clone(),
-        clock_domain: snapshot.clock_domain.clone(),
-        source_sequence: snapshot.source_sequence,
-        source_ms: snapshot.observed_ms,
-        status: FrameStatus::Complete,
-        geometry_revision: 1,
-        width_px: width_px as u32,
-        height_px: height_px as u32,
-        scale_factor: 1.0,
-        byte_length: 100,
-        checksum: format!("sha256:scroll-image-{}", snapshot.source_sequence),
-        provenance: Some(FrameProvenance::Stream {
-            stream: FrameStreamInfo {
-                stream_id: "scroll-workflow-screen".into(),
-                image_frame_id: Some(format!("scroll-image-{}", snapshot.source_sequence)),
-                display_time_ticks: display_time_ns,
-                display_time_ns,
-                received_uptime_ns: display_time_ns,
-                received_unix_ms: 100_000_u64.saturating_add(snapshot.observed_ms),
-                callback_ms: snapshot.observed_ms,
-                source_clock: "mach_absolute".into(),
-                window_id,
-                pid: snapshot.app.pid,
-                window_frame,
-                content_rect: Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: window_frame.width,
-                    height: window_frame.height,
-                },
-                content_scale: 1.0,
-                dirty_rects: vec![],
-                dropped_frames: 0,
-                capture_interval_ms: 100,
-            },
-        }),
-    })
-}
 
 fn target(id: &str, label: &str, role: &str) -> TargetSpec {
     TargetSpec {
@@ -120,15 +46,6 @@ fn target(id: &str, label: &str, role: &str) -> TargetSpec {
         label: label.into(),
         group: None,
         role_hint: Some(role.into()),
-    }
-}
-
-fn navigation_click_at(x: i32, y: i32) -> Primitive {
-    Primitive::Click {
-        button: MouseButton::Left,
-        x,
-        y,
-        modifiers: Modifiers::default(),
     }
 }
 
@@ -321,19 +238,7 @@ impl Harness {
             plan: proposal(),
         };
         h.send(Input::DeviceNotice(DeviceNotice::Manifest(Box::new(
-            CapabilityManifest {
-                identity: h.core.identity(),
-                backend: BackendKind::Macos,
-                execution_domain: ExecutionDomain::ForegroundNative,
-                policy: PrimitivePolicy::AtomicOnly,
-                human_input: CapabilityState::Available,
-                hit_test: CapabilityState::Available,
-                input: CapabilityState::Available,
-                domains: common::domain_capabilities_for_test_profile(
-                    ExecutionDomain::ForegroundNative,
-                ),
-                max_uninterruptible_ms: 100,
-            },
+            workflow::manifest(h.core.identity()),
         ))));
         h
     }
@@ -473,7 +378,7 @@ impl Harness {
         drop(list);
         sim_world::app::refresh_simulated_observer_coverage(&mut snapshot);
         self.list.borrow_mut().snapshot = Some(snapshot.clone());
-        let frame = frame_for_snapshot(&snapshot);
+        let frame = workflow::frame_for_snapshot("scroll", &snapshot);
         self.queue.push_back(Input::Structure(Box::new(snapshot)));
         if let Some(frame) = frame {
             self.queue.push_back(Input::Frame(Box::new(frame)));
@@ -496,97 +401,29 @@ impl Harness {
                             accepted: true,
                         });
                     }
-                    Output::BrowserRefresh(_) => {}
-                    Output::Plan(request) if request.reason == PlanningReason::GoalCompile => {
-                        self.queue.push_back(Input::Planner {
-                            request_id: request.request_id,
-                            generation: request.generation,
-                            output: Box::new(PlannerOutput::Plan {
-                                proposal: Box::new(self.plan.clone()),
-                            }),
-                        });
-                    }
-                    Output::Plan(_) => {}
-                    Output::Decision(request) => self.queue.push_back(Input::Decision(Box::new(
-                        ScriptedTeacher::default().decide(&request),
-                    ))),
                     Output::Device { corr, command } => self.device(corr, *command),
-                    Output::OwnedFirstSavePromotionChallenge(_)
-                    | Output::OwnedFirstSaveWatchHandoff(_)
-                    | Output::OwnedFirstSaveRevisitChallenge(_) => {
-                        panic!(
-                            "private first-save controls require the dedicated integration harness"
-                        )
-                    }
-                    Output::CancelDecision(_) | Output::CancelPlan(_) => {}
-                    Output::Computer(_) => {
-                        panic!("computer proposals must remain disabled in this fixture")
-                    }
+                    other => self
+                        .queue
+                        .extend(workflow::scripted_reply(other, || self.plan.clone())),
                 }
             }
         }
     }
 
     fn device(&mut self, corr: u64, command: DeviceCommand) {
-        let ack = |result: Result<(), String>| {
-            DeviceReply::Ack(match result {
-                Ok(()) => CommandAck::ok(),
-                Err(reason) => CommandAck::rejected(None, reason),
-            })
-        };
-        let reply = match command {
-            DeviceCommand::RegisterRoot(grant) => ack(self.core.register_root(&grant)),
-            DeviceCommand::Observe(observation) => ack(self.core.observe(observation)),
-            DeviceCommand::GrantPermit(request) => {
-                self.grants += 1;
-                DeviceReply::Grant(match self.core.grant_permit(&request) {
-                    Ok(permit) => GrantOutcome::Granted { permit },
-                    Err(denial) => GrantOutcome::Denied {
-                        code: denial.code,
-                        reason: denial.reason,
-                    },
-                })
-            }
-            DeviceCommand::Submit(request) => {
-                let receipt = self.core.submit(request);
-                self.core.dispatch_next();
-                DeviceReply::Receipt(Some(Box::new(receipt)))
-            }
-            DeviceCommand::QueryReceipt(query) => DeviceReply::Receipt(
-                self.core
-                    .query_receipt(query.session_epoch, &query.intent_id)
-                    .map(Box::new),
-            ),
-            DeviceCommand::Revoke(request) => ack(self.core.revoke(request)),
-            DeviceCommand::RenewLease(lease) => {
-                self.core.renew_lease(lease.valid_for_ms);
-                DeviceReply::Ack(CommandAck::ok())
-            }
-            DeviceCommand::Stop(stop) => DeviceReply::Stopped(self.core.stop(&stop)),
-            DeviceCommand::Resume(resume) => DeviceReply::Resumed(self.core.resume(&resume)),
-            DeviceCommand::UpdateDependency(update) => {
-                self.core.update_dependency(&update.name, update.valid);
-                DeviceReply::Dependencies(
-                    interaction_contracts::desktop::device::DependencyVersions {
-                        versions: self.core.dependency_versions(),
-                    },
-                )
-            }
-            DeviceCommand::OwnedFirstSave(_) => {
-                panic!("private first-save execution requires the dedicated integration harness")
-            }
-        };
+        if matches!(command, DeviceCommand::GrantPermit(_)) {
+            self.grants += 1;
+        }
+        let reply = workflow::device_reply(&mut self.core, command);
         self.queue.push_back(Input::Device { corr, reply });
         self.pump();
     }
 
     fn pump(&mut self) {
         for event in self.core.drain_events() {
-            if let CoreEvent::ReceiptChanged(receipt) = event {
+            if matches!(event, CoreEvent::ReceiptChanged(_)) {
                 self.queue
-                    .push_back(Input::DeviceNotice(DeviceNotice::Receipt(Box::new(
-                        receipt,
-                    ))));
+                    .push_back(workflow::device_notice(event, self.now));
             }
         }
     }
@@ -617,19 +454,7 @@ impl Harness {
             text: "Find Wanted row inside List".into(),
         }));
         self.until(|h| h.engine.root_state() == Some(RootState::AwaitingConfirmation));
-        let confirmation_id = self
-            .ui
-            .as_ref()
-            .unwrap()
-            .pending_confirmation
-            .as_ref()
-            .unwrap()
-            .confirmation_id
-            .clone();
-        self.send(Input::operator(OperatorCommand::ConfirmGoal {
-            confirmation_id,
-            approved: true,
-        }));
+        self.send(workflow::confirm_goal(self.ui.as_ref().unwrap()));
     }
 
     fn count(&self, query: &str) -> i64 {

@@ -126,7 +126,11 @@ async function setup(confirm: (target: NativeWindowTarget) => Promise<boolean> =
   return { session, runs, configurations, first: runs[0]! };
 }
 
-async function firstSaveHandoffFixture(outputDirectory: string) {
+async function prepareFirstSaveSession(outputDirectory: string, callbacks: {
+  activateForObservation?: () => Promise<boolean>;
+  stop?: () => Promise<'stopped'>;
+  beginFirstSave?: () => unknown;
+} = {}) {
   const contents = 'approved TextEdit contents\n';
   const scope: AllowedOwnedDocumentScope = {
     task_id: 'TEXTEDIT-01', seed: 1,
@@ -150,6 +154,7 @@ async function firstSaveHandoffFixture(outputDirectory: string) {
     activateForObservation: async () => true,
     stop: async () => 'stopped' as const,
     beginFirstSave: () => ({ authorizeExecutionRequest: () => {}, terminate: () => {} }),
+    ...callbacks,
   } as unknown as OwnedUntitledDocumentRegistration;
   const runner = {
     launch: async () => { throw new Error('caller text is forbidden'); },
@@ -157,27 +162,55 @@ async function firstSaveHandoffFixture(outputDirectory: string) {
     launchFrozenUntitled: async () => registration,
     stopAll: async () => ['stopped'] as const,
   };
-  const configurations: SupervisorOptions[] = [];
+  const configs: SupervisorOptions[] = [];
   const runs: Pipeline[] = [];
   const services: OwnedDocumentSessionServices = {
-    createRunner: () => runner, createFrozenUntitledRunner: () => runner,
-    confirmEdit: async () => true, confirmSave: async () => true, canPlan: () => true,
+    createRunner: () => runner,
+    createFrozenUntitledRunner: taskId => {
+      assert.equal(taskId, 'TEXTEDIT-01');
+      return runner;
+    },
+    confirmEdit: async () => true,
+    confirmSave: async () => true,
+    canPlan: () => true,
   };
   const session = await NativeSession.start(options, async () => true, async config => {
-    configurations.push(config);
-    const pipeline = new Pipeline();
-    pipeline.projection = view('com.apple.TextEdit', 'textedit-window-42');
-    runs.push(pipeline);
-    return pipeline;
+    if (runs.length) assert.equal(runs.at(-1)!.closed, true);
+    configs.push(config);
+    const run = new Pipeline();
+    run.projection = view('com.apple.TextEdit', 'textedit-window-42');
+    runs.push(run);
+    return run;
   }, () => now, services);
+
   await session.prepareFrozenOwnedDocumentTask(command);
-  const pipeline = runs[1]!;
-  const admitted: UiProjection = {
+  return { session, pipeline: runs[1]!, command, configs, registration, contents };
+}
+
+function firstSaveAdmission(pipeline: Pipeline, state: 'running' | 'ready' = 'running'): UiProjection {
+  return {
     ...pipeline.projection,
-    root: { root_task_id: 'first-save-root', root_epoch: 3, task_revision: 4, state: 'running',
-      headline: 'Writing the requested TextEdit contents', attempts_used: 0, attempts_max: 10 },
+    root: { root_task_id: 'first-save-root', root_epoch: 3, task_revision: 4, state,
+      headline: state === 'ready' ? 'Confirm the TextEdit goal' : 'Writing the requested TextEdit contents',
+      attempts_used: 0, attempts_max: 10 },
   };
-  pipeline.admission = admitted;
+}
+
+function firstSaveProofScope(contents: string): OwnedFirstSaveScope {
+  return {
+    root_task_id: 'first-save-root', task_revision: 4, root_epoch: 3,
+    attempt_id: 'first-save-attempt', session_epoch: 1,
+    task_id: 'TEXTEDIT-01', untitled_registration_id: 'first-save-registration',
+    owner_process: { pid: 42, start_seconds: 1_700_000_000, start_micros: 123_456 },
+    owner_window_id: 'textedit-window-42', target_path_sha256: 'a'.repeat(64),
+    target_directory_sha256: 'b'.repeat(64), requested_content_sha256: 'c'.repeat(64),
+    requested_content_byte_count: Buffer.byteLength(contents, 'utf8'),
+  };
+}
+
+async function firstSaveHandoffFixture(outputDirectory: string) {
+  const { session, pipeline, command, configs } = await prepareFirstSaveSession(outputDirectory);
+  pipeline.admission = firstSaveAdmission(pipeline);
   await session.submitFrozenOwnedDocumentTask(command);
   const promotedRegistration = {} as OwnedDocumentRegistration;
   (session as unknown as { firstSavePromotion: unknown }).firstSavePromotion = {
@@ -185,7 +218,7 @@ async function firstSaveHandoffFixture(outputDirectory: string) {
     completion: { scope: { root_task_id: 'first-save-root', task_revision: 4, root_epoch: 3, session_epoch: 1 } },
     deviceToken: 'a'.repeat(64), sourceToken: 'b'.repeat(64),
   };
-  return { session, pipeline, handler: configurations[1]!.ownedFirstSaveControlHandler!, promotedRegistration };
+  return { session, pipeline, handler: configs[1]!.ownedFirstSaveControlHandler!, promotedRegistration };
 }
 
 function installFirstSaveRevisitAnchor(fixture: Awaited<ReturnType<typeof firstSaveHandoffFixture>>) {
@@ -1601,60 +1634,14 @@ test('MODAL candidate and consent stay bound to the configured parent, never a d
 });
 
 test('TEXTEDIT-01 first-save installs its exact observe-only owner before one typed Root admission', async () => {
-  const contents = 'approved TextEdit contents\n';
-  const scope: AllowedOwnedDocumentScope = {
-    task_id: 'TEXTEDIT-01', seed: 1,
-    application: { name: 'TextEdit', bundle_id: 'com.apple.TextEdit' },
-    output_directory: '/private/tmp/cu-first-save-test', file_name: 'cu-mvp-textedit-01.txt',
-    document_format: 'plain_text', initial_state: 'absent_untitled_first_save', no_other_files: true,
-    operations: ['write_requested_contents', 'save', 'close', 'reopen_and_read_back'],
-  };
-  const profile: FrozenTaskProfile = {
-    catalog_id: '1'.repeat(64), selector: '2'.repeat(64), source_freeze_sha256: '3'.repeat(64),
-    source_request_sha256: '4'.repeat(64), goals_sha256: '5'.repeat(64), suite: 'textedit', task_id: 'TEXTEDIT-01', seed: 1,
-  };
-  const command: Extract<OperatorCommand, { command: 'create_frozen_owned_document_task' }> = {
-    command: 'create_frozen_owned_document_task', objective: 'Write the approved TextEdit contents.',
-    allowed_owned_document_scope: scope, profile,
-  };
   let activationCalls = 0;
   let registrationStopCalls = 0;
-  const registration = {
-    allowedFirstSaveScope: () => scope,
-    requestedContents: () => contents,
-    processId: () => 42,
-    activateForObservation: async () => { activationCalls += 1; return true; },
-    stop: async () => { registrationStopCalls += 1; return 'stopped' as const; },
-    beginFirstSave: () => { throw new Error('no stage can start before exact Root admission'); },
-  } as unknown as OwnedUntitledDocumentRegistration;
-  const runner = {
-    launch: async () => { throw new Error('caller text is forbidden'); },
-    launchFrozenExistingFile: async () => { throw new Error('TEXTEDIT-01 must start untitled'); },
-    launchFrozenUntitled: async () => registration,
-    stopAll: async () => ['stopped'] as const,
-  };
-  const configs: SupervisorOptions[] = [];
-  const runs: Pipeline[] = [];
-  const services: OwnedDocumentSessionServices = {
-    createRunner: () => runner,
-    createFrozenUntitledRunner: taskId => {
-      assert.equal(taskId, 'TEXTEDIT-01');
-      return runner;
-    },
-    confirmEdit: async () => true,
-    confirmSave: async () => true,
-    canPlan: () => true,
-  };
-  const session = await NativeSession.start(options, async () => true, async config => {
-    if (runs.length) assert.equal(runs.at(-1)!.closed, true);
-    configs.push(config);
-    const run = new Pipeline();
-    run.projection = view('com.apple.TextEdit', 'textedit-window-42');
-    runs.push(run);
-    return run;
-  }, () => now, services);
-
-  await session.prepareFrozenOwnedDocumentTask(command);
+  const { session, pipeline, command, configs, registration, contents } = await prepareFirstSaveSession(
+    '/private/tmp/cu-first-save-test', {
+      activateForObservation: async () => { activationCalls += 1; return true; },
+      stop: async () => { registrationStopCalls += 1; return 'stopped' as const; },
+      beginFirstSave: () => { throw new Error('no stage can start before exact Root admission'); },
+    });
   assert.equal(activationCalls, 1);
   assert.equal(configs.length, 2);
   const installed = configs[1]!;
@@ -1672,13 +1659,7 @@ test('TEXTEDIT-01 first-save installs its exact observe-only owner before one ty
   assert.throws(() => session.operator({ command: 'create_task', text: 'another task' }), /admits only its frozen Root/);
   assert.throws(() => session.operator({ command: 'set_mode', mode: 'execute' }), /first-save admits only/);
 
-  const pipeline = runs[1]!;
-  const admitted: UiProjection = {
-    ...pipeline.projection,
-    root: { root_task_id: 'first-save-root', root_epoch: 3, task_revision: 4, state: 'running',
-      headline: 'Writing the requested TextEdit contents', attempts_used: 0, attempts_max: 10 },
-  };
-  pipeline.admission = admitted;
+  pipeline.admission = firstSaveAdmission(pipeline);
   assert.equal((await session.submitFrozenOwnedDocumentTask(command)).root?.root_task_id, 'first-save-root');
   await session.operator({ command: 'set_mode', mode: 'execute' });
   assert.deepEqual(pipeline.commands, [command, { command: 'set_mode', mode: 'execute' }]);
@@ -1702,61 +1683,14 @@ test('TEXTEDIT-01 first-save installs its exact observe-only owner before one ty
 });
 
 test('TEXTEDIT first-save execute and Source proof are revoked if the admitted Root revision changes', async () => {
-  const contents = 'approved TextEdit contents\n';
-  const allowedScope: AllowedOwnedDocumentScope = {
-    task_id: 'TEXTEDIT-01', seed: 1,
-    application: { name: 'TextEdit', bundle_id: 'com.apple.TextEdit' },
-    output_directory: '/private/tmp/cu-first-save-revision-test', file_name: 'cu-mvp-textedit-01.txt',
-    document_format: 'plain_text', initial_state: 'absent_untitled_first_save', no_other_files: true,
-    operations: ['write_requested_contents', 'save', 'close', 'reopen_and_read_back'],
-  };
-  const profile: FrozenTaskProfile = {
-    catalog_id: '1'.repeat(64), selector: '2'.repeat(64), source_freeze_sha256: '3'.repeat(64),
-    source_request_sha256: '4'.repeat(64), goals_sha256: '5'.repeat(64), suite: 'textedit', task_id: 'TEXTEDIT-01', seed: 1,
-  };
-  const command: Extract<OperatorCommand, { command: 'create_frozen_owned_document_task' }> = {
-    command: 'create_frozen_owned_document_task', objective: 'Write the approved TextEdit contents.',
-    allowed_owned_document_scope: allowedScope, profile,
-  };
   let beginCalls = 0;
   let registrationStopCalls = 0;
-  const registration = {
-    allowedFirstSaveScope: () => allowedScope,
-    requestedContents: () => contents,
-    processId: () => 42,
-    activateForObservation: async () => true,
-    stop: async () => { registrationStopCalls += 1; return 'stopped' as const; },
-    beginFirstSave: () => { beginCalls += 1; throw new Error('the fixture stops after Root pinning'); },
-  } as unknown as OwnedUntitledDocumentRegistration;
-  const runner = {
-    launch: async () => { throw new Error('caller text is forbidden'); },
-    launchFrozenExistingFile: async () => { throw new Error('TEXTEDIT-01 must start untitled'); },
-    launchFrozenUntitled: async () => registration,
-    stopAll: async () => ['stopped'] as const,
-  };
-  const configs: SupervisorOptions[] = [];
-  const runs: Pipeline[] = [];
-  const services: OwnedDocumentSessionServices = {
-    createRunner: () => runner,
-    createFrozenUntitledRunner: () => runner,
-    confirmEdit: async () => true,
-    confirmSave: async () => true,
-    canPlan: () => true,
-  };
-  const session = await NativeSession.start(options, async () => true, async config => {
-    configs.push(config);
-    const run = new Pipeline();
-    run.projection = view('com.apple.TextEdit', 'textedit-window-42');
-    runs.push(run);
-    return run;
-  }, () => now, services);
-  await session.prepareFrozenOwnedDocumentTask(command);
-  const pipeline = runs[1]!;
-  const admitted: UiProjection = {
-    ...pipeline.projection,
-    root: { root_task_id: 'first-save-root', root_epoch: 3, task_revision: 4, state: 'running',
-      headline: 'Writing the requested TextEdit contents', attempts_used: 0, attempts_max: 10 },
-  };
+  const { session, pipeline, command, configs, contents } = await prepareFirstSaveSession(
+    '/private/tmp/cu-first-save-revision-test', {
+      stop: async () => { registrationStopCalls += 1; return 'stopped' as const; },
+      beginFirstSave: () => { beginCalls += 1; throw new Error('the fixture stops after Root pinning'); },
+    });
+  const admitted = firstSaveAdmission(pipeline);
   pipeline.admission = admitted;
   await session.submitFrozenOwnedDocumentTask(command);
 
@@ -1766,15 +1700,7 @@ test('TEXTEDIT first-save execute and Source proof are revoked if the admitted R
   pipeline.emit('projection', revised);
   assert.throws(() => session.operator({ command: 'set_mode', mode: 'execute' }), /first-save admits only/);
 
-  const proofScope = {
-    root_task_id: 'first-save-root', task_revision: 4, root_epoch: 3,
-    attempt_id: 'first-save-attempt', session_epoch: 1,
-    task_id: 'TEXTEDIT-01', untitled_registration_id: 'first-save-registration',
-    owner_process: { pid: 42, start_seconds: 1_700_000_000, start_micros: 123_456 },
-    owner_window_id: 'textedit-window-42', target_path_sha256: 'a'.repeat(64),
-    target_directory_sha256: 'b'.repeat(64), requested_content_sha256: 'c'.repeat(64),
-    requested_content_byte_count: Buffer.byteLength(contents, 'utf8'),
-  };
+  const proofScope = firstSaveProofScope(contents);
   const handler = configs[1]!.ownedFirstSaveControlHandler!;
   const reply = await handler({ type: 'first_save_authorize', version: 1, request_id: 'first-save-1', request: {
     grant: { scope: proofScope, stage: 'edit_receiver', source_proof: { read: { clock_domain: 'shared-clock-test' } } },
@@ -1787,73 +1713,16 @@ test('TEXTEDIT first-save execute and Source proof are revoked if the admitted R
 });
 
 test('TEXTEDIT first-save waits briefly for the public active-Root projection after its private grant arrives', async () => {
-  const contents = 'approved TextEdit contents\n';
-  const allowedScope: AllowedOwnedDocumentScope = {
-    task_id: 'TEXTEDIT-01', seed: 1,
-    application: { name: 'TextEdit', bundle_id: 'com.apple.TextEdit' },
-    output_directory: '/private/tmp/cu-first-save-race-test', file_name: 'cu-mvp-textedit-01.txt',
-    document_format: 'plain_text', initial_state: 'absent_untitled_first_save', no_other_files: true,
-    operations: ['write_requested_contents', 'save', 'close', 'reopen_and_read_back'],
-  };
-  const profile: FrozenTaskProfile = {
-    catalog_id: '1'.repeat(64), selector: '2'.repeat(64), source_freeze_sha256: '3'.repeat(64),
-    source_request_sha256: '4'.repeat(64), goals_sha256: '5'.repeat(64), suite: 'textedit', task_id: 'TEXTEDIT-01', seed: 1,
-  };
-  const command: Extract<OperatorCommand, { command: 'create_frozen_owned_document_task' }> = {
-    command: 'create_frozen_owned_document_task', objective: 'Write the approved TextEdit contents.',
-    allowed_owned_document_scope: allowedScope, profile,
-  };
   let beginCalls = 0;
   const fakeFlow = { authorizeExecutionRequest: () => {}, terminate: () => {} };
-  const registration = {
-    allowedFirstSaveScope: () => allowedScope,
-    requestedContents: () => contents,
-    processId: () => 42,
-    activateForObservation: async () => true,
-    stop: async () => 'stopped' as const,
-    beginFirstSave: () => { beginCalls += 1; return fakeFlow; },
-  } as unknown as OwnedUntitledDocumentRegistration;
-  const runner = {
-    launch: async () => { throw new Error('caller text is forbidden'); },
-    launchFrozenExistingFile: async () => { throw new Error('TEXTEDIT-01 must start untitled'); },
-    launchFrozenUntitled: async () => registration,
-    stopAll: async () => ['stopped'] as const,
-  };
-  const configs: SupervisorOptions[] = [];
-  const runs: Pipeline[] = [];
-  const services: OwnedDocumentSessionServices = {
-    createRunner: () => runner,
-    createFrozenUntitledRunner: () => runner,
-    confirmEdit: async () => true,
-    confirmSave: async () => true,
-    canPlan: () => true,
-  };
-  const session = await NativeSession.start(options, async () => true, async config => {
-    configs.push(config);
-    const run = new Pipeline();
-    run.projection = view('com.apple.TextEdit', 'textedit-window-42');
-    runs.push(run);
-    return run;
-  }, () => now, services);
-  await session.prepareFrozenOwnedDocumentTask(command);
-  const pipeline = runs[1]!;
-  const admitted: UiProjection = {
-    ...pipeline.projection,
-    root: { root_task_id: 'first-save-root', root_epoch: 3, task_revision: 4, state: 'ready',
-      headline: 'Confirm the TextEdit goal', attempts_used: 0, attempts_max: 10 },
-  };
-  pipeline.admission = admitted;
+  const { session, pipeline, command, configs, contents } = await prepareFirstSaveSession(
+    '/private/tmp/cu-first-save-race-test', {
+      beginFirstSave: () => { beginCalls += 1; return fakeFlow; },
+    });
+  pipeline.admission = firstSaveAdmission(pipeline, 'ready');
   await session.submitFrozenOwnedDocumentTask(command);
 
-  const proofScope = {
-    root_task_id: 'first-save-root', task_revision: 4, root_epoch: 3,
-    attempt_id: 'first-save-attempt', session_epoch: 1,
-    task_id: 'TEXTEDIT-01', untitled_registration_id: 'first-save-registration',
-    owner_process: { pid: 42, start_seconds: 1_700_000_000, start_micros: 123_456 },
-    owner_window_id: 'textedit-window-42', target_path_sha256: 'a'.repeat(64),
-    target_directory_sha256: 'b'.repeat(64), requested_content_sha256: 'c'.repeat(64),
-    requested_content_byte_count: Buffer.byteLength(contents, 'utf8'),
-  };
+  const proofScope = firstSaveProofScope(contents);
   const handler = configs[1]!.ownedFirstSaveControlHandler!;
   const pendingReply = handler({ type: 'first_save_authorize', version: 1, request_id: 'first-save-delayed-root', request: {
     grant: { scope: proofScope, stage: 'edit_receiver', source_proof: { read: { clock_domain: 'shared-clock-test' } } },

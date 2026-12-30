@@ -631,17 +631,16 @@ test('remote call rows that mismatch the frozen provider/model stop before evalu
   assert.equal(result.business_gate_passed, false);
 });
 
-test('a descendant left in the coordinator process group blocks the next task and truth phase', async t => {
+async function runResidualChildCase(t, { driverName, evaluatorName, flag, output, pid }) {
   const root = temporaryRoot(t);
   const files = createProfileFiles(root);
-  const driverScript = writeScript(join(root, 'group-residual-driver.mjs'), fakeDriverSource);
-  const evaluatorScript = writeScript(join(root, 'must-not-evaluate.mjs'), fakeEvaluatorSource);
-  const driverArgs = [driverScript, '--leave-group-child'];
-  const outDirectory = join(root, 'group-residual-output');
-  const pidFile = join(outDirectory, 'runs', 'fixture-set-01-1', 'group-child.pid');
-  let result;
+  const driverScript = writeScript(join(root, driverName), fakeDriverSource);
+  const evaluatorScript = writeScript(join(root, evaluatorName), fakeEvaluatorSource);
+  const driverArgs = [driverScript, flag];
+  const outDirectory = join(root, output);
+  const pidFile = join(outDirectory, 'runs', 'fixture-set-01-1', pid);
   try {
-    result = await runBusinessSuite({
+    const result = await runBusinessSuite({
       ...files,
       outDirectory,
       driverPath: realpathSync(process.execPath),
@@ -654,9 +653,17 @@ test('a descendant left in the coordinator process group blocks the next task an
       diagnosticSeed: 1,
       timeoutMs: 10_000,
     });
+    return { result, outDirectory };
   } finally {
     await stopKnownTestChild(pidFile);
   }
+}
+
+test('a descendant left in the coordinator process group blocks the next task and truth phase', async t => {
+  const { result, outDirectory } = await runResidualChildCase(t, {
+    driverName: 'group-residual-driver.mjs', evaluatorName: 'must-not-evaluate.mjs', flag: '--leave-group-child',
+    output: 'group-residual-output', pid: 'group-child.pid',
+  });
 
   assert.equal(result.executed_driver_count, 1);
   assert.equal(result.runs[0].driver_process.exit_confirmed, true);
@@ -674,31 +681,10 @@ test('a descendant left in the coordinator process group blocks the next task an
 });
 
 test('an escaped child is outside the probe scope and cannot make product ownership coverage verified', async t => {
-  const root = temporaryRoot(t);
-  const files = createProfileFiles(root);
-  const driverScript = writeScript(join(root, 'escaped-child-driver.mjs'), fakeDriverSource);
-  const evaluatorScript = writeScript(join(root, 'fake-evaluator.mjs'), fakeEvaluatorSource);
-  const driverArgs = [driverScript, '--leave-escaped-child'];
-  const outDirectory = join(root, 'escaped-child-output');
-  const pidFile = join(outDirectory, 'runs', 'fixture-set-01-1', 'escaped-child.pid');
-  let result;
-  try {
-    result = await runBusinessSuite({
-      ...files,
-      outDirectory,
-      driverPath: realpathSync(process.execPath),
-      driverCommandManifest: writeCommandManifest(root, 'driver', driverScript, driverArgs),
-      driverArgs,
-      evaluatorPath: realpathSync(process.execPath),
-      evaluatorCommandManifest: writeCommandManifest(root, 'evaluator', evaluatorScript),
-      evaluatorArgs: [evaluatorScript],
-      scope: 'm3-fixture-diagnostic',
-      diagnosticSeed: 1,
-      timeoutMs: 10_000,
-    });
-  } finally {
-    await stopKnownTestChild(pidFile);
-  }
+  const { result } = await runResidualChildCase(t, {
+    driverName: 'escaped-child-driver.mjs', evaluatorName: 'fake-evaluator.mjs', flag: '--leave-escaped-child',
+    output: 'escaped-child-output', pid: 'escaped-child.pid',
+  });
 
   assert.equal(result.executed_driver_count, 20);
   assert.equal(result.runs[0].driver_process.owned_resource_probe.process_group.status, 'passed');

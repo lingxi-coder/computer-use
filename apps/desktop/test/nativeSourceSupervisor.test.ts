@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 
 import type { RowTableScope } from '@computer-use/desktop-api';
 
@@ -41,8 +41,8 @@ process.stdin.on('data', chunk => { pending = Buffer.concat([pending, chunk]); c
 process.stdin.on('end', () => process.exit(0));
 `;
 
-test('Supervisor bootstraps a scoped read-only Source without authorizing Device or Host input', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'cu-native-source-scope-'));
+function nativePeers(t: TestContext, prefix: string) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const capture = join(root, 'capture');
   const bin = join(root, 'bin');
@@ -61,6 +61,17 @@ test('Supervisor bootstraps a scoped read-only Source without authorizing Device
     chmodSync(path, 0o700);
   }
 
+  function readSettings() {
+    const source = JSON.parse(readFileSync(join(capture, 'source.json'), 'utf8')) as Record<string, string>;
+    const device = JSON.parse(readFileSync(join(capture, 'device.json'), 'utf8')) as Record<string, string>;
+    const host = JSON.parse(readFileSync(join(capture, 'host.json'), 'utf8')) as Record<string, string>;
+    return { source, device, host };
+  }
+  return { binaries, helperPath, readSettings };
+}
+
+test('Supervisor bootstraps a scoped read-only Source without authorizing Device or Host input', async (t) => {
+  const { binaries, helperPath, readSettings } = nativePeers(t, 'cu-native-source-scope-');
   const scope: RowTableScope = {
     scroll_path: [
       { role: 'ax_scroll_area', label: 'Preferences content' },
@@ -81,9 +92,7 @@ test('Supervisor bootstraps a scoped read-only Source without authorizing Device
     },
   });
   try {
-    const source = JSON.parse(readFileSync(join(capture, 'source.json'), 'utf8')) as Record<string, string>;
-    const device = JSON.parse(readFileSync(join(capture, 'device.json'), 'utf8')) as Record<string, string>;
-    const host = JSON.parse(readFileSync(join(capture, 'host.json'), 'utf8')) as Record<string, string>;
+    const { source, device, host } = readSettings();
     assert.equal(source.native_text_policy, 'registered_editor');
     assert.equal(source.native_text_window_id, 'window-9');
     assert.deepEqual(JSON.parse(source.native_table_scope!), scope);
@@ -102,25 +111,7 @@ test('Supervisor bootstraps a scoped read-only Source without authorizing Device
 });
 
 test('Supervisor sends an authorized kernel birth stamp to Device only', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'cu-native-process-identity-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const capture = join(root, 'capture');
-  const bin = join(root, 'bin');
-  const helperPath = join(bin, 'cu-macos-source');
-  const guardPath = join(bin, 'cu-macos-device-guard');
-  const binaries = {
-    host: join(bin, 'cu-host'),
-    device: join(bin, 'cu-device'),
-    source: join(bin, 'cu-source'),
-  };
-  mkdirSync(capture, { mode: 0o700 });
-  mkdirSync(bin, { mode: 0o700 });
-  const peer = FAKE_PEER.replace('__CAPTURE__', JSON.stringify(capture));
-  for (const path of [...Object.values(binaries), helperPath, guardPath]) {
-    writeFileSync(path, peer, { encoding: 'utf8', mode: 0o700 });
-    chmodSync(path, 0o700);
-  }
-
+  const { binaries, helperPath, readSettings } = nativePeers(t, 'cu-native-process-identity-');
   const scope: RowTableScope = {
     scroll_path: [{ role: 'ax_scroll_area', label: 'Archive' }],
     column_headers: ['Archive item'],
@@ -140,9 +131,7 @@ test('Supervisor sends an authorized kernel birth stamp to Device only', async (
     },
   });
   try {
-    const source = JSON.parse(readFileSync(join(capture, 'source.json'), 'utf8')) as Record<string, string>;
-    const device = JSON.parse(readFileSync(join(capture, 'device.json'), 'utf8')) as Record<string, string>;
-    const host = JSON.parse(readFileSync(join(capture, 'host.json'), 'utf8')) as Record<string, string>;
+    const { source, device, host } = readSettings();
     assert.equal(device.native_target_pid, '42');
     assert.equal(device.native_target_window_id, 'window-9');
     assert.equal(device.native_target_process_start_seconds, '1790000000');
@@ -158,25 +147,7 @@ test('Supervisor sends an authorized kernel birth stamp to Device only', async (
 });
 
 test('Supervisor keeps the BackgroundAx target separate across passive and consented Configure scopes', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'cu-native-background-scope-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const capture = join(root, 'capture');
-  const bin = join(root, 'bin');
-  const helperPath = join(bin, 'cu-macos-source');
-  const guardPath = join(bin, 'cu-macos-device-guard');
-  const binaries = {
-    host: join(bin, 'cu-host'),
-    device: join(bin, 'cu-device'),
-    source: join(bin, 'cu-source'),
-  };
-  mkdirSync(capture, { mode: 0o700 });
-  mkdirSync(bin, { mode: 0o700 });
-  const peer = FAKE_PEER.replace('__CAPTURE__', JSON.stringify(capture));
-  for (const path of [...Object.values(binaries), helperPath, guardPath]) {
-    writeFileSync(path, peer, { encoding: 'utf8', mode: 0o700 });
-    chmodSync(path, 0o700);
-  }
-
+  const { binaries, helperPath, readSettings } = nativePeers(t, 'cu-native-background-scope-');
   const backgroundSource = {
     helperPath,
     bundleId: 'com.lingxi.computer-user.guard-fixture',
@@ -187,9 +158,7 @@ test('Supervisor keeps the BackgroundAx target separate across passive and conse
   const passive = await Supervisor.start({ binaries, mode: 'observe', readyTimeoutMs: 3_000,
     nativeSource: backgroundSource });
   try {
-    const source = JSON.parse(readFileSync(join(capture, 'source.json'), 'utf8')) as Record<string, string>;
-    const device = JSON.parse(readFileSync(join(capture, 'device.json'), 'utf8')) as Record<string, string>;
-    const host = JSON.parse(readFileSync(join(capture, 'host.json'), 'utf8')) as Record<string, string>;
+    const { source, device, host } = readSettings();
     assert.equal(source.native_background_window_id, 'window-9');
     assert.equal(source.native_text_policy, undefined);
     assert.equal(source.native_text_window_id, undefined);
@@ -215,9 +184,7 @@ test('Supervisor keeps the BackgroundAx target separate across passive and conse
     nativeSource: { ...backgroundSource, authorizedBackgroundWindowId: 'window-9',
       authorizedProcessIdentity: { pid: 42, start_seconds: 1_790_000_000, start_micros: 123_456 } } });
   try {
-    const source = JSON.parse(readFileSync(join(capture, 'source.json'), 'utf8')) as Record<string, string>;
-    const device = JSON.parse(readFileSync(join(capture, 'device.json'), 'utf8')) as Record<string, string>;
-    const host = JSON.parse(readFileSync(join(capture, 'host.json'), 'utf8')) as Record<string, string>;
+    const { source, device, host } = readSettings();
     assert.equal(source.native_background_window_id, 'window-9');
     assert.equal(source.native_target_process_start_seconds, '1790000000');
     assert.equal(source.native_target_process_start_micros, '123456');

@@ -260,6 +260,29 @@ fn health_rejects_replay_wrong_epochs_old_streams_and_future_or_unbounded_stamps
 }
 /// Pair the foreground-native trust profile with deterministic fake input and
 /// an explicitly injected frame; no physical device is involved.
+fn count_rows(world: &World, query: &str) -> i64 {
+    world
+        .engine
+        .storage()
+        .read()
+        .query_row(query, [], |row| row.get(0))
+        .unwrap()
+}
+
+fn frame_is_healthy(world: &World) -> bool {
+    world
+        .ui
+        .as_ref()
+        .unwrap()
+        .observation
+        .as_ref()
+        .unwrap()
+        .frame
+        .as_ref()
+        .unwrap()
+        .healthy
+}
+
 fn native_frame_world() -> World {
     let mut world = World::foreground_native_fixture();
     world.run_for(100);
@@ -284,30 +307,12 @@ fn a_frozen_stream_closes_pending_decisions_before_a_late_model_response() {
         world.applied().is_empty(),
         "a late response cannot revive a stopped frame"
     );
-    let decisions: i64 = world
-        .engine
-        .storage()
-        .read()
-        .query_row(
-            "SELECT COUNT(*) FROM decisions WHERE state='pending'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(decisions, 0);
-    assert!(
-        !world
-            .ui
-            .as_ref()
-            .unwrap()
-            .observation
-            .as_ref()
-            .unwrap()
-            .frame
-            .as_ref()
-            .unwrap()
-            .healthy
+    let decisions: i64 = count_rows(
+        &world,
+        "SELECT COUNT(*) FROM decisions WHERE state='pending'",
     );
+    assert_eq!(decisions, 0);
+    assert!(!frame_is_healthy(&world));
 }
 #[test]
 fn submitted_input_stays_unknown_and_paused_when_fresh_source_evidence_returns() {
@@ -330,16 +335,10 @@ fn submitted_input_stays_unknown_and_paused_when_fresh_source_evidence_returns()
         "{}",
         world.report()
     );
-    let unknown: i64 = world
-        .engine
-        .storage()
-        .read()
-        .query_row(
-            "SELECT COUNT(*) FROM attempts WHERE state='unknown'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let unknown: i64 = count_rows(
+        &world,
+        "SELECT COUNT(*) FROM attempts WHERE state='unknown'",
+    );
     assert_eq!(unknown, 1);
     world.run_for(100);
     world.publish();
@@ -422,6 +421,28 @@ fn a_late_grant_after_source_loss_cannot_submit_the_cancelled_attempt() {
     assert!(world.engine.bindings().all().next().is_none());
 }
 
+fn recover_screenshot(world: &mut World, reason: &str) {
+    world.send(Input::SourceHealth(SourceHealth {
+        source: SourceKind::Screenshot,
+        state: SourceState::Unavailable,
+        reason: Some(reason.into()),
+        at_ms: world.now,
+        provenance: None,
+    }));
+    world.run_for(50);
+    world.publish();
+    world.send(Input::Frame(Box::new(image(
+        world.engine.device().identity().unwrap(),
+        2,
+        world.now,
+    ))));
+    world.send(Input::SourceHealth(screenshot_health(
+        3,
+        world.now,
+        SourceState::Available,
+    )));
+}
+
 #[test]
 fn an_ambiguous_recovery_record_keeps_unknown_input_and_requires_explicit_retry() {
     for status in [
@@ -436,25 +457,7 @@ fn an_ambiguous_recovery_record_keeps_unknown_input_and_requires_explicit_retry(
         world.start(TEXT);
         assert_eq!(world.applied().len(), 1);
         let submits = world.sent("submit");
-        world.send(Input::SourceHealth(SourceHealth {
-            source: SourceKind::Screenshot,
-            state: SourceState::Unavailable,
-            reason: Some("source lost after submit".into()),
-            at_ms: world.now,
-            provenance: None,
-        }));
-        world.run_for(50);
-        world.publish();
-        world.send(Input::Frame(Box::new(image(
-            world.engine.device().identity().unwrap(),
-            2,
-            world.now,
-        ))));
-        world.send(Input::SourceHealth(screenshot_health(
-            3,
-            world.now,
-            SourceState::Available,
-        )));
+        recover_screenshot(&mut world, "source lost after submit");
         world.query_statuses.push_back(status);
         let queries = world.sent("query_receipt");
         world.operator(OperatorCommand::ResumeTask {
@@ -471,16 +474,10 @@ fn an_ambiguous_recovery_record_keeps_unknown_input_and_requires_explicit_retry(
         assert_eq!(world.sent("submit"), submits);
         assert_eq!(world.applied().len(), 1);
         assert_eq!(world.engine.view().unwrap().attempts_used, 1);
-        let unknown: i64 = world
-            .engine
-            .storage()
-            .read()
-            .query_row(
-                "SELECT COUNT(*) FROM attempts WHERE state='unknown'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let unknown: i64 = count_rows(
+            &world,
+            "SELECT COUNT(*) FROM attempts WHERE state='unknown'",
+        );
         assert_eq!(unknown, 1);
     }
 }
@@ -512,41 +509,13 @@ fn old_grants_cannot_change_a_new_dispatch_after_source_recovery() {
                 reason: "old denial".into(),
             });
         }
-        world.send(Input::SourceHealth(SourceHealth {
-            source: SourceKind::Screenshot,
-            state: SourceState::Unavailable,
-            reason: Some("loss before submit".into()),
-            at_ms: world.now,
-            provenance: None,
-        }));
-        world.run_for(50);
-        world.publish();
-        world.send(Input::Frame(Box::new(image(
-            world.engine.device().identity().unwrap(),
-            2,
-            world.now,
-        ))));
-        world.send(Input::SourceHealth(screenshot_health(
-            3,
-            world.now,
-            SourceState::Available,
-        )));
+        recover_screenshot(&mut world, "loss before submit");
         let new = world.take_delayed();
         assert_eq!(new.len(), 1, "{}", world.report());
-        let attempts: i64 = world
-            .engine
-            .storage()
-            .read()
-            .query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get(0))
-            .unwrap();
+        let attempts: i64 = count_rows(&world, "SELECT COUNT(*) FROM attempts");
         world.send(old.remove(0));
         assert_eq!(world.sent("submit"), 0);
-        let after: i64 = world
-            .engine
-            .storage()
-            .read()
-            .query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get(0))
-            .unwrap();
+        let after: i64 = count_rows(&world, "SELECT COUNT(*) FROM attempts");
         assert_eq!(after, attempts, "an old denial cannot fail the new attempt");
         world.hold_grants = false;
         for reply in new {
@@ -878,19 +847,7 @@ fn losing_foreground_cancels_a_pending_decision_without_calling_the_stream_lost(
     world.source_up = false;
     world.now += 50;
     publish_focus(&mut world, false);
-    assert!(
-        world
-            .ui
-            .as_ref()
-            .unwrap()
-            .observation
-            .as_ref()
-            .unwrap()
-            .frame
-            .as_ref()
-            .unwrap()
-            .healthy
-    );
+    assert!(frame_is_healthy(&world));
     assert!(
         world
             .ui
@@ -902,16 +859,10 @@ fn losing_foreground_cancels_a_pending_decision_without_calling_the_stream_lost(
             .active_window
             .is_none()
     );
-    let pending: i64 = world
-        .engine
-        .storage()
-        .read()
-        .query_row(
-            "SELECT COUNT(*) FROM decisions WHERE state='pending'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let pending: i64 = count_rows(
+        &world,
+        "SELECT COUNT(*) FROM decisions WHERE state='pending'",
+    );
     assert_eq!(pending, 0);
     let response = world.teacher.decide(&request);
     world.send(Input::Decision(Box::new(response)));
@@ -939,19 +890,7 @@ fn focus_restoration_requires_a_fresh_complete_and_ax_before_a_new_permit() {
     publish_focus(&mut world, false);
     assert!(world.engine.bindings().all().next().is_none());
     assert_eq!(world.engine.view().unwrap().attempts_used, 0);
-    assert!(
-        world
-            .ui
-            .as_ref()
-            .unwrap()
-            .observation
-            .as_ref()
-            .unwrap()
-            .frame
-            .as_ref()
-            .unwrap()
-            .healthy
-    );
+    assert!(frame_is_healthy(&world));
     world.now += 50;
     publish_focus(&mut world, true);
     assert!(
@@ -1010,31 +949,13 @@ fn foreground_loss_after_submission_pauses_unknown_input_but_keeps_readonly_capt
     world.now += 50;
     publish_focus(&mut world, false);
     assert_eq!(world.state(), Some(RootState::Suspended));
-    let unknown: i64 = world
-        .engine
-        .storage()
-        .read()
-        .query_row(
-            "SELECT COUNT(*) FROM attempts WHERE state='unknown'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let unknown: i64 = count_rows(
+        &world,
+        "SELECT COUNT(*) FROM attempts WHERE state='unknown'",
+    );
     assert_eq!(unknown, 1);
     assert!(world.engine.bindings().all().next().is_none());
-    assert!(
-        world
-            .ui
-            .as_ref()
-            .unwrap()
-            .observation
-            .as_ref()
-            .unwrap()
-            .frame
-            .as_ref()
-            .unwrap()
-            .healthy
-    );
+    assert!(frame_is_healthy(&world));
     world.now += 50;
     publish_focus(&mut world, true);
     world.now += 1;

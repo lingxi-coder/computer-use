@@ -1,22 +1,26 @@
 //! Test-only actual Core submissions drive subsequent Source facts. This
 //! verifies Runtime integration; it does not claim native keyboard acceptance.
 
+#[path = "common/async_input.rs"]
+mod async_input;
 mod common;
+#[path = "common/workflow.rs"]
+mod workflow;
+use workflow::click_at;
 
 use execution_core::backend::{
     HeldState, HitTestOutcome, HitTestRequest, InputBackend, ReleaseFailure, SubmitCompletion,
     SubmitContext, SubmitOutcome,
 };
-use execution_core::core::{CoreConfig, CoreEvent, ExecutionCore};
+use execution_core::core::{CoreConfig, ExecutionCore};
 use interaction_contracts::desktop::{
     binding::instance_fingerprint,
     device::*,
-    domain::ExecutionDomain,
     effect::EffectClass,
     ids::{ObjectRef, SemanticTargetRef},
     operator::{OperatorCommand, RunMode, UiProjection},
     planning::*,
-    primitive::{AxActionKind, Modifiers, MouseButton, Primitive, PrimitivePolicy},
+    primitive::{AxActionKind, Modifiers, MouseButton, Primitive},
     source::*,
     task::{ConfirmationScope, ExpectedValue, RootState, TargetSpec},
 };
@@ -27,83 +31,9 @@ use interaction_engine::{
     infrastructure::storage::Storage,
     tasks::TaskConfig,
 };
-use sim_world::{
-    app::{SimApp, SnapshotMeta},
-    policy::ScriptedTeacher,
-};
+use sim_world::app::{SimApp, SnapshotMeta};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 const BUNDLE: &str = "com.lingxi.computer-user.guard-fixture";
-
-/// Pair each synthetic foreground Source tree with pixels from that exact
-/// focused window. Native foreground manifests require screenshot evidence;
-/// these workflow fixtures therefore model the normal AX + frame bundle.
-fn frame_for_snapshot(snapshot: &StructureSnapshot) -> Option<FrameMeta> {
-    let window_id = snapshot
-        .global_focus
-        .known_window_for_app(&snapshot.app)?
-        .to_owned();
-    let window_frame = snapshot
-        .windows
-        .iter()
-        .find(|window| window.window_id == window_id)?
-        .frame;
-    let display_time_ns = snapshot
-        .observed_ms
-        .checked_mul(1_000_000)?
-        .checked_add(snapshot.source_sequence)?;
-    let width_px = window_frame.width.round();
-    let height_px = window_frame.height.round();
-    if display_time_ns == 0
-        || !width_px.is_finite()
-        || !height_px.is_finite()
-        || width_px < 1.0
-        || height_px < 1.0
-        || width_px > 8192.0
-        || height_px > 8192.0
-    {
-        return None;
-    }
-    Some(FrameMeta {
-        frame_id: format!("key-image-{}", snapshot.source_sequence),
-        session_epoch: snapshot.session_epoch,
-        surface: snapshot.surface.clone(),
-        clock_domain: snapshot.clock_domain.clone(),
-        source_sequence: snapshot.source_sequence,
-        source_ms: snapshot.observed_ms,
-        status: FrameStatus::Complete,
-        geometry_revision: 1,
-        width_px: width_px as u32,
-        height_px: height_px as u32,
-        scale_factor: 1.0,
-        byte_length: 100,
-        checksum: format!("sha256:key-image-{}", snapshot.source_sequence),
-        provenance: Some(FrameProvenance::Stream {
-            stream: FrameStreamInfo {
-                stream_id: "key-workflow-screen".into(),
-                image_frame_id: Some(format!("key-image-{}", snapshot.source_sequence)),
-                display_time_ticks: display_time_ns,
-                display_time_ns,
-                received_uptime_ns: display_time_ns,
-                received_unix_ms: 100_000_u64.saturating_add(snapshot.observed_ms),
-                callback_ms: snapshot.observed_ms,
-                source_clock: "mach_absolute".into(),
-                window_id,
-                pid: snapshot.app.pid,
-                window_frame,
-                content_rect: Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: window_frame.width,
-                    height: window_frame.height,
-                },
-                content_scale: 1.0,
-                dirty_rects: vec![],
-                dropped_frames: 0,
-                capture_interval_ms: 100,
-            },
-        }),
-    })
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Fault {
@@ -127,15 +57,6 @@ enum Fault {
     HeldTextSourceAfterFirstInvalid,
 }
 
-fn click_at(x: i32, y: i32) -> Primitive {
-    Primitive::Click {
-        button: MouseButton::Left,
-        x,
-        y,
-        modifiers: Modifiers::default(),
-    }
-}
-
 #[derive(Clone, Debug)]
 struct Applied {
     at_ms: u64,
@@ -156,8 +77,7 @@ struct Application {
 }
 struct Backend {
     app: Rc<RefCell<Application>>,
-    sequence: u64,
-    completions: VecDeque<SubmitCompletion>,
+    completions: async_input::Completions,
 }
 impl InputBackend for Backend {
     fn submit(
@@ -249,27 +169,15 @@ impl InputBackend for Backend {
             primitive: primitive.clone(),
             purpose: context.authority.evidence.purpose,
         });
-        self.sequence += 1;
-        self.completions.push_back(SubmitCompletion {
-            sequence: self.sequence,
-            session_epoch: context.intent.session_epoch,
-            intent_id: context.intent.intent_id.clone(),
-            outcome: if unknown {
-                SubmitOutcome::Unknown
-            } else {
-                SubmitOutcome::Applied
-            },
-            submitted_at_ms: Some(at_ms),
-            input_end_ms: (app.fault != Fault::MissingTextInputEnd).then_some(at_ms + 1),
-            failure_code: None,
-        });
-        SubmitOutcome::Pending {
-            sequence: self.sequence,
-            reply_deadline_ms: context.authority.valid_until_ms + 500,
-        }
+        self.completions.enqueue(
+            context,
+            at_ms,
+            (app.fault != Fault::MissingTextInputEnd).then_some(at_ms + 1),
+            unknown,
+        )
     }
     fn poll_completion(&mut self) -> Option<SubmitCompletion> {
-        self.completions.pop_front()
+        self.completions.poll()
     }
     fn release(&mut self, _: u64, _: &Primitive) -> Result<(), ReleaseFailure> {
         Ok(())
@@ -280,14 +188,7 @@ impl InputBackend for Backend {
     fn hit_test(&mut self, request: &HitTestRequest<'_>) -> HitTestOutcome {
         let app = self.app.borrow();
         let snapshot = app.snapshot.as_ref().unwrap();
-        let proof = request.context.intent.binding_proof.as_ref().unwrap();
-        snapshot
-            .objects
-            .iter()
-            .find(|o| o.instance_ref == proof.instance)
-            .map_or(HitTestOutcome::Unresolved, |o| {
-                HitTestOutcome::Element(instance_fingerprint(snapshot, o).digest())
-            })
+        async_input::hit_test(snapshot, request)
     }
 }
 fn plan() -> PlanProposal {
@@ -434,8 +335,7 @@ impl Harness {
             CoreConfig::production("key-workflow"),
             Backend {
                 app: app.clone(),
-                sequence: 0,
-                completions: VecDeque::new(),
+                completions: async_input::Completions::default(),
             },
         );
         core.renew_lease(60_000);
@@ -452,19 +352,7 @@ impl Harness {
             text_identity_boundary_changes: false,
         };
         h.send(Input::DeviceNotice(DeviceNotice::Manifest(Box::new(
-            CapabilityManifest {
-                identity: h.core.identity(),
-                backend: BackendKind::Macos,
-                execution_domain: ExecutionDomain::ForegroundNative,
-                policy: PrimitivePolicy::AtomicOnly,
-                human_input: CapabilityState::Available,
-                hit_test: CapabilityState::Available,
-                input: CapabilityState::Available,
-                domains: common::domain_capabilities_for_test_profile(
-                    ExecutionDomain::ForegroundNative,
-                ),
-                max_uninterruptible_ms: 100,
-            },
+            workflow::manifest(h.core.identity()),
         ))));
         h
     }
@@ -692,7 +580,7 @@ impl Harness {
         drop(app);
         sim_world::app::refresh_simulated_observer_coverage(&mut s);
         s.validate().expect("typed test Source must be valid");
-        let frame = frame_for_snapshot(&s);
+        let frame = workflow::frame_for_snapshot("key", &s);
         self.app.borrow_mut().snapshot = Some(s.clone());
         self.queue.push_back(Input::Structure(Box::new(s)));
         if let Some(frame) = frame {
@@ -727,93 +615,28 @@ impl Harness {
                             self.source();
                         }
                     }
-                    Output::BrowserRefresh(_) => {}
-                    Output::Plan(request) if request.reason == PlanningReason::GoalCompile => {
-                        self.queue.push_back(Input::Planner {
-                            request_id: request.request_id,
-                            generation: request.generation,
-                            output: Box::new(PlannerOutput::Plan {
-                                proposal: Box::new(if self.app.borrow().text_mode {
-                                    text_plan()
-                                } else {
-                                    plan()
-                                }),
-                            }),
-                        })
-                    }
-                    Output::Plan(_) => {}
-                    Output::Decision(request) => self.queue.push_back(Input::Decision(Box::new(
-                        ScriptedTeacher::default().decide(&request),
-                    ))),
                     Output::Device { corr, command } => self.device(corr, *command),
-                    Output::OwnedFirstSavePromotionChallenge(_)
-                    | Output::OwnedFirstSaveWatchHandoff(_)
-                    | Output::OwnedFirstSaveRevisitChallenge(_) => {
-                        panic!(
-                            "private first-save controls require the dedicated integration harness"
-                        )
-                    }
-                    Output::CancelDecision(_) | Output::CancelPlan(_) => {}
-                    Output::Computer(_) => {
-                        panic!("computer proposals must remain disabled in this fixture")
-                    }
+                    other => self.queue.extend(workflow::scripted_reply(other, || {
+                        if self.app.borrow().text_mode {
+                            text_plan()
+                        } else {
+                            plan()
+                        }
+                    })),
                 }
             }
         }
     }
     fn device(&mut self, corr: u64, command: DeviceCommand) {
-        let ack = |r: Result<(), String>| {
-            DeviceReply::Ack(match r {
-                Ok(()) => CommandAck::ok(),
-                Err(reason) => CommandAck::rejected(None, reason),
-            })
-        };
-        let reply = match command {
-            DeviceCommand::RegisterRoot(grant) => ack(self.core.register_root(&grant)),
-            DeviceCommand::Observe(observation) => {
-                let observation = observation
+        if let DeviceCommand::Observe(observation) = &command {
+            self.observations.push(
+                observation
                     .native()
                     .expect("keyboard workflow uses native evidence")
-                    .clone();
-                self.observations.push(observation.clone());
-                ack(self.core.observe(observation))
-            }
-            DeviceCommand::GrantPermit(request) => {
-                DeviceReply::Grant(match self.core.grant_permit(&request) {
-                    Ok(permit) => GrantOutcome::Granted { permit },
-                    Err(denial) => GrantOutcome::Denied {
-                        code: denial.code,
-                        reason: denial.reason,
-                    },
-                })
-            }
-            DeviceCommand::Submit(request) => {
-                let receipt = self.core.submit(request);
-                self.core.dispatch_next();
-                DeviceReply::Receipt(Some(Box::new(receipt)))
-            }
-            DeviceCommand::QueryReceipt(query) => DeviceReply::Receipt(
-                self.core
-                    .query_receipt(query.session_epoch, &query.intent_id)
-                    .map(Box::new),
-            ),
-            DeviceCommand::Revoke(request) => ack(self.core.revoke(request)),
-            DeviceCommand::RenewLease(lease) => {
-                self.core.renew_lease(lease.valid_for_ms);
-                DeviceReply::Ack(CommandAck::ok())
-            }
-            DeviceCommand::Stop(stop) => DeviceReply::Stopped(self.core.stop(&stop)),
-            DeviceCommand::Resume(resume) => DeviceReply::Resumed(self.core.resume(&resume)),
-            DeviceCommand::UpdateDependency(update) => {
-                self.core.update_dependency(&update.name, update.valid);
-                DeviceReply::Dependencies(DependencyVersions {
-                    versions: self.core.dependency_versions(),
-                })
-            }
-            DeviceCommand::OwnedFirstSave(_) => {
-                panic!("private first-save execution requires the dedicated integration harness")
-            }
-        };
+                    .clone(),
+            );
+        }
+        let reply = workflow::device_reply(&mut self.core, command);
         if matches!(reply, DeviceReply::Grant(GrantOutcome::Granted { .. }))
             && self.app.borrow().fault == Fault::FocusChangedAtGrant
             && self.observations.last().is_some_and(|observation| {
@@ -828,29 +651,11 @@ impl Harness {
     }
     fn pump(&mut self) {
         for event in self.core.drain_events() {
-            let notice = match event {
-                CoreEvent::ReceiptChanged(r) => DeviceNotice::Receipt(Box::new(r)),
-                event => DeviceNotice::Event(DeviceEvent {
-                    seq: 0,
-                    at_ms: self.now,
-                    event: match event {
-                        CoreEvent::PermitRevoked { permit, reason } => {
-                            DeviceEventKind::PermitRevoked { permit, reason }
-                        }
-                        CoreEvent::Isolated { reason } => {
-                            DeviceEventKind::ChannelIsolated { reason }
-                        }
-                        CoreEvent::Recovered => DeviceEventKind::ChannelRecovered,
-                        CoreEvent::Stopped(ack) => DeviceEventKind::Stopped { ack },
-                        CoreEvent::Resumed { scope } => DeviceEventKind::Resumed { scope },
-                        CoreEvent::LeaseLost => DeviceEventKind::LeaseLost,
-                        CoreEvent::ReceiptChanged(_) => unreachable!(),
-                    },
-                }),
-            };
-            self.queue.push_back(Input::DeviceNotice(notice));
+            self.queue
+                .push_back(workflow::device_notice(event, self.now));
         }
     }
+
     fn step(&mut self) {
         self.now += 50;
         self.core.advance_to(self.now).unwrap();
@@ -879,19 +684,7 @@ impl Harness {
             text: task.into(),
         }));
         self.until(|h| h.engine.root_state() == Some(RootState::AwaitingConfirmation));
-        let confirmation_id = self
-            .ui
-            .as_ref()
-            .unwrap()
-            .pending_confirmation
-            .as_ref()
-            .unwrap()
-            .confirmation_id
-            .clone();
-        self.send(Input::operator(OperatorCommand::ConfirmGoal {
-            confirmation_id,
-            approved: true,
-        }));
+        self.send(workflow::confirm_goal(self.ui.as_ref().unwrap()));
     }
 
     fn count(&self, query: &str) -> i64 {
@@ -1374,19 +1167,7 @@ fn device_restart_during_pending_text_proof_does_not_resume_or_replay_input() {
     });
     h.core.disconnect();
     h.send(Input::DeviceNotice(DeviceNotice::Manifest(Box::new(
-        CapabilityManifest {
-            identity: h.core.identity(),
-            backend: BackendKind::Macos,
-            execution_domain: ExecutionDomain::ForegroundNative,
-            policy: PrimitivePolicy::AtomicOnly,
-            human_input: CapabilityState::Available,
-            hit_test: CapabilityState::Available,
-            input: CapabilityState::Available,
-            domains: common::domain_capabilities_for_test_profile(
-                ExecutionDomain::ForegroundNative,
-            ),
-            max_uninterruptible_ms: 100,
-        },
+        workflow::manifest(h.core.identity()),
     ))));
     for _ in 0..4 {
         h.send(Input::Tick);

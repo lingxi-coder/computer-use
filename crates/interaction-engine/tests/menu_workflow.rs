@@ -1,25 +1,27 @@
 //! A test-only menu application. Source facts follow real ExecutionCore
 //! submissions; the Engine owns admission, scope construction and verification.
 
+#[path = "common/async_input.rs"]
+mod async_input;
 mod common;
+#[path = "common/workflow.rs"]
+mod workflow;
+use workflow::click_at as navigation_click_at;
 
 use execution_core::backend::{
     HeldState, HitTestOutcome, HitTestRequest, InputBackend, ReleaseFailure, SubmitCompletion,
     SubmitContext, SubmitOutcome,
 };
-use execution_core::core::{CoreConfig, CoreEvent, ExecutionCore};
+use execution_core::core::{CoreConfig, ExecutionCore};
 use interaction_contracts::desktop::binding::{
     DeviceContextMenuRelation, DeviceContextWitness, MenuBindingScope, instance_fingerprint,
 };
 use interaction_contracts::desktop::device::*;
-use interaction_contracts::desktop::domain::ExecutionDomain;
 use interaction_contracts::desktop::effect::EffectClass;
 use interaction_contracts::desktop::ids::{ObjectRef, SemanticTargetRef};
 use interaction_contracts::desktop::operator::{OperatorCommand, RunMode, UiProjection};
 use interaction_contracts::desktop::planning::*;
-use interaction_contracts::desktop::primitive::{
-    AxActionKind, Modifiers, MouseButton, Primitive, PrimitivePolicy,
-};
+use interaction_contracts::desktop::primitive::{AxActionKind, Modifiers, MouseButton, Primitive};
 use interaction_contracts::desktop::source::*;
 use interaction_contracts::desktop::task::{
     ConfirmationScope, ExpectedValue, RootState, TargetSpec,
@@ -30,7 +32,6 @@ use interaction_engine::execution::{DeviceCommand, DeviceNotice, DeviceReply};
 use interaction_engine::infrastructure::storage::Storage;
 use interaction_engine::tasks::TaskConfig;
 use sim_world::app::{SimApp, SnapshotMeta};
-use sim_world::policy::ScriptedTeacher;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,77 +61,6 @@ enum ResultChange {
     EpochChanged,
 }
 
-/// Model the normal foreground AX + screenshot pair using the same focused
-/// application window. A deliberate foreign-focus mutation has no matching
-/// target window and therefore cannot produce target execution pixels.
-fn frame_for_snapshot(snapshot: &StructureSnapshot) -> Option<FrameMeta> {
-    let window_id = snapshot
-        .global_focus
-        .known_window_for_app(&snapshot.app)?
-        .to_owned();
-    let window_frame = snapshot
-        .windows
-        .iter()
-        .find(|window| window.window_id == window_id)?
-        .frame;
-    let display_time_ns = snapshot
-        .observed_ms
-        .checked_mul(1_000_000)?
-        .checked_add(snapshot.source_sequence)?;
-    let width_px = window_frame.width.round();
-    let height_px = window_frame.height.round();
-    if display_time_ns == 0
-        || !width_px.is_finite()
-        || !height_px.is_finite()
-        || width_px < 1.0
-        || height_px < 1.0
-        || width_px > 8192.0
-        || height_px > 8192.0
-    {
-        return None;
-    }
-    Some(FrameMeta {
-        frame_id: format!("menu-image-{}", snapshot.source_sequence),
-        session_epoch: snapshot.session_epoch,
-        surface: snapshot.surface.clone(),
-        clock_domain: snapshot.clock_domain.clone(),
-        source_sequence: snapshot.source_sequence,
-        source_ms: snapshot.observed_ms,
-        status: FrameStatus::Complete,
-        geometry_revision: 1,
-        width_px: width_px as u32,
-        height_px: height_px as u32,
-        scale_factor: 1.0,
-        byte_length: 100,
-        checksum: format!("sha256:menu-image-{}", snapshot.source_sequence),
-        provenance: Some(FrameProvenance::Stream {
-            stream: FrameStreamInfo {
-                stream_id: "menu-workflow-screen".into(),
-                image_frame_id: Some(format!("menu-image-{}", snapshot.source_sequence)),
-                display_time_ticks: display_time_ns,
-                display_time_ns,
-                received_uptime_ns: display_time_ns,
-                received_unix_ms: 100_000_u64.saturating_add(snapshot.observed_ms),
-                callback_ms: snapshot.observed_ms,
-                source_clock: "mach_absolute".into(),
-                window_id,
-                pid: snapshot.app.pid,
-                window_frame,
-                content_rect: Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: window_frame.width,
-                    height: window_frame.height,
-                },
-                content_scale: 1.0,
-                dirty_rects: vec![],
-                dropped_frames: 0,
-                capture_interval_ms: 100,
-            },
-        }),
-    })
-}
-
 #[derive(Debug, Clone)]
 struct Applied {
     at_ms: u64,
@@ -138,6 +68,27 @@ struct Applied {
     intent: ActionIntent,
     primitive: Primitive,
     purpose: ObservationPurpose,
+}
+
+impl Applied {
+    fn menu_item(
+        &self,
+    ) -> (
+        &MenuContext,
+        &interaction_contracts::desktop::binding::MenuOpeningRef,
+    ) {
+        let Some(MenuBindingScope::Item { context, opened_by }) = self
+            .intent
+            .binding_proof
+            .as_ref()
+            .unwrap()
+            .menu_scope
+            .as_ref()
+        else {
+            unreachable!()
+        };
+        (context, opened_by)
+    }
 }
 
 struct Application {
@@ -152,8 +103,7 @@ struct Application {
 
 struct Backend {
     app: Rc<RefCell<Application>>,
-    sequence: u64,
-    completions: VecDeque<SubmitCompletion>,
+    completions: async_input::Completions,
 }
 impl InputBackend for Backend {
     fn submit(
@@ -263,27 +213,11 @@ impl InputBackend for Backend {
         });
         // Exercise the native asynchronous receipt path with a fixture call
         // end, preserving the real Core's input_end_ms and opener audit rules.
-        self.sequence += 1;
-        self.completions.push_back(SubmitCompletion {
-            sequence: self.sequence,
-            session_epoch: context.intent.session_epoch,
-            intent_id: context.intent.intent_id.clone(),
-            outcome: if unknown {
-                SubmitOutcome::Unknown
-            } else {
-                SubmitOutcome::Applied
-            },
-            submitted_at_ms: Some(at_ms),
-            input_end_ms: Some(at_ms + 1),
-            failure_code: None,
-        });
-        SubmitOutcome::Pending {
-            sequence: self.sequence,
-            reply_deadline_ms: context.authority.valid_until_ms + 500,
-        }
+        self.completions
+            .enqueue(context, at_ms, Some(at_ms + 1), unknown)
     }
     fn poll_completion(&mut self) -> Option<SubmitCompletion> {
-        self.completions.pop_front()
+        self.completions.poll()
     }
     fn release(&mut self, _: u64, _: &Primitive) -> Result<(), ReleaseFailure> {
         Ok(())
@@ -294,14 +228,7 @@ impl InputBackend for Backend {
     fn hit_test(&mut self, request: &HitTestRequest<'_>) -> HitTestOutcome {
         let app = self.app.borrow();
         let snapshot = app.snapshot.as_ref().unwrap();
-        let proof = request.context.intent.binding_proof.as_ref().unwrap();
-        snapshot
-            .objects
-            .iter()
-            .find(|o| o.instance_ref == proof.instance)
-            .map_or(HitTestOutcome::Unresolved, |object| {
-                HitTestOutcome::Element(instance_fingerprint(snapshot, object).digest())
-            })
+        async_input::hit_test(snapshot, request)
     }
 }
 
@@ -320,15 +247,6 @@ fn pack(choice_class: EffectClass) -> AppPack {
         });
     }
     pack
-}
-
-fn navigation_click_at(x: i32, y: i32) -> Primitive {
-    Primitive::Click {
-        button: MouseButton::Left,
-        x,
-        y,
-        modifiers: Modifiers::default(),
-    }
 }
 
 fn plan() -> PlanProposal {
@@ -434,8 +352,7 @@ impl Harness {
             CoreConfig::production("menu-test"),
             Backend {
                 app: app.clone(),
-                sequence: 0,
-                completions: VecDeque::new(),
+                completions: async_input::Completions::default(),
             },
         );
         core.renew_lease(60_000);
@@ -463,26 +380,10 @@ impl Harness {
             held_grant: None,
         };
         h.send(Input::DeviceNotice(DeviceNotice::Manifest(Box::new(
-            h.manifest(),
+            workflow::manifest(h.core.identity()),
         ))));
         h
     }
-    fn manifest(&self) -> CapabilityManifest {
-        CapabilityManifest {
-            identity: self.core.identity(),
-            backend: BackendKind::Macos,
-            execution_domain: ExecutionDomain::ForegroundNative,
-            policy: PrimitivePolicy::AtomicOnly,
-            human_input: CapabilityState::Available,
-            hit_test: CapabilityState::Available,
-            input: CapabilityState::Available,
-            domains: common::domain_capabilities_for_test_profile(
-                ExecutionDomain::ForegroundNative,
-            ),
-            max_uninterruptible_ms: 100,
-        }
-    }
-
     fn ax_health(&mut self, state: SourceState, reason: Option<String>) -> SourceHealth {
         self.ax_health_sequence += 1;
         SourceHealth {
@@ -745,7 +646,7 @@ impl Harness {
         snapshot
             .validate()
             .expect("test source must publish consistent actual tree and provenance");
-        let frame = frame_for_snapshot(&snapshot);
+        let frame = workflow::frame_for_snapshot("menu", &snapshot);
         let completed_selection = self
             .app
             .borrow()
@@ -820,95 +721,30 @@ impl Harness {
                             accepted: true,
                         });
                     }
-                    Output::BrowserRefresh(_) => {}
-                    Output::Plan(request) if request.reason == PlanningReason::GoalCompile => {
-                        self.queue.push_back(Input::Planner {
-                            request_id: request.request_id,
-                            generation: request.generation,
-                            output: Box::new(PlannerOutput::Plan {
-                                proposal: Box::new(plan()),
-                            }),
-                        })
-                    }
-                    Output::Plan(_) => {}
-                    Output::Decision(request) => self.queue.push_back(Input::Decision(Box::new(
-                        ScriptedTeacher::default().decide(&request),
-                    ))),
                     Output::Device { corr, command } => self.device(corr, *command),
-                    Output::OwnedFirstSavePromotionChallenge(_)
-                    | Output::OwnedFirstSaveWatchHandoff(_)
-                    | Output::OwnedFirstSaveRevisitChallenge(_) => {
-                        panic!(
-                            "private first-save controls require the dedicated integration harness"
-                        )
-                    }
-                    Output::CancelDecision(_) | Output::CancelPlan(_) => {}
-                    Output::Computer(_) => {
-                        panic!("computer proposals must remain disabled in this fixture")
-                    }
+                    other => self.queue.extend(workflow::scripted_reply(other, plan)),
                 }
             }
         }
     }
     fn device(&mut self, corr: u64, command: DeviceCommand) {
-        let ack = |r: Result<(), String>| {
-            DeviceReply::Ack(match r {
-                Ok(()) => CommandAck::ok(),
-                Err(reason) => CommandAck::rejected(None, reason),
-            })
-        };
         let is_item_grant = matches!(command, DeviceCommand::GrantPermit(_))
             && self
                 .observations
                 .last()
                 .is_some_and(|o| o.purpose == ObservationPurpose::MenuSelection);
-        let reply = match command {
-            DeviceCommand::RegisterRoot(grant) => ack(self.core.register_root(&grant)),
-            DeviceCommand::Observe(observation) => {
-                let observation = observation
+        if matches!(command, DeviceCommand::GrantPermit(_)) {
+            self.grants += 1;
+        }
+        if let DeviceCommand::Observe(observation) = &command {
+            self.observations.push(
+                observation
                     .native()
                     .expect("menu workflow uses native evidence")
-                    .clone();
-                self.observations.push(observation.clone());
-                ack(self.core.observe(observation))
-            }
-            DeviceCommand::GrantPermit(request) => {
-                self.grants += 1;
-                DeviceReply::Grant(match self.core.grant_permit(&request) {
-                    Ok(permit) => GrantOutcome::Granted { permit },
-                    Err(denial) => GrantOutcome::Denied {
-                        code: denial.code,
-                        reason: denial.reason,
-                    },
-                })
-            }
-            DeviceCommand::Submit(request) => {
-                let receipt = self.core.submit(request);
-                self.core.dispatch_next();
-                DeviceReply::Receipt(Some(Box::new(receipt)))
-            }
-            DeviceCommand::QueryReceipt(query) => DeviceReply::Receipt(
-                self.core
-                    .query_receipt(query.session_epoch, &query.intent_id)
-                    .map(Box::new),
-            ),
-            DeviceCommand::Revoke(request) => ack(self.core.revoke(request)),
-            DeviceCommand::RenewLease(lease) => {
-                self.core.renew_lease(lease.valid_for_ms);
-                DeviceReply::Ack(CommandAck::ok())
-            }
-            DeviceCommand::Stop(stop) => DeviceReply::Stopped(self.core.stop(&stop)),
-            DeviceCommand::Resume(resume) => DeviceReply::Resumed(self.core.resume(&resume)),
-            DeviceCommand::UpdateDependency(update) => {
-                self.core.update_dependency(&update.name, update.valid);
-                DeviceReply::Dependencies(DependencyVersions {
-                    versions: self.core.dependency_versions(),
-                })
-            }
-            DeviceCommand::OwnedFirstSave(_) => {
-                panic!("private first-save execution requires the dedicated integration harness")
-            }
-        };
+                    .clone(),
+            );
+        }
+        let reply = workflow::device_reply(&mut self.core, command);
         if self.hold_item_grant && is_item_grant {
             assert!(self.held_grant.is_none());
             self.held_grant = Some((corr, reply));
@@ -919,29 +755,11 @@ impl Harness {
     }
     fn pump(&mut self) {
         for event in self.core.drain_events() {
-            let notice = match event {
-                CoreEvent::ReceiptChanged(r) => DeviceNotice::Receipt(Box::new(r)),
-                event => DeviceNotice::Event(DeviceEvent {
-                    seq: 0,
-                    at_ms: self.now,
-                    event: match event {
-                        CoreEvent::PermitRevoked { permit, reason } => {
-                            DeviceEventKind::PermitRevoked { permit, reason }
-                        }
-                        CoreEvent::Isolated { reason } => {
-                            DeviceEventKind::ChannelIsolated { reason }
-                        }
-                        CoreEvent::Recovered => DeviceEventKind::ChannelRecovered,
-                        CoreEvent::Stopped(ack) => DeviceEventKind::Stopped { ack },
-                        CoreEvent::Resumed { scope } => DeviceEventKind::Resumed { scope },
-                        CoreEvent::LeaseLost => DeviceEventKind::LeaseLost,
-                        CoreEvent::ReceiptChanged(_) => unreachable!(),
-                    },
-                }),
-            };
-            self.queue.push_back(Input::DeviceNotice(notice));
+            self.queue
+                .push_back(workflow::device_notice(event, self.now));
         }
     }
+
     fn step(&mut self) {
         self.now += 50;
         self.core.advance_to(self.now).unwrap();
@@ -964,19 +782,7 @@ impl Harness {
             text: "Set Locale to Second and verify after revisit".into(),
         }));
         self.until(|h| h.engine.root_state() == Some(RootState::AwaitingConfirmation));
-        let confirmation_id = self
-            .ui
-            .as_ref()
-            .unwrap()
-            .pending_confirmation
-            .as_ref()
-            .unwrap()
-            .confirmation_id
-            .clone();
-        self.send(Input::operator(OperatorCommand::ConfirmGoal {
-            confirmation_id,
-            approved: true,
-        }));
+        self.send(workflow::confirm_goal(self.ui.as_ref().unwrap()));
     }
     fn count(&self, query: &str) -> i64 {
         self.engine
@@ -985,6 +791,14 @@ impl Harness {
             .query_row(query, [], |r| r.get(0))
             .unwrap()
     }
+    fn frozen_goal(&self) -> String {
+        self.engine
+            .storage()
+            .read()
+            .query_row("SELECT goal_json FROM root_tasks", [], |r| r.get(0))
+            .unwrap()
+    }
+
     fn effects(&self, predicate: &str) -> Vec<serde_json::Value> {
         self.engine.storage().read().prepare("SELECT json FROM effect_results WHERE json_extract(json, '$.predicate') = ?1 AND json_extract(json, '$.status') = 'satisfied'").unwrap().query_map([predicate], |r| r.get::<_, String>(0)).unwrap().map(|r| serde_json::from_str(&r.unwrap()).unwrap()).collect()
     }
@@ -1004,7 +818,7 @@ impl Harness {
     }
 }
 
-fn assert_known_selection_source_accounting(h: &Harness) {
+fn assert_gap_refresh_counts(h: &Harness) {
     assert_eq!(
         h.refreshes, 2,
         "the flow has one initial RefreshNow and one lifecycle scope clear"
@@ -1017,6 +831,10 @@ fn assert_known_selection_source_accounting(h: &Harness) {
         h.business_refreshes, 1,
         "the initial watch refresh is the only business RefreshNow"
     );
+}
+
+fn assert_known_selection_source_accounting(h: &Harness) {
+    assert_gap_refresh_counts(h);
     assert_eq!(
         h.readonly_result_reads, 1,
         "a known final input permits one post-input closed-menu Source read"
@@ -1024,18 +842,7 @@ fn assert_known_selection_source_accounting(h: &Harness) {
 }
 
 fn assert_known_selection_wait_accounting(h: &Harness) {
-    assert_eq!(
-        h.refreshes, 2,
-        "the flow has one initial RefreshNow and one lifecycle scope clear"
-    );
-    assert_eq!(
-        h.scope_clear_refreshes, 1,
-        "the Source gap gets one out-of-band scope clear"
-    );
-    assert_eq!(
-        h.business_refreshes, 1,
-        "the initial watch refresh is the only business RefreshNow"
-    );
+    assert_gap_refresh_counts(h);
     assert_eq!(
         h.readonly_result_reads, 0,
         "the Source gap has not supplied the post-input read yet"
@@ -1052,12 +859,7 @@ fn assert_known_selection_wait_accounting(h: &Harness) {
 fn actual_menu_selection_then_revisit_preserves_the_stronger_frozen_goal() {
     let mut h = Harness::new(Fault::None);
     h.start();
-    let frozen: String = h
-        .engine
-        .storage()
-        .read()
-        .query_row("SELECT goal_json FROM root_tasks", [], |r| r.get(0))
-        .unwrap();
+    let frozen: String = h.frozen_goal();
     h.until(|h| !h.effects("menu.selected_value@1").is_empty());
     let selected = h.effects("menu.selected_value@1");
     assert_eq!(selected.len(), 1);
@@ -1124,16 +926,7 @@ fn actual_menu_selection_then_revisit_preserves_the_stronger_frozen_goal() {
     assert!(item_observation.observed_ms > opening.input_end_ms.unwrap());
     assert!(selected[0]["observed_ms"].as_u64().unwrap() > choosing.input_end_ms.unwrap());
     let opener_instance = &inputs[0].intent.binding_proof.as_ref().unwrap().instance;
-    let Some(MenuBindingScope::Item { context, opened_by }) = inputs[1]
-        .intent
-        .binding_proof
-        .as_ref()
-        .unwrap()
-        .menu_scope
-        .as_ref()
-    else {
-        unreachable!()
-    };
+    let (context, opened_by) = inputs[1].menu_item();
     assert_ne!(
         opener_instance, &context.opener.opener_instance,
         "ordinary registry changed while the actual Source anchor remained"
@@ -1174,12 +967,7 @@ fn actual_menu_selection_then_revisit_preserves_the_stronger_frozen_goal() {
         ),
         1
     );
-    let after: String = h
-        .engine
-        .storage()
-        .read()
-        .query_row("SELECT goal_json FROM root_tasks", [], |r| r.get(0))
-        .unwrap();
+    let after: String = h.frozen_goal();
     assert_eq!(frozen, after);
     assert!(after.contains("revisited"));
     let root = h.effects("goal.required@1");
@@ -1248,22 +1036,8 @@ fn known_selection_then_source_gap() -> (Harness, Applied, Receipt) {
 #[test]
 fn known_completed_selection_survives_same_watch_gap_as_readonly_verification() {
     let (mut h, choosing, receipt) = known_selection_then_source_gap();
-    let frozen: String = h
-        .engine
-        .storage()
-        .read()
-        .query_row("SELECT goal_json FROM root_tasks", [], |r| r.get(0))
-        .unwrap();
-    let Some(MenuBindingScope::Item { context, opened_by }) = choosing
-        .intent
-        .binding_proof
-        .as_ref()
-        .unwrap()
-        .menu_scope
-        .as_ref()
-    else {
-        unreachable!()
-    };
+    let frozen: String = h.frozen_goal();
+    let (context, opened_by) = choosing.menu_item();
     let original_watch = format!("watch-{}", h.watch_generation);
     assert_ne!(
         original_watch, context.source_session_id,
@@ -1335,12 +1109,7 @@ fn known_completed_selection_survives_same_watch_gap_as_readonly_verification() 
     let root = h.effects("goal.required@1");
     assert_eq!(root[0]["confirmation_scope"], "ui_revisit");
     assert!(root[0]["observed_ms"].as_u64().unwrap() > observed);
-    let still_frozen: String = h
-        .engine
-        .storage()
-        .read()
-        .query_row("SELECT goal_json FROM root_tasks", [], |r| r.get(0))
-        .unwrap();
+    let still_frozen: String = h.frozen_goal();
     assert_eq!(frozen, still_frozen);
     assert!(still_frozen.contains("revisited"));
     assert_eq!(
@@ -1355,22 +1124,8 @@ fn known_completed_selection_survives_same_watch_gap_as_readonly_verification() 
 fn known_selection_accepts_retired_anchor_or_moved_opener_after_watch_restart() {
     for change in [ResultChange::AnchorRetired, ResultChange::OpenerMoved] {
         let (mut h, choosing, receipt) = known_selection_then_source_gap();
-        let frozen: String = h
-            .engine
-            .storage()
-            .read()
-            .query_row("SELECT goal_json FROM root_tasks", [], |r| r.get(0))
-            .unwrap();
-        let Some(MenuBindingScope::Item { context, opened_by }) = choosing
-            .intent
-            .binding_proof
-            .as_ref()
-            .unwrap()
-            .menu_scope
-            .as_ref()
-        else {
-            unreachable!()
-        };
+        let frozen: String = h.frozen_goal();
+        let (context, opened_by) = choosing.menu_item();
         let original_anchor = context.opener.clone();
         let original_deadline = opened_by.attempt_deadline_ms;
         h.watch_generation += 1;
@@ -1440,12 +1195,7 @@ fn known_selection_accepts_retired_anchor_or_moved_opener_after_watch_restart() 
             h.effects("goal.required@1")[0]["confirmation_scope"],
             "ui_revisit"
         );
-        let after: String = h
-            .engine
-            .storage()
-            .read()
-            .query_row("SELECT goal_json FROM root_tasks", [], |r| r.get(0))
-            .unwrap();
+        let after: String = h.frozen_goal();
         assert_eq!(frozen, after);
     }
 }
@@ -1689,7 +1439,7 @@ fn ordinary_background_binding_cannot_build_input_from_actual_open_menu_source()
             .is_none()
     );
     let mut device = DeviceView::new();
-    device.install_manifest(h.manifest());
+    device.install_manifest(workflow::manifest(h.core.identity()));
     assert_eq!(
         device
             .bound_observation(

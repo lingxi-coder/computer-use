@@ -57,11 +57,8 @@ fn window_evidence(core: &Core) -> Observation {
     }
 }
 
-#[test]
-fn window_metadata_permit_cannot_be_used_for_target_input() {
-    let mut core = production();
-    register(&mut core, "root", 2000);
-    let evidence = window_evidence(&core);
+fn window_action(core: &mut Core, intent_id: &str, primitive: Primitive) -> ActionIntent {
+    let evidence = window_evidence(core);
     core.observe(evidence.clone()).unwrap();
     let permit = core
         .grant_permit(&GrantPermit {
@@ -72,52 +69,7 @@ fn window_metadata_permit_cannot_be_used_for_target_input() {
             valid_until_ms: 500,
         })
         .unwrap();
-    let mut action = intent(
-        &core,
-        &permit,
-        "root",
-        "window-click",
-        vec![step(0, click())],
-    );
-    action.evidence_id = "window-observation".into();
-    action.target_ref = evidence.target_ref;
-    action.dependencies = evidence.dependencies;
-    action.binding_proof = evidence.binding_proof;
-    action.binding_fingerprint = action
-        .binding_proof
-        .as_ref()
-        .map(|p| p.fingerprint.digest());
-    assert_eq!(send(&mut core, action, 0).status, ReceiptStatus::Rejected);
-    assert!(core.backend().events().is_empty());
-}
-
-#[test]
-fn changed_window_dependency_revokes_queued_navigation_without_input() {
-    let mut core = production();
-    register(&mut core, "root", 2000);
-    let evidence = window_evidence(&core);
-    core.observe(evidence.clone()).unwrap();
-    let permit = core
-        .grant_permit(&GrantPermit {
-            acked_stop_seq: 0,
-            task_id: "root".into(),
-            target_ref: evidence.target_ref.clone(),
-            evidence_id: evidence.observation_id.clone(),
-            valid_until_ms: 500,
-        })
-        .unwrap();
-    let mut action = intent(
-        &core,
-        &permit,
-        "root",
-        "window-changed",
-        vec![step(
-            0,
-            Primitive::ActivateWindow {
-                app: "test.app".into(),
-            },
-        )],
-    );
+    let mut action = intent(core, &permit, "root", intent_id, vec![step(0, primitive)]);
     action.evidence_id = evidence.observation_id;
     action.target_ref = evidence.target_ref;
     action.dependencies = evidence.dependencies;
@@ -126,6 +78,29 @@ fn changed_window_dependency_revokes_queued_navigation_without_input() {
         .binding_proof
         .as_ref()
         .map(|p| p.fingerprint.digest());
+    action
+}
+
+#[test]
+fn window_metadata_permit_cannot_be_used_for_target_input() {
+    let mut core = production();
+    register(&mut core, "root", 2000);
+    let action = window_action(&mut core, "window-click", click());
+    assert_eq!(send(&mut core, action, 0).status, ReceiptStatus::Rejected);
+    assert!(core.backend().events().is_empty());
+}
+
+#[test]
+fn changed_window_dependency_revokes_queued_navigation_without_input() {
+    let mut core = production();
+    register(&mut core, "root", 2000);
+    let action = window_action(
+        &mut core,
+        "window-changed",
+        Primitive::ActivateWindow {
+            app: "test.app".into(),
+        },
+    );
     assert_eq!(send(&mut core, action, 0).status, ReceiptStatus::Accepted);
     core.update_dependency("window", Some(false));
     core.dispatch_next();
@@ -142,37 +117,13 @@ fn window_navigation_uses_dedicated_dependencies_and_preserves_ordinary_focus_gu
     register(&mut core, "root", 2000);
     core.update_dependency("focus", Some(false));
     core.update_dependency("binding", Some(false));
-    let evidence = window_evidence(&core);
-    core.observe(evidence.clone()).unwrap();
-    let permit = core
-        .grant_permit(&GrantPermit {
-            acked_stop_seq: 0,
-            task_id: "root".into(),
-            target_ref: evidence.target_ref.clone(),
-            evidence_id: evidence.observation_id.clone(),
-            valid_until_ms: 500,
-        })
-        .unwrap();
-    let mut action = intent(
-        &core,
-        &permit,
-        "root",
+    let action = window_action(
+        &mut core,
         "window-activate",
-        vec![step(
-            0,
-            Primitive::ActivateWindow {
-                app: "test.app".into(),
-            },
-        )],
+        Primitive::ActivateWindow {
+            app: "test.app".into(),
+        },
     );
-    action.evidence_id = "window-observation".into();
-    action.target_ref = evidence.target_ref;
-    action.dependencies = evidence.dependencies;
-    action.binding_proof = evidence.binding_proof;
-    action.binding_fingerprint = action
-        .binding_proof
-        .as_ref()
-        .map(|p| p.fingerprint.digest());
     assert_eq!(send(&mut core, action, 0).status, ReceiptStatus::Accepted);
     core.dispatch_next();
     assert_eq!(core.backend().events().len(), 1);
@@ -614,8 +565,7 @@ fn a_stop_before_dispatch_cancels_queued_work_without_any_backend_input() {
     assert!(core.backend().events().is_empty());
 }
 
-#[test]
-fn a_stop_releases_held_input_without_waiting_for_anything() {
+fn holding_key() -> Core {
     let mut core = production_with_held();
     let permit = ready(&mut core, "root", "target");
     let mut holding = intent(
@@ -628,6 +578,12 @@ fn a_stop_releases_held_input_without_waiting_for_anything() {
     holding.binding_fingerprint = None;
     holding.binding_proof = None;
     start(&mut core, holding);
+    core
+}
+
+#[test]
+fn a_stop_releases_held_input_without_waiting_for_anything() {
+    let mut core = holding_key();
     assert_eq!(core.held_input_count(), 1);
 
     let ack = core.stop(&stop_all("stop"));
@@ -686,18 +642,7 @@ fn a_stop_attempts_every_release_and_only_retries_outstanding_inputs() {
 
 #[test]
 fn stop_all_still_reports_unreleased_input_from_a_cancelled_root() {
-    let mut core = production_with_held();
-    let permit = ready(&mut core, "root", "target");
-    let mut holding = intent(
-        &core,
-        &permit,
-        "root",
-        "hold",
-        vec![step(0, Primitive::KeyDown { key: "W".into() })],
-    );
-    holding.binding_fingerprint = None;
-    holding.binding_proof = None;
-    start(&mut core, holding);
+    let mut core = holding_key();
     core.backend_mut().set_release_failure(true);
     let mut cancel = stop_all("cancel");
     cancel.disposition = StopDisposition::Cancel;
@@ -718,18 +663,7 @@ fn stop_all_still_reports_unreleased_input_from_a_cancelled_root() {
 
 #[test]
 fn an_unconfirmed_release_during_a_stop_is_reported_and_isolates_the_channel() {
-    let mut core = production_with_held();
-    let permit = ready(&mut core, "root", "target");
-    let mut holding = intent(
-        &core,
-        &permit,
-        "root",
-        "hold",
-        vec![step(0, Primitive::KeyDown { key: "W".into() })],
-    );
-    holding.binding_fingerprint = None;
-    holding.binding_proof = None;
-    start(&mut core, holding);
+    let mut core = holding_key();
     core.backend_mut().set_release_failure(true);
     core.drain_events();
 

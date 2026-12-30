@@ -1406,6 +1406,89 @@ fn first_save_plan(user_text: &str, output_directory: &str) -> PlanProposal {
     }
 }
 
+struct ReceiverFixture {
+    registration_id: String,
+    task_id: String,
+    provenance: OwnedDocumentSourceProvenance,
+    process: KernelProcessIdentity,
+    window_id: String,
+    window_ref: ObjectRef,
+    scroll_ref: ObjectRef,
+    receiver_ref: ObjectRef,
+    window_frame: Rect,
+    receiver_frame: Rect,
+}
+
+fn untitled_receiver(details: ReceiverFixture) -> OwnedUntitledDocumentReceiverEvidence {
+    let observed_ms = details.provenance.observed_ms;
+    let receiver_ref = details.receiver_ref;
+    let unmarked = |at_ms| MarkedRangeRead {
+        receiver_object_ref: receiver_ref.clone(),
+        receiver_same_cf_as_actual_object_ref: true,
+        observed_ms: at_ms,
+        observation: AxPropertyObservation::Value {
+            value: MarkedTextRange {
+                location: 0,
+                length: 0,
+            },
+        },
+    };
+    OwnedUntitledDocumentReceiverEvidence {
+        registration_id: details.registration_id,
+        task_id: details.task_id,
+        profile: OwnedUntitledDocumentProfile::OwnedUntitledTextEditReceiverV1,
+        provenance: details.provenance,
+        process: details.process,
+        window_id: details.window_id,
+        window_object_ref: details.window_ref.clone(),
+        window_frame: details.window_frame,
+        actual_object_ref: receiver_ref.clone(),
+        receiver_frame: details.receiver_frame,
+        application_focused_object_ref: receiver_ref.clone(),
+        system_focused_object_ref: receiver_ref.clone(),
+        ancestry: vec![
+            OwnedDocumentAncestor {
+                object_ref: details.scroll_ref,
+                role: "AXScrollArea".into(),
+            },
+            OwnedDocumentAncestor {
+                object_ref: details.window_ref,
+                role: "AXWindow".into(),
+            },
+        ],
+        owned_window_count: 1,
+        eligible_receiver_count: 1,
+        scope_complete: true,
+        profile_eligible: true,
+        marked_range_stable_unmarked: true,
+        observer_state: OwnedScopeObserverState::Continuous,
+        secure: false,
+        ax_document: UntitledDocumentAttributeEvidence {
+            before: UntitledDocumentAttributeRead {
+                status: UntitledDocumentAttributeStatus::NoValue { code: -25212 },
+                observed_ms: observed_ms + 5,
+                timely: true,
+            },
+            after: UntitledDocumentAttributeRead {
+                status: UntitledDocumentAttributeStatus::Unsupported { code: -25205 },
+                observed_ms: observed_ms + 10,
+                timely: true,
+            },
+        },
+        role: AxPropertyObservation::Value {
+            value: "AXTextArea".into(),
+        },
+        subrole: AxPropertyObservation::Value {
+            value: String::new(),
+        },
+        enabled: AxPropertyObservation::Value { value: true },
+        focused: AxPropertyObservation::Value { value: true },
+        value_settable: AxPropertyObservation::Value { value: true },
+        marked_range_before: unmarked(observed_ms + 15),
+        marked_range_after: unmarked(observed_ms + 20),
+    }
+}
+
 fn untitled_source_snapshot(
     output_directory: &str,
 ) -> (StructureSnapshot, OwnedUntitledDocumentRegistration) {
@@ -1468,10 +1551,9 @@ fn untitled_source_snapshot(
     };
     let observed_ms = snapshot.observed_ms.saturating_sub(25).max(1);
     let valid_until_ms = snapshot.observed_ms.saturating_add(5_000);
-    let receiver = OwnedUntitledDocumentReceiverEvidence {
+    let receiver = untitled_receiver(ReceiverFixture {
         registration_id: registration.registration_id.clone(),
         task_id: registration.task_id.clone(),
-        profile: OwnedUntitledDocumentProfile::OwnedUntitledTextEditReceiverV1,
         provenance: OwnedDocumentSourceProvenance {
             identity_boundary,
             snapshot_id: snapshot.snapshot_id.clone(),
@@ -1482,73 +1564,12 @@ fn untitled_source_snapshot(
         },
         process,
         window_id: window_id.clone(),
-        window_object_ref: window_ref.clone(),
+        window_ref,
+        scroll_ref,
         window_frame: window.frame,
-        actual_object_ref: receiver_ref.clone(),
+        receiver_ref,
         receiver_frame,
-        application_focused_object_ref: receiver_ref.clone(),
-        system_focused_object_ref: receiver_ref.clone(),
-        ancestry: vec![
-            OwnedDocumentAncestor {
-                object_ref: scroll_ref,
-                role: "AXScrollArea".into(),
-            },
-            OwnedDocumentAncestor {
-                object_ref: window_ref,
-                role: "AXWindow".into(),
-            },
-        ],
-        owned_window_count: 1,
-        eligible_receiver_count: 1,
-        scope_complete: true,
-        profile_eligible: true,
-        marked_range_stable_unmarked: true,
-        observer_state: OwnedScopeObserverState::Continuous,
-        secure: false,
-        ax_document: UntitledDocumentAttributeEvidence {
-            before: UntitledDocumentAttributeRead {
-                status: UntitledDocumentAttributeStatus::NoValue { code: -25212 },
-                observed_ms: observed_ms + 5,
-                timely: true,
-            },
-            after: UntitledDocumentAttributeRead {
-                status: UntitledDocumentAttributeStatus::Unsupported { code: -25205 },
-                observed_ms: observed_ms + 10,
-                timely: true,
-            },
-        },
-        role: AxPropertyObservation::Value {
-            value: "AXTextArea".into(),
-        },
-        subrole: AxPropertyObservation::Value {
-            value: String::new(),
-        },
-        enabled: AxPropertyObservation::Value { value: true },
-        focused: AxPropertyObservation::Value { value: true },
-        value_settable: AxPropertyObservation::Value { value: true },
-        marked_range_before: MarkedRangeRead {
-            receiver_object_ref: receiver_ref.clone(),
-            receiver_same_cf_as_actual_object_ref: true,
-            observed_ms: observed_ms + 15,
-            observation: AxPropertyObservation::Value {
-                value: MarkedTextRange {
-                    location: 0,
-                    length: 0,
-                },
-            },
-        },
-        marked_range_after: MarkedRangeRead {
-            receiver_object_ref: receiver_ref,
-            receiver_same_cf_as_actual_object_ref: true,
-            observed_ms: observed_ms + 20,
-            observation: AxPropertyObservation::Value {
-                value: MarkedTextRange {
-                    location: 0,
-                    length: 0,
-                },
-            },
-        },
-    };
+    });
     registration.validate_identity().unwrap();
     snapshot.owned_untitled_document_evidence = Some(Box::new(receiver));
     snapshot.validate().unwrap();
@@ -1698,10 +1719,9 @@ fn first_save_receiver(
     let window_ref = ObjectRef::new("first-save-window").unwrap();
     let scroll_ref = ObjectRef::new("first-save-scroll").unwrap();
     let observed_ms = read.observed_ms;
-    OwnedUntitledDocumentReceiverEvidence {
+    untitled_receiver(ReceiverFixture {
         registration_id: scope.untitled_registration_id.clone(),
         task_id: scope.task_id.clone(),
-        profile: OwnedUntitledDocumentProfile::OwnedUntitledTextEditReceiverV1,
         provenance: OwnedDocumentSourceProvenance {
             identity_boundary: read.identity_boundary.clone(),
             snapshot_id: read.snapshot_id.clone(),
@@ -1712,83 +1732,22 @@ fn first_save_receiver(
         },
         process: scope.owner_process.clone(),
         window_id: scope.owner_window_id.clone(),
-        window_object_ref: window_ref.clone(),
+        window_ref,
+        scroll_ref,
         window_frame: Rect {
             x: 0.0,
             y: 0.0,
             width: 800.0,
             height: 600.0,
         },
-        actual_object_ref: receiver_ref.clone(),
+        receiver_ref,
         receiver_frame: Rect {
             x: 10.0,
             y: 10.0,
             width: 780.0,
             height: 500.0,
         },
-        application_focused_object_ref: receiver_ref.clone(),
-        system_focused_object_ref: receiver_ref.clone(),
-        ancestry: vec![
-            OwnedDocumentAncestor {
-                object_ref: scroll_ref,
-                role: "AXScrollArea".into(),
-            },
-            OwnedDocumentAncestor {
-                object_ref: window_ref,
-                role: "AXWindow".into(),
-            },
-        ],
-        owned_window_count: 1,
-        eligible_receiver_count: 1,
-        scope_complete: true,
-        profile_eligible: true,
-        marked_range_stable_unmarked: true,
-        observer_state: OwnedScopeObserverState::Continuous,
-        secure: false,
-        ax_document: UntitledDocumentAttributeEvidence {
-            before: UntitledDocumentAttributeRead {
-                status: UntitledDocumentAttributeStatus::NoValue { code: -25212 },
-                observed_ms: observed_ms + 5,
-                timely: true,
-            },
-            after: UntitledDocumentAttributeRead {
-                status: UntitledDocumentAttributeStatus::Unsupported { code: -25205 },
-                observed_ms: observed_ms + 10,
-                timely: true,
-            },
-        },
-        role: AxPropertyObservation::Value {
-            value: "AXTextArea".into(),
-        },
-        subrole: AxPropertyObservation::Value {
-            value: String::new(),
-        },
-        enabled: AxPropertyObservation::Value { value: true },
-        focused: AxPropertyObservation::Value { value: true },
-        value_settable: AxPropertyObservation::Value { value: true },
-        marked_range_before: MarkedRangeRead {
-            receiver_object_ref: receiver_ref.clone(),
-            receiver_same_cf_as_actual_object_ref: true,
-            observed_ms: observed_ms + 15,
-            observation: AxPropertyObservation::Value {
-                value: MarkedTextRange {
-                    location: 0,
-                    length: 0,
-                },
-            },
-        },
-        marked_range_after: MarkedRangeRead {
-            receiver_object_ref: receiver_ref,
-            receiver_same_cf_as_actual_object_ref: true,
-            observed_ms: observed_ms + 20,
-            observation: AxPropertyObservation::Value {
-                value: MarkedTextRange {
-                    location: 0,
-                    length: 0,
-                },
-            },
-        },
-    }
+    })
 }
 
 fn linked_panel(scope: &OwnedFirstSaveScope) -> OwnedFirstSaveLinkedPanelEvidence {
@@ -2823,16 +2782,12 @@ fn export_completed_local_chain_for_mvp_node_audit() {
     }
 }
 
-#[test]
-fn delayed_promoted_dependency_reply_cannot_outlive_first_save_attempt_deadline() {
-    const ATTEMPT_WINDOW_MS: u64 = 800;
-    const COMMAND_TIMEOUT_MS: u64 = 2_000;
-
+fn held_promotion(attempt_window_ms: u64, command_timeout_ms: u64) -> (Flow, u64) {
     let mut flow = Flow::new_with_timing(
         None,
         SourceFault::None,
-        ATTEMPT_WINDOW_MS,
-        COMMAND_TIMEOUT_MS,
+        attempt_window_ms,
+        command_timeout_ms,
     );
     flow.hold_post_promotion_dependencies = true;
     flow.start();
@@ -2852,6 +2807,15 @@ fn delayed_promoted_dependency_reply_cannot_outlive_first_save_attempt_deadline(
 
     let (attempt_deadline_ms, root_deadline_ms) = flow.first_save_attempt_deadlines();
     assert!(attempt_deadline_ms < root_deadline_ms);
+    (flow, attempt_deadline_ms)
+}
+
+#[test]
+fn delayed_promoted_dependency_reply_cannot_outlive_first_save_attempt_deadline() {
+    const ATTEMPT_WINDOW_MS: u64 = 800;
+    const COMMAND_TIMEOUT_MS: u64 = 2_000;
+
+    let (mut flow, attempt_deadline_ms) = held_promotion(ATTEMPT_WINDOW_MS, COMMAND_TIMEOUT_MS);
     assert!(
         flow.now_ms < attempt_deadline_ms,
         "the dependency reply is held before the Attempt deadline; {}",
@@ -2886,30 +2850,7 @@ fn held_promoted_dependency_reply_timeout_fails_closed_without_revisit() {
     const ATTEMPT_WINDOW_MS: u64 = 15_000;
     const COMMAND_TIMEOUT_MS: u64 = 2_000;
 
-    let mut flow = Flow::new_with_timing(
-        None,
-        SourceFault::None,
-        ATTEMPT_WINDOW_MS,
-        COMMAND_TIMEOUT_MS,
-    );
-    flow.hold_post_promotion_dependencies = true;
-    flow.start();
-
-    assert!(
-        flow.promoted,
-        "Main promotion succeeded; {}",
-        flow.diagnostic_state()
-    );
-    assert_eq!(flow.post_promotion_source_reads, 1);
-    assert!(
-        !flow.held_dependency_replies.is_empty(),
-        "the promoted Source read must trigger a real Device dependency update; {}",
-        flow.diagnostic_state()
-    );
-    assert!(flow.revisit_challenges.is_empty());
-
-    let (attempt_deadline_ms, root_deadline_ms) = flow.first_save_attempt_deadlines();
-    assert!(attempt_deadline_ms < root_deadline_ms);
+    let (mut flow, attempt_deadline_ms) = held_promotion(ATTEMPT_WINDOW_MS, COMMAND_TIMEOUT_MS);
     let first_held_at_ms = flow
         .held_dependency_replies
         .iter()

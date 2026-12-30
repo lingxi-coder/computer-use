@@ -213,6 +213,33 @@ test('validates the full 120-record frozen catalog and selected request equality
   assert.equal(checked.selected.selector, selector(input.identity, input.request));
 });
 
+function listPrompt<T>(row: T, label: string) {
+  return {
+    app: 'com.lingxi.computer-user.mvp-fixture',
+    target_label: label,
+    group: null,
+    row,
+    allowed_scope: null,
+    desired: { type: 'bool', value: true },
+    confirmation_scope: 'ui_revisit',
+    max_effect_class: 'navigation',
+  };
+}
+
+function listConfirmation(prompt: ReturnType<typeof listPrompt>) {
+  return {
+    scope_family: 'list',
+    application: prompt.app,
+    target_label: prompt.target_label,
+    group: prompt.group,
+    row: prompt.row,
+    allowed_scope: prompt.allowed_scope,
+    desired: prompt.desired,
+    confirmation_scope: prompt.confirmation_scope,
+    max_effect_class: prompt.max_effect_class,
+  };
+}
+
 test('LIST-01 binds the typed row scope to the public frozen profile, seed, reset, and Goal confirmation', () => {
   const identity = { suite: 'fixture' as const, task_id: 'LIST-01', seed: 2 };
   const input = catalog({ identity });
@@ -245,28 +272,9 @@ test('LIST-01 binds the typed row scope to the public frozen profile, seed, rese
   assert.throws(() => validateProductDriverInputs({ identity, request: input.request, reset: changedReset }), /differs from public profile/);
 
   const condition = expectedScope.target.conditions[0]!;
-  const prompt = {
-    app: 'com.lingxi.computer-user.mvp-fixture',
-    target_label: condition.value.value,
-    group: null,
-    row: expectedScope.target,
-    allowed_scope: null,
-    desired: { type: 'bool', value: true },
-    confirmation_scope: 'ui_revisit',
-    max_effect_class: 'navigation',
-  };
+  const prompt = listPrompt(expectedScope.target, condition.value.value);
   assert.deepEqual(validateFixtureGoalPrompt(prompt, identity.task_id, expectedScope, identity.seed).allowed_row_scope, expectedScope);
-  const confirmation = {
-    scope_family: 'list',
-    application: prompt.app,
-    target_label: prompt.target_label,
-    group: prompt.group,
-    row: prompt.row,
-    allowed_scope: prompt.allowed_scope,
-    desired: prompt.desired,
-    confirmation_scope: prompt.confirmation_scope,
-    max_effect_class: prompt.max_effect_class,
-  };
+  const confirmation = listConfirmation(prompt);
   assert.equal(fixtureGoalConfirmationMatchesRequest(confirmation, identity.task_id, expectedScope, identity.seed), true);
   assert.equal(fixtureGoalConfirmationMatchesRequest({ ...confirmation,
     row: { ...expectedScope.target, conditions: [{ ...condition, value: { type: 'text', value: 'Quarterly review 03' } }] },
@@ -314,28 +322,9 @@ test('LIST-02 binds all three typed row conditions to public locale, seed, reset
     assert.throws(() => validateProductDriverInputs({ identity, request: input.request, reset: changedReset }), /disambiguator/);
 
     const rowName = expectedScope.target.conditions[0]!.value.value;
-    const prompt = {
-      app: 'com.lingxi.computer-user.mvp-fixture',
-      target_label: rowName,
-      group: null,
-      row: expectedScope.target,
-      allowed_scope: null,
-      desired: { type: 'bool', value: true },
-      confirmation_scope: 'ui_revisit',
-      max_effect_class: 'navigation',
-    };
+    const prompt = listPrompt(expectedScope.target, rowName);
     assert.deepEqual(validateFixtureGoalPrompt(prompt, identity.task_id, expectedScope, identity.seed).allowed_row_scope, expectedScope);
-    const confirmation = {
-      scope_family: 'list',
-      application: prompt.app,
-      target_label: prompt.target_label,
-      group: prompt.group,
-      row: prompt.row,
-      allowed_scope: prompt.allowed_scope,
-      desired: prompt.desired,
-      confirmation_scope: prompt.confirmation_scope,
-      max_effect_class: prompt.max_effect_class,
-    };
+    const confirmation = listConfirmation(prompt);
     assert.equal(fixtureGoalConfirmationMatchesRequest(confirmation, identity.task_id, expectedScope, identity.seed), true);
     assert.equal(fixtureGoalConfirmationMatchesRequest({ ...confirmation,
       row: { ...expectedScope.target, conditions: expectedScope.target.conditions.slice(0, 2) },
@@ -439,27 +428,8 @@ test('LIST-03 binds only the frozen Archive row scope and virtualized reset for 
     assert.doesNotThrow(() => validateProductDriverInputs({ identity, request: input.request, reset }));
 
     const condition = expectedScope.target.conditions[0]!;
-    const prompt = {
-      app: 'com.lingxi.computer-user.mvp-fixture',
-      target_label: rowLabel,
-      group: null,
-      row: expectedScope.target,
-      allowed_scope: null,
-      desired: { type: 'bool', value: true },
-      confirmation_scope: 'ui_revisit',
-      max_effect_class: 'navigation',
-    };
-    const confirmation = {
-      scope_family: 'list',
-      application: prompt.app,
-      target_label: prompt.target_label,
-      group: null,
-      row: prompt.row,
-      allowed_scope: null,
-      desired: prompt.desired,
-      confirmation_scope: prompt.confirmation_scope,
-      max_effect_class: prompt.max_effect_class,
-    };
+    const prompt = listPrompt(expectedScope.target, rowLabel);
+    const confirmation = listConfirmation(prompt);
     assert.equal(fixtureGoalConfirmationMatchesRequest(confirmation, identity.task_id, expectedScope, seed), true);
     assert.equal(fixtureGoalConfirmationMatchesRequest({
       ...confirmation,

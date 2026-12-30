@@ -3,19 +3,15 @@ use std::collections::BTreeSet;
 use interaction_contracts::desktop::device::RootGrant;
 use interaction_contracts::desktop::domain::ExecutionDomain;
 use interaction_contracts::desktop::effect::EffectClass;
-use interaction_contracts::desktop::ids::{
-    AttemptId, ObjectRef, RequestId, RootTaskId, SemanticTargetRef,
-};
+use interaction_contracts::desktop::ids::{AttemptId, RequestId, RootTaskId, SemanticTargetRef};
 use interaction_contracts::desktop::operator::RunMode;
 use interaction_contracts::desktop::source::{
     AppIdentity, AxActionName, AxEnabledObservation, GlobalFocusObservation, LayerKind,
-    ObjectIdentityContinuity, ObservationFact, ObserverCoverage, Rect, SourceIdentityBoundary,
-    StructureSnapshot, TableViewport, TableViewportCell, TableViewportColumn, TableViewportRow,
-    UiObject, UiValue, WindowInfo,
+    ObservationFact, ObserverCoverage, SourceIdentityBoundary, StructureSnapshot, TableViewport,
+    TableViewportCell, TableViewportColumn, TableViewportRow, UiValue, WindowInfo,
 };
 use interaction_contracts::desktop::task::{
-    ConfirmationScope, ExpectedValue, GoalSpec, Predicate, RootBudgetSpec, RowColumnConditionSpec,
-    RowContainerRole, RowContainerScope, RowTableScope, RowTargetSpec, TargetSpec, TaskScope,
+    ConfirmationScope, ExpectedValue, GoalSpec, Predicate, RootBudgetSpec, TaskScope,
 };
 
 use crate::environment::pack::AppPack;
@@ -26,8 +22,9 @@ use crate::verification::Verification;
 use super::{Engine, EngineConfig, RootRun};
 
 const APP: &str = "com.lingxi.computer-user.mvp-fixture";
-const SEMANTIC: &str = "project-row";
-const WINDOW_ID: &str = "window-1";
+#[path = "../../tests/common/project_row.rs"]
+mod project_row;
+use project_row::{SEMANTIC, WINDOW_ID, object, rect, reference, row_target};
 const IDENTITY_NAMESPACE: &str = "11111111-1111-4111-8111-111111111111";
 
 #[derive(Clone, Copy)]
@@ -36,88 +33,6 @@ enum RowRead {
     WrongOwner,
     Ambiguous,
     PartialViewport,
-}
-
-fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
-    Rect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
-fn reference(value: String) -> ObjectRef {
-    ObjectRef::new(value).expect("fixture references are valid")
-}
-
-fn object(
-    instance_ref: &ObjectRef,
-    parent: Option<&ObjectRef>,
-    role: &str,
-    frame: Rect,
-    title: Option<&str>,
-    description: Option<&str>,
-    value: Option<UiValue>,
-) -> UiObject {
-    UiObject {
-        instance_ref: instance_ref.clone(),
-        parent: parent.cloned(),
-        window_id: WINDOW_ID.into(),
-        role: role.into(),
-        subrole: None,
-        title: title.map(str::to_owned),
-        description: description.map(str::to_owned),
-        value,
-        enabled: true,
-        focused: false,
-        frame,
-        actions: Vec::new(),
-        ax_action_names: None,
-        in_view: true,
-        group: None,
-        secure: false,
-        scroll: None,
-        identity_continuity: ObjectIdentityContinuity::ReadScoped,
-    }
-}
-
-fn row_target() -> TargetSpec {
-    TargetSpec {
-        semantic_target: SemanticTargetRef::new(SEMANTIC).unwrap(),
-        label: "Monthly report".into(),
-        group: None,
-        role_hint: Some("AXRow".into()),
-        row: Some(RowTargetSpec {
-            table_scope: RowTableScope {
-                scroll_path: vec![
-                    RowContainerScope {
-                        role: RowContainerRole::AxScrollArea,
-                        label: "Preferences content".into(),
-                    },
-                    RowContainerScope {
-                        role: RowContainerRole::AxScrollArea,
-                        label: "Projects".into(),
-                    },
-                ],
-                column_headers: vec!["Name".into(), "Owner".into(), "Status".into()],
-            },
-            conditions: vec![
-                RowColumnConditionSpec {
-                    column_name: "Name".into(),
-                    value: ExpectedValue::Text {
-                        value: "Monthly report".into(),
-                    },
-                },
-                RowColumnConditionSpec {
-                    column_name: "Owner".into(),
-                    value: ExpectedValue::Text {
-                        value: "Acme".into(),
-                    },
-                },
-            ],
-        }),
-    }
 }
 
 fn row_goal() -> GoalSpec {

@@ -5,31 +5,21 @@ use interaction_contracts::desktop::{
         BindingProof, BindingProofScope, MenuBindingScope, MenuOpeningRef, derive_binding_evidence,
         instance_fingerprint,
     },
-    device::{
-        ActionIntent, CoordinateSpace, Observation, ObservationPurpose, PermitRef,
-        ScheduledPrimitive, SourceFreshness, SurfaceRef,
-    },
-    domain::ExecutionDomain,
+    device::{ActionIntent, Observation, ObservationPurpose},
     ids::{AttemptId, BindingRef, ObjectRef, RequestId, SemanticTargetRef},
     planning::{PlanBundle, ScrollDirection, ScrollToSpec, SelectByLabelSpec, Subgoal},
     primitive::{AxActionKind, Modifiers, MouseButton, Primitive},
     source::{
-        AppIdentity, AxActionName, GlobalFocusObservation, KernelProcessIdentity, LayerKind,
-        MenuAnchorContinuity, MenuContext, MenuDrawingWindow, MenuOpenerAnchor,
-        ObjectIdentityContinuity, ObservationFact, ObserverCoverage, Rect, SourceState,
-        StructureSnapshot, UiObject, WindowInfo,
+        AxActionName, KernelProcessIdentity, LayerKind, MenuAnchorContinuity, MenuContext,
+        MenuDrawingWindow, MenuOpenerAnchor, ObjectIdentityContinuity, ObservationFact, Rect,
+        StructureSnapshot, UiObject,
     },
     task::TargetSpec,
 };
 
-fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
-    Rect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
+#[path = "common/native.rs"]
+mod native;
+use native::rect;
 
 fn object(id: &str, parent: Option<&str>, role: &str, title: &str, frame: Rect) -> UiObject {
     UiObject {
@@ -76,74 +66,19 @@ fn menu_snapshot() -> StructureSnapshot {
         rect(40.0, 90.0, 180.0, 24.0),
     );
     item.actions = vec![AxActionName::Press];
-    let mut snapshot = StructureSnapshot {
-        snapshot_id: RequestId::new("snapshot-1").unwrap(),
-        session_epoch: 1,
-        surface: SurfaceRef {
-            id: "main".into(),
-            epoch: 1,
-        },
-        clock_domain: "native/1/monotonic".into(),
-        identity_boundary: None,
-        frame_ref: None,
-        modal_context: None,
-        modal_completion_context: None,
-        modal_parent_activation_context: None,
-        row_revisit: None,
-        owned_document_evidence: None,
-        owned_untitled_document_evidence: None,
-        source_sequence: 2,
-        observed_ms: 100,
-        app: AppIdentity {
-            bundle_id: "owned.app".into(),
-            name: "Owned".into(),
-            pid: 42,
-        },
-        windows: vec![WindowInfo {
-            window_id: "window-1".into(),
-            title: Some("Fixture".into()),
-            frame: root_frame,
-            z_index: 0,
-            kind: LayerKind::Window,
-            modal: false,
-            owner_bundle_id: "owned.app".into(),
-        }],
-        global_focus: GlobalFocusObservation {
-            app: ObservationFact::Known {
-                value: AppIdentity {
-                    bundle_id: "owned.app".into(),
-                    name: "Owned".into(),
-                    pid: 42,
-                },
-            },
-            window_id: ObservationFact::Known {
-                value: "window-1".into(),
-            },
-        },
-        target_context: None,
-        complete: true,
-        incomplete_reason: None,
-        observer_coverage: ObserverCoverage {
-            state: SourceState::Available,
-            covered_objects: 5,
-            read_scoped_objects: 0,
-            failed_registrations: 0,
-            failures: vec![],
-        },
-        objects: vec![
+    let mut snapshot = native::snapshot(
+        "snapshot-1",
+        "owned.app",
+        "Owned",
+        root_frame,
+        vec![
             root,
             object("group", Some("root"), "AXGroup", "Menu group", root_frame),
             opener,
             object("menu", Some("opener"), "AXMenu", "", menu_frame),
             item,
         ],
-        table_scope_search: None,
-        table_viewports: vec![],
-        menu_anchors: vec![],
-        menu_context: None,
-        focus_context: None,
-        window_context: None,
-    };
+    );
     let anchor = MenuOpenerAnchor {
         anchor_id: "anchor-1".into(),
         source_session_id: "watch-1".into(),
@@ -217,69 +152,32 @@ fn proof(item: bool) -> BindingProof {
 }
 
 fn observation(item: bool) -> Observation {
-    Observation {
-        observation_id: "observation-1".into(),
-        session_epoch: 1,
-        surface: SurfaceRef {
-            id: "main".into(),
-            epoch: 1,
-        },
-        target_ref: "binding-1".into(),
-        clock_domain: "native/1/monotonic".into(),
-        source_sequence: 2,
-        observed_ms: 100,
-        valid_until_ms: 200,
-        freshness: SourceFreshness::Verified,
-        execution_domain: ExecutionDomain::ForegroundNative,
-        purpose: if item {
+    native::observation(
+        proof(item),
+        if item {
             ObservationPurpose::MenuSelection
         } else {
             ObservationPurpose::TargetInput
         },
-        owned_document_proof: None,
-        binding_proof: Some(proof(item)),
-        dependencies: BTreeMap::new(),
-    }
+        BTreeMap::new(),
+    )
 }
 
 fn intent(item: bool) -> ActionIntent {
-    let proof = proof(item);
-    ActionIntent {
-        intent_id: "selection-intent".into(),
-        attempt_id: Some("attempt-1".into()),
-        task_id: "task-1".into(),
-        task_revision: 1,
-        root_epoch: 1,
-        session_epoch: 1,
-        execution_domain: ExecutionDomain::ForegroundNative,
-        permit: PermitRef {
-            id: "permit-1".into(),
-            generation: 1,
-        },
-        surface: SurfaceRef {
-            id: "main".into(),
-            epoch: 1,
-        },
-        target_ref: "binding-1".into(),
-        binding_fingerprint: Some(proof.fingerprint.digest()),
-        owned_document_proof: None,
-        binding_proof: Some(proof),
-        coordinate_space: CoordinateSpace::DisplayPoints,
-        dependencies: BTreeMap::new(),
-        evidence_id: "observation-1".into(),
-        latest_start_ms: 100,
-        duration_ms: 25,
-        steps: vec![ScheduledPrimitive {
-            offset_ms: 0,
-            primitive: Primitive::AxAction {
-                action: if item {
-                    AxActionKind::Press
-                } else {
-                    AxActionKind::ShowMenu
-                },
+    native::intent(
+        proof(item),
+        BTreeMap::new(),
+        "selection-intent",
+        "task-1",
+        100,
+        Primitive::AxAction {
+            action: if item {
+                AxActionKind::Press
+            } else {
+                AxActionKind::ShowMenu
             },
-        }],
-    }
+        },
+    )
 }
 
 #[test]

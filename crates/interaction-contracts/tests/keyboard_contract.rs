@@ -9,30 +9,20 @@ use interaction_contracts::desktop::{
         LayoutIndependentSpecialKey, MenuBindingScope, derive_focused_binding_evidence,
         instance_fingerprint,
     },
-    device::{
-        ActionIntent, CoordinateSpace, Observation, ObservationPurpose, PermitRef,
-        ScheduledPrimitive, SourceFreshness, SurfaceRef,
-    },
-    domain::ExecutionDomain,
+    device::{ActionIntent, Observation, ObservationPurpose, SourceFreshness},
     ids::{BindingRef, ObjectRef, RequestId},
     primitive::{AxActionKind, Modifiers, MouseButton, Primitive},
     source::{
-        AppIdentity, CompositionProof, CompositionProofKind, CompositionState, FocusContext,
-        FocusRelation, GlobalFocusObservation, KernelProcessIdentity, LayerKind,
-        MenuAnchorContinuity, MenuOpenerAnchor, ObjectIdentityContinuity, ObservationFact,
-        ObserverCoverage, Rect, SourceInputSource, SourceKeyboardContext, SourceState,
-        SourceWindowContext, StructureSnapshot, UiObject, UiValue, WindowInfo,
+        CompositionProof, CompositionProofKind, CompositionState, FocusContext, FocusRelation,
+        KernelProcessIdentity, LayerKind, MenuAnchorContinuity, MenuOpenerAnchor,
+        ObjectIdentityContinuity, ObservationFact, SourceInputSource, SourceKeyboardContext,
+        SourceWindowContext, StructureSnapshot, UiObject, UiValue,
     },
 };
 
-fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
-    Rect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
+#[path = "common/native.rs"]
+mod native;
+use native::rect;
 
 fn snapshot() -> StructureSnapshot {
     let root_frame = rect(0.0, 0.0, 600.0, 400.0);
@@ -65,68 +55,13 @@ fn snapshot() -> StructureSnapshot {
     target.value = Some(UiValue::Bool(false));
     target.focused = true;
     target.frame = rect(40.0, 60.0, 100.0, 30.0);
-    let mut snapshot = StructureSnapshot {
-        snapshot_id: RequestId::new("read-1").unwrap(),
-        session_epoch: 1,
-        surface: SurfaceRef {
-            id: "main".into(),
-            epoch: 1,
-        },
-        clock_domain: "native/1/monotonic".into(),
-        identity_boundary: None,
-        frame_ref: None,
-        modal_context: None,
-        modal_completion_context: None,
-        modal_parent_activation_context: None,
-        row_revisit: None,
-        owned_document_evidence: None,
-        owned_untitled_document_evidence: None,
-        source_sequence: 2,
-        observed_ms: 100,
-        app: AppIdentity {
-            bundle_id: "owned.fixture".into(),
-            name: "Fixture".into(),
-            pid: 42,
-        },
-        windows: vec![WindowInfo {
-            window_id: "window-1".into(),
-            title: Some("Fixture".into()),
-            frame: root_frame,
-            z_index: 0,
-            kind: LayerKind::Window,
-            modal: false,
-            owner_bundle_id: "owned.fixture".into(),
-        }],
-        global_focus: GlobalFocusObservation {
-            app: ObservationFact::Known {
-                value: AppIdentity {
-                    bundle_id: "owned.fixture".into(),
-                    name: "Fixture".into(),
-                    pid: 42,
-                },
-            },
-            window_id: ObservationFact::Known {
-                value: "window-1".into(),
-            },
-        },
-        target_context: None,
-        complete: true,
-        incomplete_reason: None,
-        observer_coverage: ObserverCoverage {
-            state: SourceState::Available,
-            covered_objects: 2,
-            read_scoped_objects: 0,
-            failed_registrations: 0,
-            failures: vec![],
-        },
-        objects: vec![root, target],
-        table_scope_search: None,
-        table_viewports: vec![],
-        menu_anchors: vec![],
-        menu_context: None,
-        focus_context: None,
-        window_context: None,
-    };
+    let mut snapshot = native::snapshot(
+        "read-1",
+        "owned.fixture",
+        "Fixture",
+        root_frame,
+        vec![root, target],
+    );
     let target = &snapshot.objects[1];
     snapshot.focus_context = Some(FocusContext {
         source_session_id: "watch-1".into(),
@@ -200,62 +135,21 @@ fn dependencies() -> BTreeMap<String, u64> {
 }
 
 fn observation() -> Observation {
-    Observation {
-        observation_id: "observation-1".into(),
-        session_epoch: 1,
-        surface: SurfaceRef {
-            id: "main".into(),
-            epoch: 1,
-        },
-        target_ref: "binding-1".into(),
-        clock_domain: "native/1/monotonic".into(),
-        source_sequence: 2,
-        observed_ms: 100,
-        valid_until_ms: 200,
-        freshness: SourceFreshness::Verified,
-        execution_domain: ExecutionDomain::ForegroundNative,
-        purpose: ObservationPurpose::FocusedControl,
-        owned_document_proof: None,
-        binding_proof: Some(proof()),
-        dependencies: dependencies(),
-    }
+    native::observation(proof(), ObservationPurpose::FocusedControl, dependencies())
 }
 
 fn intent() -> ActionIntent {
-    let proof = proof();
-    ActionIntent {
-        intent_id: "intent-1".into(),
-        attempt_id: Some("attempt-1".into()),
-        task_id: "root-1".into(),
-        task_revision: 1,
-        root_epoch: 1,
-        session_epoch: 1,
-        execution_domain: ExecutionDomain::ForegroundNative,
-        permit: PermitRef {
-            id: "permit-1".into(),
-            generation: 1,
+    native::intent(
+        proof(),
+        dependencies(),
+        "intent-1",
+        "root-1",
+        150,
+        Primitive::KeyPress {
+            key: "Space".into(),
+            modifiers: Modifiers::default(),
         },
-        surface: SurfaceRef {
-            id: "main".into(),
-            epoch: 1,
-        },
-        target_ref: "binding-1".into(),
-        binding_fingerprint: Some(proof.fingerprint.digest()),
-        owned_document_proof: None,
-        binding_proof: Some(proof),
-        coordinate_space: CoordinateSpace::DisplayPoints,
-        dependencies: dependencies(),
-        evidence_id: "observation-1".into(),
-        latest_start_ms: 150,
-        duration_ms: 25,
-        steps: vec![ScheduledPrimitive {
-            offset_ms: 0,
-            primitive: Primitive::KeyPress {
-                key: "Space".into(),
-                modifiers: Modifiers::default(),
-            },
-        }],
-    }
+    )
 }
 
 #[test]

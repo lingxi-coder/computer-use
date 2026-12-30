@@ -286,17 +286,12 @@ fn form_source_with_focus(
     snapshot
 }
 
-#[allow(clippy::too_many_arguments)]
-fn region_validation_source(
+fn localized_form_source(
     sequence: u64,
     observed_ms: u64,
     settings: bool,
     semantic: &str,
-    label: &str,
     form: &str,
-    value: &str,
-    focused: bool,
-    feedback_text: Option<&str>,
 ) -> StructureSnapshot {
     let mut snapshot = source(sequence, observed_ms, settings, false, form);
     snapshot.objects.retain(|object| {
@@ -313,6 +308,22 @@ fn region_validation_source(
             }
         }
     }
+    snapshot
+}
+
+#[allow(clippy::too_many_arguments)]
+fn region_validation_source(
+    sequence: u64,
+    observed_ms: u64,
+    settings: bool,
+    semantic: &str,
+    label: &str,
+    form: &str,
+    value: &str,
+    focused: bool,
+    feedback_text: Option<&str>,
+) -> StructureSnapshot {
+    let mut snapshot = localized_form_source(sequence, observed_ms, settings, semantic, form);
     if settings {
         snapshot.objects.push(object(
             "account-form",
@@ -604,21 +615,7 @@ fn radio_choice_source(
     form: &str,
     selected_labels: &[&str],
 ) -> StructureSnapshot {
-    let mut snapshot = source(sequence, observed_ms, settings, false, form);
-    snapshot.objects.retain(|object| {
-        !["notifications-group", "weekly-digest"].contains(&object.instance_ref.as_str())
-    });
-    if semantic.ends_with("-zh") {
-        for (instance, title) in [("page-settings", "设置"), ("page-overview", "概览")] {
-            if let Some(page) = snapshot
-                .objects
-                .iter_mut()
-                .find(|object| object.instance_ref.as_str() == instance)
-            {
-                page.title = Some(title.into());
-            }
-        }
-    }
+    let mut snapshot = localized_form_source(sequence, observed_ms, settings, semantic, form);
     if settings {
         let choices: &[&str] = if label == "摘要分组" {
             &["按天", "按周", "按月"]
@@ -1165,13 +1162,13 @@ fn create_and_confirm() -> (Engine, ConfirmationRequest, Vec<Output>) {
     (engine, confirmation, outputs)
 }
 
-fn create_and_confirm_scoped(
+fn scoped_confirmation(
     objective: &str,
     allowed_scope: AllowedControlScope,
     goal_draft: GoalDraft,
     plan: PlanBundle,
 ) -> (Engine, ConfirmationRequest, Vec<Output>) {
-    let (mut engine, request, mut outputs) = start_scoped_task(objective, allowed_scope.clone());
+    let (mut engine, request, mut outputs) = start_scoped_task(objective, allowed_scope);
     submit_proposal(&mut engine, &request, &mut outputs, goal_draft, plan);
     let confirmation = outputs
         .iter()
@@ -1182,6 +1179,17 @@ fn create_and_confirm_scoped(
         })
         .expect("GoalCompiler returns a user confirmation");
     assert!(confirmation.validate().is_ok());
+    (engine, confirmation, outputs)
+}
+
+fn create_and_confirm_scoped(
+    objective: &str,
+    allowed_scope: AllowedControlScope,
+    goal_draft: GoalDraft,
+    plan: PlanBundle,
+) -> (Engine, ConfirmationRequest, Vec<Output>) {
+    let (engine, confirmation, outputs) =
+        scoped_confirmation(objective, allowed_scope.clone(), goal_draft, plan);
     let interaction_contracts::desktop::operator::ConfirmationKind::Goal { goal } =
         &confirmation.kind
     else {
@@ -1201,17 +1209,8 @@ fn create_and_confirm_scoped_commit(
     goal_draft: GoalDraft,
     plan: PlanBundle,
 ) -> (Engine, ConfirmationRequest, Vec<Output>) {
-    let (mut engine, request, mut outputs) = start_scoped_task(objective, allowed_scope.clone());
-    submit_proposal(&mut engine, &request, &mut outputs, goal_draft, plan);
-    let confirmation = outputs
-        .iter()
-        .rev()
-        .find_map(|output| match output {
-            Output::Ui(projection) => projection.pending_confirmation.clone(),
-            _ => None,
-        })
-        .expect("GoalCompiler returns a user confirmation");
-    assert!(confirmation.validate().is_ok());
+    let (engine, confirmation, outputs) =
+        scoped_confirmation(objective, allowed_scope, goal_draft, plan);
     assert!(matches!(
         &confirmation.kind,
         interaction_contracts::desktop::operator::ConfirmationKind::Goal { goal }
@@ -1648,6 +1647,17 @@ fn finish_submission(
     now_ms
 }
 
+fn complete_next_action(
+    engine: &mut Engine,
+    outputs: &mut Vec<Output>,
+    start: usize,
+    now_ms: u64,
+    permit_number: u64,
+) -> u64 {
+    let (corr, submit) = dispatch_next_action(engine, outputs, start, now_ms, permit_number);
+    finish_submission(engine, outputs, corr, &submit, ReceiptStatus::Completed)
+}
+
 fn manual_save_ready(initial_receipt: &str) -> (Engine, Vec<Output>, usize, u64) {
     let (mut engine, confirmation, mut outputs) = create_and_confirm_scoped_commit(
         "Enable Include archived items and save it.",
@@ -1847,7 +1857,13 @@ fn region_code_after_set_value(
     (engine, outputs, at)
 }
 
-fn exercise_region_code_goal(semantic: &str, label: &str, form: &str, objective: &str) {
+fn revisit_region_code(
+    semantic: &str,
+    label: &str,
+    form: &str,
+    objective: &str,
+    feedback_on_return: &str,
+) -> (Engine, Vec<Output>) {
     let desired = "CA-2001";
     let (mut engine, mut outputs, set_at) =
         region_code_after_set_value(semantic, label, form, "??", desired, objective);
@@ -1890,15 +1906,7 @@ fn exercise_region_code_goal(semantic: &str, label: &str, form: &str, objective:
         "feedback remains attached to the frozen Region code Text target"
     );
 
-    let (away_corr, away_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, set_at + 110, 3);
-    let away_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        away_corr,
-        &away_submit,
-        ReceiptStatus::Completed,
-    );
+    let away_at = complete_next_action(&mut engine, &mut outputs, start, set_at + 110, 3);
     let start = feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -1915,15 +1923,7 @@ fn exercise_region_code_goal(semantic: &str, label: &str, form: &str, objective:
         ),
         away_at + 1,
     );
-    let (home_corr, home_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, away_at + 110, 4);
-    let home_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        home_corr,
-        &home_submit,
-        ReceiptStatus::Completed,
-    );
+    let home_at = complete_next_action(&mut engine, &mut outputs, start, away_at + 110, 4);
     feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -1936,11 +1936,22 @@ fn exercise_region_code_goal(semantic: &str, label: &str, form: &str, objective:
             form,
             desired,
             false,
-            Some(region_valid_text(semantic)),
+            Some(feedback_on_return),
         ),
         home_at + 1,
     );
 
+    (engine, outputs)
+}
+
+fn exercise_region_code_goal(semantic: &str, label: &str, form: &str, objective: &str) {
+    let (engine, outputs) = revisit_region_code(
+        semantic,
+        label,
+        form,
+        objective,
+        region_valid_text(semantic),
+    );
     assert_eq!(
         submit_count(&outputs),
         4,
@@ -2081,19 +2092,12 @@ fn exercise_form_goal(
         ),
         after_ensure + 1,
     );
-    let (away_corr, away_submit) = dispatch_next_action(
+    let away_at = complete_next_action(
         &mut engine,
         &mut outputs,
         action_start,
         after_ensure + 110,
         2,
-    );
-    let away_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        away_corr,
-        &away_submit,
-        ReceiptStatus::Completed,
     );
     next_sequence += 1;
 
@@ -2112,15 +2116,7 @@ fn exercise_form_goal(
         ),
         away_at + 1,
     );
-    let (home_corr, home_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, action_start, away_at + 110, 3);
-    let home_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        home_corr,
-        &home_submit,
-        ReceiptStatus::Completed,
-    );
+    let home_at = complete_next_action(&mut engine, &mut outputs, action_start, away_at + 110, 3);
     next_sequence += 1;
     feed_fresh_source(
         &mut engine,
@@ -2148,6 +2144,58 @@ fn exercise_form_goal(
         Some(interaction_contracts::desktop::task::RootState::Completed),
         "the typed form goal completes only after a fresh return-page read"
     );
+}
+
+fn confirmed_text_goal(
+    objective: &str,
+    semantic: &str,
+    label: &str,
+    form: &str,
+    role: &str,
+    value: &str,
+    plan: PlanBundle,
+) -> (Engine, Vec<Output>) {
+    let (mut engine, confirmation, mut outputs) = create_and_confirm_scoped(
+        objective,
+        form_scope(label, form),
+        form_draft(
+            semantic,
+            label,
+            form,
+            role,
+            ExpectedValue::Text {
+                value: value.into(),
+            },
+        ),
+        plan,
+    );
+    confirm_root(&mut engine, &confirmation, &mut outputs, 110);
+    (engine, outputs)
+}
+
+fn display_name_goal(objective: &str) -> (Engine, Vec<Output>) {
+    confirmed_text_goal(
+        objective,
+        "form-display-name-en",
+        "Display name",
+        "Profile",
+        "AXTextField",
+        "Avery Chen",
+        scoped_plan("form-display-name-en"),
+    )
+}
+
+fn display_name_source(form: &str, role: &str) -> StructureSnapshot {
+    form_source(
+        1,
+        120,
+        true,
+        "form-display-name-en",
+        "Display name",
+        form,
+        role,
+        UiValue::Text("Existing name".into()),
+    )
 }
 
 fn choice_press_ready(
@@ -2317,21 +2365,15 @@ fn radio_choice_press_ready(
     u64,
     interaction_contracts::desktop::device::SubmitIntent,
 ) {
-    let (mut engine, confirmation, mut outputs) = create_and_confirm_scoped(
+    let (mut engine, mut outputs) = confirmed_text_goal(
         objective,
-        form_scope(label, form),
-        form_draft(
-            semantic,
-            label,
-            form,
-            "AXRadioGroup",
-            ExpectedValue::Text {
-                value: desired.into(),
-            },
-        ),
+        semantic,
+        label,
+        form,
+        "AXRadioGroup",
+        desired,
         radio_choice_plan(semantic, desired),
     );
-    confirm_root(&mut engine, &confirmation, &mut outputs, 110);
 
     let start = feed_fresh_source(
         &mut engine,
@@ -2462,15 +2504,7 @@ fn exercise_choice_goal(
         ),
         selected_at + 1,
     );
-    let (away_corr, away_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, selected_at + 110, 3);
-    let away_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        away_corr,
-        &away_submit,
-        ReceiptStatus::Completed,
-    );
+    let away_at = complete_next_action(&mut engine, &mut outputs, start, selected_at + 110, 3);
     let start = feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -2487,15 +2521,7 @@ fn exercise_choice_goal(
         ),
         away_at + 1,
     );
-    let (home_corr, home_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, away_at + 110, 4);
-    let home_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        home_corr,
-        &home_submit,
-        ReceiptStatus::Completed,
-    );
+    let home_at = complete_next_action(&mut engine, &mut outputs, start, away_at + 110, 4);
     feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -2562,30 +2588,14 @@ fn exercise_radio_choice_goal(
     assert_eq!(radio.selected_label, desired);
     assert_eq!(radio.desired.title.as_deref(), Some(desired));
 
-    let (away_corr, away_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, selected_at + 110, 2);
-    let away_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        away_corr,
-        &away_submit,
-        ReceiptStatus::Completed,
-    );
+    let away_at = complete_next_action(&mut engine, &mut outputs, start, selected_at + 110, 2);
     let start = feed_fresh_source(
         &mut engine,
         &mut outputs,
         radio_choice_source(3, away_at + 2, false, semantic, label, form, &[]),
         away_at + 1,
     );
-    let (home_corr, home_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, away_at + 110, 3);
-    let home_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        home_corr,
-        &home_submit,
-        ReceiptStatus::Completed,
-    );
+    let home_at = complete_next_action(&mut engine, &mut outputs, start, away_at + 110, 3);
     feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -2638,19 +2648,12 @@ fn scoped_goal_compiles_confirms_executes_exact_revisit_and_completes_from_fresh
         source(2, after_ensure + 2, true, false, TARGET_GROUP),
         after_ensure + 1,
     );
-    let (away_corr, away_submit) = dispatch_next_action(
+    let away_at = complete_next_action(
         &mut engine,
         &mut outputs,
         action_start,
         after_ensure + 110,
         2,
-    );
-    let away_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        away_corr,
-        &away_submit,
-        ReceiptStatus::Completed,
     );
 
     action_start = feed_fresh_source(
@@ -2659,15 +2662,7 @@ fn scoped_goal_compiles_confirms_executes_exact_revisit_and_completes_from_fresh
         source(3, away_at + 2, false, false, TARGET_GROUP),
         away_at + 1,
     );
-    let (home_corr, home_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, action_start, away_at + 110, 3);
-    let home_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        home_corr,
-        &home_submit,
-        ReceiptStatus::Completed,
-    );
+    let home_at = complete_next_action(&mut engine, &mut outputs, action_start, away_at + 110, 3);
     feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -2840,15 +2835,8 @@ fn manual_save_binding_is_refused_if_the_primary_value_changed_in_the_same_sourc
 fn stale_manual_receipt_and_unknown_save_never_replay_the_save_action() {
     let (mut engine, mut outputs, save_start, after_ensure) =
         manual_save_ready("Saved manually · revision 4");
-    let (save_corr, save_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, save_start, after_ensure + 100, 2);
-    let saved_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        save_corr,
-        &save_submit,
-        ReceiptStatus::Completed,
-    );
+    let saved_at =
+        complete_next_action(&mut engine, &mut outputs, save_start, after_ensure + 100, 2);
     feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -2951,15 +2939,7 @@ fn autosave_waits_for_a_fresh_advanced_receipt_before_the_frozen_revisit() {
         ),
         119,
     );
-    let (ensure_corr, ensure_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, 230, 1);
-    let after_ensure = finish_submission(
-        &mut engine,
-        &mut outputs,
-        ensure_corr,
-        &ensure_submit,
-        ReceiptStatus::Completed,
-    );
+    let after_ensure = complete_next_action(&mut engine, &mut outputs, start, 230, 1);
     feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -3023,30 +3003,15 @@ fn autosave_waits_for_a_fresh_advanced_receipt_before_the_frozen_revisit() {
         ),
         second_poll_floor,
     );
-    let (away_corr, away_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, second_poll_floor + 110, 2);
-    let away_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        away_corr,
-        &away_submit,
-        ReceiptStatus::Completed,
-    );
+    let away_at =
+        complete_next_action(&mut engine, &mut outputs, start, second_poll_floor + 110, 2);
     let start = feed_fresh_source(
         &mut engine,
         &mut outputs,
         source(5, away_at + 2, false, false, "Notifications"),
         away_at + 1,
     );
-    let (home_corr, home_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, away_at + 110, 3);
-    let home_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        home_corr,
-        &home_submit,
-        ReceiptStatus::Completed,
-    );
+    let home_at = complete_next_action(&mut engine, &mut outputs, start, away_at + 110, 3);
     feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -3099,15 +3064,7 @@ fn a_group_mismatch_and_unknown_away_receipt_never_emit_a_followup_input() {
         source(1, 120, true, true, TARGET_GROUP),
         119,
     );
-    let (ensure_corr, ensure_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, 230, 1);
-    let after_ensure = finish_submission(
-        &mut engine,
-        &mut outputs,
-        ensure_corr,
-        &ensure_submit,
-        ReceiptStatus::Completed,
-    );
+    let after_ensure = complete_next_action(&mut engine, &mut outputs, start, 230, 1);
     let start = feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -3236,85 +3193,13 @@ fn scoped_region_code_rejects_missing_invalid_duplicate_and_foreign_feedback() {
 
 #[test]
 fn scoped_region_code_requires_valid_feedback_again_after_returning_home() {
-    let semantic = "form-region-code-en";
-    let label = "Region code";
-    let form = "Account";
-    let desired = "CA-2001";
-    let (mut engine, mut outputs, set_at) = region_code_after_set_value(
-        semantic,
-        label,
-        form,
-        "??",
-        desired,
+    let (engine, outputs) = revisit_region_code(
+        "form-region-code-en",
+        "Region code",
+        "Account",
         "Correct Region code to CA-2001 so the form passes validation.",
+        REGION_INVALID_TEXT_EN,
     );
-    let start = feed_fresh_source(
-        &mut engine,
-        &mut outputs,
-        region_validation_source(
-            3,
-            set_at + 2,
-            true,
-            semantic,
-            label,
-            form,
-            desired,
-            true,
-            Some(REGION_VALID_TEXT_EN),
-        ),
-        set_at + 1,
-    );
-    let (away_corr, away_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, set_at + 110, 3);
-    let away_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        away_corr,
-        &away_submit,
-        ReceiptStatus::Completed,
-    );
-    let start = feed_fresh_source(
-        &mut engine,
-        &mut outputs,
-        region_validation_source(
-            4,
-            away_at + 2,
-            false,
-            semantic,
-            label,
-            form,
-            desired,
-            false,
-            None,
-        ),
-        away_at + 1,
-    );
-    let (home_corr, home_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, away_at + 110, 4);
-    let home_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        home_corr,
-        &home_submit,
-        ReceiptStatus::Completed,
-    );
-    feed_fresh_source(
-        &mut engine,
-        &mut outputs,
-        region_validation_source(
-            5,
-            home_at + 2,
-            true,
-            semantic,
-            label,
-            form,
-            desired,
-            false,
-            Some(REGION_INVALID_TEXT_EN),
-        ),
-        home_at + 1,
-    );
-
     assert_eq!(submit_count(&outputs), 4);
     assert_ne!(
         engine.root_state().or_else(|| engine.last_finished()),
@@ -3430,21 +3315,15 @@ fn scoped_radio_choice_already_selected_skips_press_and_revisits() {
     let label = "Summary grouping";
     let form = "Preferences";
     let desired = "By week";
-    let (mut engine, confirmation, mut outputs) = create_and_confirm_scoped(
+    let (mut engine, mut outputs) = confirmed_text_goal(
         "Keep Summary grouping at By week.",
-        form_scope(label, form),
-        form_draft(
-            semantic,
-            label,
-            form,
-            "AXRadioGroup",
-            ExpectedValue::Text {
-                value: desired.into(),
-            },
-        ),
+        semantic,
+        label,
+        form,
+        "AXRadioGroup",
+        desired,
         radio_choice_plan(semantic, desired),
     );
-    confirm_root(&mut engine, &confirmation, &mut outputs, 110);
     let start = feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -3469,29 +3348,14 @@ fn scoped_radio_choice_already_selected_skips_press_and_revisits() {
         "an already-selected option is not pressed"
     );
 
-    let (away_corr, away_submit) = dispatch_next_action(&mut engine, &mut outputs, start, 230, 1);
-    let away_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        away_corr,
-        &away_submit,
-        ReceiptStatus::Completed,
-    );
+    let away_at = complete_next_action(&mut engine, &mut outputs, start, 230, 1);
     let start = feed_fresh_source(
         &mut engine,
         &mut outputs,
         radio_choice_source(2, away_at + 2, false, semantic, label, form, &[]),
         away_at + 1,
     );
-    let (home_corr, home_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, away_at + 110, 2);
-    let home_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        home_corr,
-        &home_submit,
-        ReceiptStatus::Completed,
-    );
+    let home_at = complete_next_action(&mut engine, &mut outputs, start, away_at + 110, 2);
     feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -3516,21 +3380,15 @@ fn scoped_radio_choice_never_falls_back_without_child_press() {
     let label = "Summary grouping";
     let form = "Preferences";
     let desired = "By week";
-    let (mut engine, confirmation, mut outputs) = create_and_confirm_scoped(
+    let (mut engine, mut outputs) = confirmed_text_goal(
         "Set Summary grouping to By week.",
-        form_scope(label, form),
-        form_draft(
-            semantic,
-            label,
-            form,
-            "AXRadioGroup",
-            ExpectedValue::Text {
-                value: desired.into(),
-            },
-        ),
+        semantic,
+        label,
+        form,
+        "AXRadioGroup",
+        desired,
         radio_choice_plan(semantic, desired),
     );
-    confirm_root(&mut engine, &confirmation, &mut outputs, 110);
     assert!(engine.run.is_some(), "the confirmed Goal is active");
 
     let mut snapshot = radio_choice_source(1, 120, true, semantic, label, form, &["By day"]);
@@ -3565,21 +3423,15 @@ fn scoped_radio_source_rejects_wrong_parent_and_multiple_selected_children() {
         } else {
             &["By day"][..]
         };
-        let (mut engine, confirmation, mut outputs) = create_and_confirm_scoped(
+        let (mut engine, mut outputs) = confirmed_text_goal(
             "Set Summary grouping to By week.",
-            form_scope("Summary grouping", "Preferences"),
-            form_draft(
-                "form-summary-grouping-en",
-                "Summary grouping",
-                "Preferences",
-                "AXRadioGroup",
-                ExpectedValue::Text {
-                    value: "By week".into(),
-                },
-            ),
+            "form-summary-grouping-en",
+            "Summary grouping",
+            "Preferences",
+            "AXRadioGroup",
+            "By week",
             radio_choice_plan("form-summary-grouping-en", "By week"),
         );
-        confirm_root(&mut engine, &confirmation, &mut outputs, 110);
         assert!(
             engine.run.is_some(),
             "the confirmed Goal is active before malformed Source"
@@ -3698,19 +3550,12 @@ fn scoped_radio_choice_requires_fresh_and_returned_values_to_match() {
         reverted_home.run.is_some(),
         "the selected value is freshly verified"
     );
-    let (away_corr, away_submit) = dispatch_next_action(
+    let away_at = complete_next_action(
         &mut reverted_home,
         &mut reverted_home_outputs,
         start,
         selected_at + 110,
         2,
-    );
-    let away_at = finish_submission(
-        &mut reverted_home,
-        &mut reverted_home_outputs,
-        away_corr,
-        &away_submit,
-        ReceiptStatus::Completed,
     );
     let start = feed_fresh_source(
         &mut reverted_home,
@@ -3726,19 +3571,12 @@ fn scoped_radio_choice_requires_fresh_and_returned_values_to_match() {
         ),
         away_at + 1,
     );
-    let (home_corr, home_submit) = dispatch_next_action(
+    let home_at = complete_next_action(
         &mut reverted_home,
         &mut reverted_home_outputs,
         start,
         away_at + 110,
         3,
-    );
-    let home_at = finish_submission(
-        &mut reverted_home,
-        &mut reverted_home_outputs,
-        home_corr,
-        &home_submit,
-        ReceiptStatus::Completed,
     );
     feed_fresh_source(
         &mut reverted_home,
@@ -3770,21 +3608,15 @@ fn scoped_radio_reparented_child_is_rejected_before_permit_activation() {
     let label = "Summary grouping";
     let form = "Preferences";
     let desired = "By week";
-    let (mut engine, confirmation, mut outputs) = create_and_confirm_scoped(
+    let (mut engine, mut outputs) = confirmed_text_goal(
         "Set Summary grouping to By week.",
-        form_scope(label, form),
-        form_draft(
-            semantic,
-            label,
-            form,
-            "AXRadioGroup",
-            ExpectedValue::Text {
-                value: desired.into(),
-            },
-        ),
+        semantic,
+        label,
+        form,
+        "AXRadioGroup",
+        desired,
         radio_choice_plan(semantic, desired),
     );
-    confirm_root(&mut engine, &confirmation, &mut outputs, 110);
     let start = feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -3975,21 +3807,15 @@ fn runtime_popup_source_rejects_unregistered_value_and_wrong_target() {
         ("Daily", "A different popup", true),
         ("Daily", "Reminder cadence", false),
     ] {
-        let (mut engine, confirmation, mut outputs) = create_and_confirm_scoped(
+        let (mut engine, mut outputs) = confirmed_text_goal(
             "Set Reminder cadence to Weekly.",
-            form_scope("Reminder cadence", "Preferences"),
-            form_draft(
-                "form-reminder-cadence-en",
-                "Reminder cadence",
-                "Preferences",
-                "AXPopUpButton",
-                ExpectedValue::Text {
-                    value: "Weekly".into(),
-                },
-            ),
+            "form-reminder-cadence-en",
+            "Reminder cadence",
+            "Preferences",
+            "AXPopUpButton",
+            "Weekly",
             choice_plan("form-reminder-cadence-en", "Weekly"),
         );
-        confirm_root(&mut engine, &confirmation, &mut outputs, 110);
         let mut snapshot = choice_source(
             1,
             120,
@@ -4067,21 +3893,15 @@ fn popup_unknown_choice_and_wrong_closed_value_never_replay_or_revisit() {
         Some(interaction_contracts::desktop::task::RootState::Completed)
     );
 
-    let (mut wrong_value, confirmation, mut wrong_outputs) = create_and_confirm_scoped(
+    let (mut wrong_value, mut wrong_outputs) = confirmed_text_goal(
         "Set Reminder cadence to Weekly.",
-        form_scope("Reminder cadence", "Preferences"),
-        form_draft(
-            "form-reminder-cadence-en",
-            "Reminder cadence",
-            "Preferences",
-            "AXPopUpButton",
-            ExpectedValue::Text {
-                value: "Weekly".into(),
-            },
-        ),
+        "form-reminder-cadence-en",
+        "Reminder cadence",
+        "Preferences",
+        "AXPopUpButton",
+        "Weekly",
         choice_plan("form-reminder-cadence-en", "Weekly"),
     );
-    confirm_root(&mut wrong_value, &confirmation, &mut wrong_outputs, 110);
     let start = feed_fresh_source(
         &mut wrong_value,
         &mut wrong_outputs,
@@ -4098,15 +3918,7 @@ fn popup_unknown_choice_and_wrong_closed_value_never_replay_or_revisit() {
         ),
         119,
     );
-    let (show_corr, show_submit) =
-        dispatch_next_action(&mut wrong_value, &mut wrong_outputs, start, 230, 1);
-    let shown_at = finish_submission(
-        &mut wrong_value,
-        &mut wrong_outputs,
-        show_corr,
-        &show_submit,
-        ReceiptStatus::Completed,
-    );
+    let shown_at = complete_next_action(&mut wrong_value, &mut wrong_outputs, start, 230, 1);
     let start = feed_fresh_source(
         &mut wrong_value,
         &mut wrong_outputs,
@@ -4123,19 +3935,12 @@ fn popup_unknown_choice_and_wrong_closed_value_never_replay_or_revisit() {
         ),
         shown_at + 1,
     );
-    let (choice_corr, choice_submit) = dispatch_next_action(
+    let selected_at = complete_next_action(
         &mut wrong_value,
         &mut wrong_outputs,
         start,
         shown_at + 110,
         2,
-    );
-    let selected_at = finish_submission(
-        &mut wrong_value,
-        &mut wrong_outputs,
-        choice_corr,
-        &choice_submit,
-        ReceiptStatus::Completed,
     );
     feed_fresh_source(
         &mut wrong_value,
@@ -4200,15 +4005,7 @@ fn popup_revisit_requires_the_requested_value_after_returning_home() {
         ),
         selected_at + 1,
     );
-    let (away_corr, away_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, selected_at + 110, 3);
-    let away_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        away_corr,
-        &away_submit,
-        ReceiptStatus::Completed,
-    );
+    let away_at = complete_next_action(&mut engine, &mut outputs, start, selected_at + 110, 3);
     let start = feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -4225,15 +4022,7 @@ fn popup_revisit_requires_the_requested_value_after_returning_home() {
         ),
         away_at + 1,
     );
-    let (home_corr, home_submit) =
-        dispatch_next_action(&mut engine, &mut outputs, start, away_at + 110, 4);
-    let home_at = finish_submission(
-        &mut engine,
-        &mut outputs,
-        home_corr,
-        &home_submit,
-        ReceiptStatus::Completed,
-    );
+    let home_at = complete_next_action(&mut engine, &mut outputs, start, away_at + 110, 4);
     feed_fresh_source(
         &mut engine,
         &mut outputs,
@@ -4310,84 +4099,26 @@ fn engine_rejects_form_context_and_value_type_mismatches_before_confirmation() {
 
 #[test]
 fn runtime_form_source_rejects_a_wrong_context_or_accessibility_role() {
-    let display_scope = form_scope("Display name", "Profile");
-    let display_draft = || {
-        form_draft(
-            "form-display-name-en",
-            "Display name",
-            "Profile",
-            "AXTextField",
-            ExpectedValue::Text {
-                value: "Avery Chen".into(),
-            },
-        )
-    };
-
-    let (mut wrong_context, confirmation, mut context_outputs) = create_and_confirm_scoped(
-        "Set Display name.",
-        display_scope.clone(),
-        display_draft(),
-        scoped_plan("form-display-name-en"),
-    );
-    confirm_root(&mut wrong_context, &confirmation, &mut context_outputs, 110);
+    let (mut wrong_context, mut context_outputs) = display_name_goal("Set Display name.");
     feed_fresh_source(
         &mut wrong_context,
         &mut context_outputs,
-        form_source(
-            1,
-            120,
-            true,
-            "form-display-name-en",
-            "Display name",
-            "Preferences",
-            "AXTextField",
-            UiValue::Text("Existing name".into()),
-        ),
+        display_name_source("Preferences", "AXTextField"),
         119,
     );
     assert_eq!(submit_count(&context_outputs), 0);
 
-    let (mut wrong_role, confirmation, mut role_outputs) = create_and_confirm_scoped(
-        "Set Display name.",
-        display_scope,
-        display_draft(),
-        scoped_plan("form-display-name-en"),
-    );
-    confirm_root(&mut wrong_role, &confirmation, &mut role_outputs, 110);
+    let (mut wrong_role, mut role_outputs) = display_name_goal("Set Display name.");
     feed_fresh_source(
         &mut wrong_role,
         &mut role_outputs,
-        form_source(
-            1,
-            120,
-            true,
-            "form-display-name-en",
-            "Display name",
-            "Profile",
-            "AXTextArea",
-            UiValue::Text("Existing name".into()),
-        ),
+        display_name_source("Profile", "AXTextArea"),
         119,
     );
     assert_eq!(submit_count(&role_outputs), 0);
 
-    let (mut ambiguous, confirmation, mut ambiguous_outputs) = create_and_confirm_scoped(
-        "Set Display name.",
-        form_scope("Display name", "Profile"),
-        display_draft(),
-        scoped_plan("form-display-name-en"),
-    );
-    confirm_root(&mut ambiguous, &confirmation, &mut ambiguous_outputs, 110);
-    let mut ambiguous_source = form_source(
-        1,
-        120,
-        true,
-        "form-display-name-en",
-        "Display name",
-        "Profile",
-        "AXTextField",
-        UiValue::Text("Existing name".into()),
-    );
+    let (mut ambiguous, mut ambiguous_outputs) = display_name_goal("Set Display name.");
+    let mut ambiguous_source = display_name_source("Profile", "AXTextField");
     let mut duplicate = ambiguous_source
         .objects
         .iter()
@@ -4413,34 +4144,11 @@ fn runtime_form_source_rejects_a_wrong_context_or_accessibility_role() {
 
 #[test]
 fn runtime_primary_binding_rejects_unicode_line_separators_in_text_fields() {
-    let (mut engine, confirmation, mut outputs) = create_and_confirm_scoped(
-        "Set Display name to a safe value.",
-        form_scope("Display name", "Profile"),
-        form_draft(
-            "form-display-name-en",
-            "Display name",
-            "Profile",
-            "AXTextField",
-            ExpectedValue::Text {
-                value: "Avery Chen".into(),
-            },
-        ),
-        scoped_plan("form-display-name-en"),
-    );
-    confirm_root(&mut engine, &confirmation, &mut outputs, 110);
+    let (mut engine, mut outputs) = display_name_goal("Set Display name to a safe value.");
     feed_fresh_source(
         &mut engine,
         &mut outputs,
-        form_source(
-            1,
-            120,
-            true,
-            "form-display-name-en",
-            "Display name",
-            "Profile",
-            "AXTextField",
-            UiValue::Text("Existing name".into()),
-        ),
+        display_name_source("Profile", "AXTextField"),
         119,
     );
 
@@ -4500,48 +4208,15 @@ fn runtime_primary_binding_rejects_unicode_line_separators_in_text_fields() {
 
 #[test]
 fn scoped_form_text_requires_a_new_focused_source_and_never_replays_unknown_focus() {
-    let goal_draft = form_draft(
-        "form-display-name-en",
-        "Display name",
-        "Profile",
-        "AXTextField",
-        ExpectedValue::Text {
-            value: "Avery Chen".into(),
-        },
-    );
-    let scoped_plan = scoped_plan("form-display-name-en");
-
-    let (mut unfocused, confirmation, mut unfocused_outputs) = create_and_confirm_scoped(
-        "Set Display name.",
-        form_scope("Display name", "Profile"),
-        goal_draft.clone(),
-        scoped_plan.clone(),
-    );
-    confirm_root(&mut unfocused, &confirmation, &mut unfocused_outputs, 110);
+    let (mut unfocused, mut unfocused_outputs) = display_name_goal("Set Display name.");
     let action_start = feed_fresh_source(
         &mut unfocused,
         &mut unfocused_outputs,
-        form_source(
-            1,
-            120,
-            true,
-            "form-display-name-en",
-            "Display name",
-            "Profile",
-            "AXTextField",
-            UiValue::Text("Existing name".into()),
-        ),
+        display_name_source("Profile", "AXTextField"),
         119,
     );
-    let (focus_corr, focus_submit) =
-        dispatch_next_action(&mut unfocused, &mut unfocused_outputs, action_start, 230, 1);
-    let focus_at = finish_submission(
-        &mut unfocused,
-        &mut unfocused_outputs,
-        focus_corr,
-        &focus_submit,
-        ReceiptStatus::Completed,
-    );
+    let focus_at =
+        complete_next_action(&mut unfocused, &mut unfocused_outputs, action_start, 230, 1);
     feed_fresh_source(
         &mut unfocused,
         &mut unfocused_outputs,
@@ -4560,26 +4235,11 @@ fn scoped_form_text_requires_a_new_focused_source_and_never_replays_unknown_focu
     );
     assert_eq!(submit_count(&unfocused_outputs), 1);
 
-    let (mut unknown, confirmation, mut unknown_outputs) = create_and_confirm_scoped(
-        "Set Display name.",
-        form_scope("Display name", "Profile"),
-        goal_draft,
-        scoped_plan,
-    );
-    confirm_root(&mut unknown, &confirmation, &mut unknown_outputs, 110);
+    let (mut unknown, mut unknown_outputs) = display_name_goal("Set Display name.");
     let action_start = feed_fresh_source(
         &mut unknown,
         &mut unknown_outputs,
-        form_source(
-            1,
-            120,
-            true,
-            "form-display-name-en",
-            "Display name",
-            "Profile",
-            "AXTextField",
-            UiValue::Text("Existing name".into()),
-        ),
+        display_name_source("Profile", "AXTextField"),
         119,
     );
     let (focus_corr, focus_submit) =
@@ -5266,15 +4926,7 @@ fn scoped_numeric_scroll_requires_progress_and_keeps_the_target_inside_the_regis
             ),
             119,
         );
-        let (scroll_corr, scroll_submit) =
-            dispatch_next_action(&mut engine, &mut outputs, initial, 230, 1);
-        let scrolled_at = finish_submission(
-            &mut engine,
-            &mut outputs,
-            scroll_corr,
-            &scroll_submit,
-            ReceiptStatus::Completed,
-        );
+        let scrolled_at = complete_next_action(&mut engine, &mut outputs, initial, 230, 1);
         let result_start = feed_fresh_source(
             &mut engine,
             &mut outputs,

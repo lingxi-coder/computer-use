@@ -203,32 +203,15 @@ fn prepare_intent(
     intent_id: &str,
     attempt_id: &str,
 ) -> ActionIntent {
-    let proof = observation.binding_proof.clone().unwrap();
-    let (x, y) = proof.row_viewport_scroll_prepare_point().unwrap();
-    ActionIntent {
-        intent_id: intent_id.into(),
-        attempt_id: Some(attempt_id.into()),
-        task_id: "list03-root".into(),
-        task_revision: 1,
-        root_epoch: 1,
-        session_epoch: core.session_epoch(),
-        execution_domain: observation.execution_domain,
-        permit: permit.clone(),
-        surface: core.surface(),
-        target_ref: SCROLL_TARGET.into(),
-        binding_fingerprint: Some(proof.fingerprint.digest()),
-        owned_document_proof: None,
-        binding_proof: Some(proof),
-        coordinate_space: CoordinateSpace::DisplayPoints,
-        dependencies: observation.dependencies.clone(),
-        evidence_id: observation.observation_id.clone(),
-        latest_start_ms: core.now_ms() + 500,
-        duration_ms: 100,
-        steps: vec![ScheduledPrimitive {
-            offset_ms: 0,
-            primitive: Primitive::PointerPosition { x, y },
-        }],
-    }
+    let mut intent = scroll_intent(core, permit, observation, intent_id, attempt_id);
+    let (x, y) = intent
+        .binding_proof
+        .as_ref()
+        .unwrap()
+        .row_viewport_scroll_prepare_point()
+        .unwrap();
+    intent.steps[0].primitive = Primitive::PointerPosition { x, y };
+    intent
 }
 
 fn submit_scroll(
@@ -261,6 +244,20 @@ fn submit_prepare(
     .status
 }
 
+fn prepare_first_scroll(core: &mut Core) {
+    let prepare = prepare_observation(core, "prepare-read-one", 1);
+    core.observe(prepare.clone()).unwrap();
+    let prepare_permit = grant(core, &prepare);
+    assert_eq!(
+        submit_prepare(core, &prepare, &prepare_permit, "prepare-one", ATTEMPT),
+        ReceiptStatus::Accepted
+    );
+    assert_eq!(
+        core.dispatch_next().unwrap().status,
+        ReceiptStatus::Completed
+    );
+}
+
 #[test]
 fn a_wheel_cannot_skip_the_one_time_center_preparation() {
     let mut core = production();
@@ -278,17 +275,7 @@ fn a_wheel_cannot_skip_the_one_time_center_preparation() {
 #[test]
 fn an_attempt_gets_one_prepare_then_wheels_require_a_new_read_after_return() {
     let mut core = production();
-    let prepare = prepare_observation(&core, "prepare-read-one", 1);
-    core.observe(prepare.clone()).unwrap();
-    let prepare_permit = grant(&mut core, &prepare);
-    assert_eq!(
-        submit_prepare(&mut core, &prepare, &prepare_permit, "prepare-one", ATTEMPT),
-        ReceiptStatus::Accepted
-    );
-    assert_eq!(
-        core.dispatch_next().unwrap().status,
-        ReceiptStatus::Completed
-    );
+    prepare_first_scroll(&mut core);
     assert!(matches!(
         &core.backend().events()[0].primitive,
         Primitive::PointerPosition { x, y } if (*x, *y) == (614, 526)
@@ -334,17 +321,7 @@ fn an_attempt_gets_one_prepare_then_wheels_require_a_new_read_after_return() {
 #[test]
 fn a_new_source_read_invalidates_the_old_scoped_scroll_permit() {
     let mut core = production();
-    let prepare = prepare_observation(&core, "prepare-read-one", 1);
-    core.observe(prepare.clone()).unwrap();
-    let prepare_permit = grant(&mut core, &prepare);
-    assert_eq!(
-        submit_prepare(&mut core, &prepare, &prepare_permit, "prepare-one", ATTEMPT),
-        ReceiptStatus::Accepted
-    );
-    assert_eq!(
-        core.dispatch_next().unwrap().status,
-        ReceiptStatus::Completed
-    );
+    prepare_first_scroll(&mut core);
     core.advance_to(1).unwrap();
 
     let original = scroll_observation(&core, "scroll-read-two", 2);
@@ -465,17 +442,7 @@ fn unknown_prepare_fences_the_attempt_across_recovery_and_reconnect() {
 #[test]
 fn one_source_read_grants_one_scroll_permit_and_intent_must_use_its_exact_evidence() {
     let mut core = production();
-    let prepare = prepare_observation(&core, "prepare-read-one", 1);
-    core.observe(prepare.clone()).unwrap();
-    let prepare_permit = grant(&mut core, &prepare);
-    assert_eq!(
-        submit_prepare(&mut core, &prepare, &prepare_permit, "prepare-one", ATTEMPT),
-        ReceiptStatus::Accepted
-    );
-    assert_eq!(
-        core.dispatch_next().unwrap().status,
-        ReceiptStatus::Completed
-    );
+    prepare_first_scroll(&mut core);
     core.advance_to(1).unwrap();
 
     let observation = scroll_observation(&core, "scroll-read-two", 2);
@@ -542,17 +509,7 @@ fn one_source_read_grants_one_scroll_permit_and_intent_must_use_its_exact_eviden
 #[test]
 fn one_attempt_is_limited_to_sixteen_wheels_across_fresh_source_reads() {
     let mut core = production();
-    let prepare = prepare_observation(&core, "prepare-read-one", 1);
-    core.observe(prepare.clone()).unwrap();
-    let prepare_permit = grant(&mut core, &prepare);
-    assert_eq!(
-        submit_prepare(&mut core, &prepare, &prepare_permit, "prepare-one", ATTEMPT),
-        ReceiptStatus::Accepted
-    );
-    assert_eq!(
-        core.dispatch_next().unwrap().status,
-        ReceiptStatus::Completed
-    );
+    prepare_first_scroll(&mut core);
     core.advance_to(1).unwrap();
 
     for sequence in 2..=17 {
@@ -597,17 +554,7 @@ fn unknown_scroll_fences_the_attempt_even_after_channel_recovery_and_reconnect()
     let mut core = production();
     core.backend_mut()
         .fail_submission_on(2, SimFault::UnknownApplied);
-    let prepare = prepare_observation(&core, "prepare-read-one", 1);
-    core.observe(prepare.clone()).unwrap();
-    let prepare_permit = grant(&mut core, &prepare);
-    assert_eq!(
-        submit_prepare(&mut core, &prepare, &prepare_permit, "prepare-one", ATTEMPT),
-        ReceiptStatus::Accepted
-    );
-    assert_eq!(
-        core.dispatch_next().unwrap().status,
-        ReceiptStatus::Completed
-    );
+    prepare_first_scroll(&mut core);
     core.advance_to(1).unwrap();
 
     let observation = scroll_observation(&core, "scroll-unknown-read", 2);

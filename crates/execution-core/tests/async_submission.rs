@@ -131,6 +131,46 @@ fn ready() -> (Core, ActionIntent) {
     (core, intent)
 }
 
+fn observation_for(
+    core: &Core,
+    evidence_id: &str,
+    target_ref: &str,
+    source_sequence: u64,
+    observed_ms: u64,
+    purpose: ObservationPurpose,
+    binding_proof: Option<interaction_contracts::desktop::binding::BindingProof>,
+) -> Observation {
+    Observation {
+        observation_id: evidence_id.into(),
+        session_epoch: 1,
+        surface: core.surface(),
+        target_ref: target_ref.into(),
+        clock_domain: core.clock_domain(),
+        source_sequence,
+        observed_ms,
+        valid_until_ms: 2000,
+        freshness: SourceFreshness::Verified,
+        execution_domain: core.config().execution_domain,
+        purpose,
+        owned_document_proof: None,
+        binding_proof,
+        dependencies: core.dependency_versions(),
+    }
+}
+
+fn observe_and_grant(core: &mut Core, intent: &mut ActionIntent, observation: Observation) {
+    core.observe(observation).unwrap();
+    intent.permit = core
+        .grant_permit(&GrantPermit {
+            acked_stop_seq: 0,
+            task_id: "root".into(),
+            target_ref: "target".into(),
+            evidence_id: intent.evidence_id.clone(),
+            valid_until_ms: 1000,
+        })
+        .unwrap();
+}
+
 fn focused_key_ready() -> (Core, ActionIntent) {
     use interaction_contracts::desktop::source::{
         CompositionState, FocusContext, FocusRelation, KernelProcessIdentity, SourceKeyboardContext,
@@ -193,32 +233,16 @@ fn focused_key_ready() -> (Core, ActionIntent) {
         key: "Space".into(),
         modifiers: Default::default(),
     };
-    core.observe(Observation {
-        observation_id: intent.evidence_id.clone(),
-        session_epoch: 1,
-        surface: core.surface(),
-        target_ref: intent.target_ref.clone(),
-        clock_domain: core.clock_domain(),
-        source_sequence: 2,
-        observed_ms: 0,
-        valid_until_ms: 2000,
-        freshness: SourceFreshness::Verified,
-        execution_domain: core.config().execution_domain,
-        purpose: ObservationPurpose::FocusedControl,
-        owned_document_proof: None,
-        binding_proof: intent.binding_proof.clone(),
-        dependencies: core.dependency_versions(),
-    })
-    .unwrap();
-    intent.permit = core
-        .grant_permit(&GrantPermit {
-            acked_stop_seq: 0,
-            task_id: "root".into(),
-            target_ref: "target".into(),
-            evidence_id: intent.evidence_id.clone(),
-            valid_until_ms: 1000,
-        })
-        .unwrap();
+    let evidence = observation_for(
+        &core,
+        &intent.evidence_id,
+        &intent.target_ref,
+        2,
+        0,
+        ObservationPurpose::FocusedControl,
+        intent.binding_proof.clone(),
+    );
+    observe_and_grant(&mut core, &mut intent, evidence);
     (core, intent)
 }
 
@@ -388,32 +412,16 @@ fn menu_ready() -> (Core, ActionIntent) {
     intent.steps[0].primitive = Primitive::AxAction {
         action: AxActionKind::ShowMenu,
     };
-    core.observe(Observation {
-        observation_id: intent.evidence_id.clone(),
-        session_epoch: 1,
-        surface: core.surface(),
-        target_ref: "target".into(),
-        clock_domain: core.clock_domain(),
-        source_sequence: 2,
-        observed_ms: 0,
-        valid_until_ms: 2000,
-        freshness: SourceFreshness::Verified,
-        execution_domain: core.config().execution_domain,
-        purpose: ObservationPurpose::TargetInput,
-        owned_document_proof: None,
-        binding_proof: intent.binding_proof.clone(),
-        dependencies: core.dependency_versions(),
-    })
-    .unwrap();
-    intent.permit = core
-        .grant_permit(&GrantPermit {
-            acked_stop_seq: 0,
-            task_id: "root".into(),
-            target_ref: "target".into(),
-            evidence_id: intent.evidence_id.clone(),
-            valid_until_ms: 1000,
-        })
-        .unwrap();
+    let evidence = observation_for(
+        &core,
+        &intent.evidence_id,
+        "target",
+        2,
+        0,
+        ObservationPurpose::TargetInput,
+        intent.binding_proof.clone(),
+    );
+    observe_and_grant(&mut core, &mut intent, evidence);
     submit(&mut core, &intent);
     core.backend_mut().replies.push_back(SubmitCompletion {
         sequence: 1,
@@ -520,32 +528,16 @@ fn menu_ready() -> (Core, ActionIntent) {
     intent.evidence_id = "menu-obs".into();
     intent.binding_fingerprint = Some(proof.fingerprint.digest());
     intent.steps[0].primitive = press();
-    core.observe(Observation {
-        observation_id: intent.evidence_id.clone(),
-        session_epoch: 1,
-        surface: core.surface(),
-        target_ref: "target".into(),
-        clock_domain: core.clock_domain(),
-        source_sequence: 3,
-        observed_ms: 10,
-        valid_until_ms: 2000,
-        freshness: SourceFreshness::Verified,
-        execution_domain: core.config().execution_domain,
-        purpose: ObservationPurpose::MenuSelection,
-        owned_document_proof: None,
-        binding_proof: intent.binding_proof.clone(),
-        dependencies: core.dependency_versions(),
-    })
-    .unwrap();
-    intent.permit = core
-        .grant_permit(&GrantPermit {
-            acked_stop_seq: 0,
-            task_id: "root".into(),
-            target_ref: "target".into(),
-            evidence_id: intent.evidence_id.clone(),
-            valid_until_ms: 1000,
-        })
-        .unwrap();
+    let evidence = observation_for(
+        &core,
+        &intent.evidence_id,
+        "target",
+        3,
+        10,
+        ObservationPurpose::MenuSelection,
+        intent.binding_proof.clone(),
+    );
+    observe_and_grant(&mut core, &mut intent, evidence);
     (core, intent)
 }
 
@@ -637,22 +629,15 @@ fn menu_selection_cannot_mix_primitive_attempt_or_root_authority() {
 fn menu_evidence_cannot_use_ordinary_purpose_or_missing_menu_dependency() {
     for change in 0..3 {
         let (mut core, intent) = menu_ready();
-        let mut evidence = Observation {
-            observation_id: "bad-menu".into(),
-            session_epoch: 1,
-            surface: core.surface(),
-            target_ref: "target".into(),
-            clock_domain: core.clock_domain(),
-            source_sequence: 4,
-            observed_ms: 10,
-            valid_until_ms: 2000,
-            freshness: SourceFreshness::Verified,
-            execution_domain: core.config().execution_domain,
-            purpose: ObservationPurpose::MenuSelection,
-            owned_document_proof: None,
-            binding_proof: intent.binding_proof.clone(),
-            dependencies: core.dependency_versions(),
-        };
+        let mut evidence = observation_for(
+            &core,
+            "bad-menu",
+            "target",
+            4,
+            10,
+            ObservationPurpose::MenuSelection,
+            intent.binding_proof.clone(),
+        );
         if let Some(interaction_contracts::desktop::binding::MenuBindingScope::Item {
             context,
             ..
@@ -705,22 +690,15 @@ fn changed_menu_context_anchor_or_source_session_revokes_the_old_permit() {
                 context.opener.source_session_id = "replacement-watch".into();
             }
         }
-        core.observe(Observation {
-            observation_id: "replacement-menu".into(),
-            session_epoch: 1,
-            surface: core.surface(),
-            target_ref: "target".into(),
-            clock_domain: core.clock_domain(),
-            source_sequence: 4,
-            observed_ms: 10,
-            valid_until_ms: 2000,
-            freshness: SourceFreshness::Verified,
-            execution_domain: core.config().execution_domain,
-            purpose: ObservationPurpose::MenuSelection,
-            owned_document_proof: None,
-            binding_proof: Some(proof),
-            dependencies: core.dependency_versions(),
-        })
+        core.observe(observation_for(
+            &core,
+            "replacement-menu",
+            "target",
+            4,
+            10,
+            ObservationPurpose::MenuSelection,
+            Some(proof),
+        ))
         .unwrap();
         assert_eq!(
             core.submit(SubmitIntent {
@@ -751,32 +729,16 @@ fn fresh_menu_proof_cannot_invent_an_opening_or_extend_the_attempt_deadline() {
             opened_by.intent_id = "fabricated-opening".into();
         }
         intent.evidence_id = "fresh-menu-proof".into();
-        core.observe(Observation {
-            observation_id: intent.evidence_id.clone(),
-            session_epoch: 1,
-            surface: core.surface(),
-            target_ref: "target".into(),
-            clock_domain: core.clock_domain(),
-            source_sequence: 4,
-            observed_ms: 10,
-            valid_until_ms: 2000,
-            freshness: SourceFreshness::Verified,
-            execution_domain: core.config().execution_domain,
-            purpose: ObservationPurpose::MenuSelection,
-            owned_document_proof: None,
-            binding_proof: intent.binding_proof.clone(),
-            dependencies: core.dependency_versions(),
-        })
-        .unwrap();
-        intent.permit = core
-            .grant_permit(&GrantPermit {
-                acked_stop_seq: 0,
-                task_id: "root".into(),
-                target_ref: "target".into(),
-                evidence_id: intent.evidence_id.clone(),
-                valid_until_ms: 1000,
-            })
-            .unwrap();
+        let evidence = observation_for(
+            &core,
+            &intent.evidence_id,
+            "target",
+            4,
+            10,
+            ObservationPurpose::MenuSelection,
+            intent.binding_proof.clone(),
+        );
+        observe_and_grant(&mut core, &mut intent, evidence);
         assert_eq!(
             core.submit(SubmitIntent {
                 acked_stop_seq: 0,

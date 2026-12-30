@@ -2,10 +2,8 @@
 //! evidence plumbing around it.
 
 use interaction_contracts::desktop::binding::{BindRequest, BindScope, TargetDescription};
-use interaction_contracts::desktop::device::{
-    CapabilityState, ExecutionDomainCapability, SurfaceRef,
-};
-use interaction_contracts::desktop::domain::{DomainAction, ExecutionDomain};
+use interaction_contracts::desktop::device::SurfaceRef;
+use interaction_contracts::desktop::domain::ExecutionDomain;
 use interaction_contracts::desktop::effect::EffectClass;
 use interaction_contracts::desktop::ids::{RequestId, RootTaskId, SemanticTargetRef};
 use interaction_contracts::desktop::planning::{PlanBundle, PlannerOutput};
@@ -24,53 +22,9 @@ use crate::environment::state_core::{EnvSnapshot, StateCore};
 
 pub const TARGET: &str = "push/daily-picks";
 
-pub fn domain_capabilities_for_test_profile(
-    active_domain: ExecutionDomain,
-) -> Vec<ExecutionDomainCapability> {
-    ExecutionDomain::ALL
-        .into_iter()
-        .map(|domain| {
-            let actions = if domain == active_domain {
-                match domain {
-                    ExecutionDomain::ForegroundNative => vec![
-                        DomainAction::NativePointer,
-                        DomainAction::NativeKeyboard,
-                        DomainAction::NativeScroll,
-                        DomainAction::WindowActivation,
-                        DomainAction::ForegroundAx,
-                    ],
-                    ExecutionDomain::BackgroundAx => vec![DomainAction::BackgroundAxPress],
-                    ExecutionDomain::HeadlessBrowser => {
-                        vec![DomainAction::HeadlessBrowserAction]
-                    }
-                    ExecutionDomain::AppIntegration => vec![DomainAction::AppIntegrationAction],
-                    ExecutionDomain::Simulated => vec![DomainAction::SimulatedAction],
-                }
-            } else {
-                Vec::new()
-            };
-            let supported = matches!(
-                domain,
-                ExecutionDomain::ForegroundNative
-                    | ExecutionDomain::BackgroundAx
-                    | ExecutionDomain::Simulated
-            );
-            ExecutionDomainCapability {
-                domain,
-                state: if domain == active_domain && supported {
-                    CapabilityState::Available
-                } else {
-                    CapabilityState::Unavailable
-                },
-                actions: if domain == active_domain && supported {
-                    actions
-                } else {
-                    Vec::new()
-                },
-            }
-        })
-        .collect()
-}
+#[path = "../tests/common/profile.rs"]
+mod profile;
+pub use profile::domain_capabilities_for_test_profile;
 
 pub fn focus_elsewhere(snapshot: &mut StructureSnapshot) {
     snapshot.global_focus = GlobalFocusObservation {

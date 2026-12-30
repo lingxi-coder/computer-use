@@ -1,4 +1,7 @@
 mod common;
+#[path = "common/project_row.rs"]
+mod project_row;
+use project_row::{object as source_object, rect, reference, row_target};
 
 use interaction_contracts::desktop::device::{
     BackendKind, CapabilityManifest, CapabilityState, DeviceIdentity, ObservationPurpose,
@@ -6,20 +9,18 @@ use interaction_contracts::desktop::device::{
 };
 use interaction_contracts::desktop::domain::ExecutionDomain;
 use interaction_contracts::desktop::effect::EffectClass;
-use interaction_contracts::desktop::ids::{ObjectRef, RequestId, RootTaskId, SemanticTargetRef};
+use interaction_contracts::desktop::ids::{RequestId, RootTaskId};
 use interaction_contracts::desktop::primitive::PrimitivePolicy;
 use interaction_contracts::desktop::source::{
     AppIdentity, AxActionName, AxEnabledObservation, GlobalFocusObservation, LayerKind,
-    ObjectIdentityContinuity, ObservationFact, ObserverCoverage, Rect, SourceIdentityBoundary,
-    SourceState, StructureSnapshot, TableViewport, TableViewportCell, TableViewportColumn,
-    TableViewportRow, UiObject, UiValue, WindowInfo,
+    ObservationFact, ObserverCoverage, SourceIdentityBoundary, SourceState, StructureSnapshot,
+    TableViewport, TableViewportCell, TableViewportColumn, TableViewportRow, UiValue, WindowInfo,
 };
 use interaction_contracts::desktop::table_scope::{
     TableScopeCandidate, TableScopePathElement, TableScopeSearch, TableScopeSearchState,
 };
 use interaction_contracts::desktop::task::{
-    ConfirmationScope, ExpectedValue, GoalSpec, Predicate, RootBudgetSpec, RowColumnConditionSpec,
-    RowContainerRole, RowContainerScope, RowTableScope, RowTargetSpec, TargetSpec, TaskScope,
+    ConfirmationScope, ExpectedValue, GoalSpec, Predicate, RootBudgetSpec, TaskScope,
 };
 use interaction_engine::environment::binding::{BindingReducer, RowBinding};
 use interaction_engine::environment::pack::AppPack;
@@ -31,88 +32,6 @@ use interaction_engine::reaction::skills::row::RowSelectionActionPlan;
 use interaction_engine::reaction::skills::{
     ActionOutcome, Skill, SkillResult, SkillRun, SkillStep, SkillView,
 };
-
-fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
-    Rect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
-fn reference(value: String) -> ObjectRef {
-    ObjectRef::new(value).unwrap()
-}
-
-fn row_target() -> TargetSpec {
-    TargetSpec {
-        semantic_target: SemanticTargetRef::new("project-row").unwrap(),
-        label: "Monthly report".into(),
-        group: None,
-        role_hint: Some("AXRow".into()),
-        row: Some(RowTargetSpec {
-            table_scope: RowTableScope {
-                scroll_path: vec![
-                    RowContainerScope {
-                        role: RowContainerRole::AxScrollArea,
-                        label: "Preferences content".into(),
-                    },
-                    RowContainerScope {
-                        role: RowContainerRole::AxScrollArea,
-                        label: "Projects".into(),
-                    },
-                ],
-                column_headers: vec!["Name".into(), "Owner".into(), "Status".into()],
-            },
-            conditions: vec![
-                RowColumnConditionSpec {
-                    column_name: "Name".into(),
-                    value: ExpectedValue::Text {
-                        value: "Monthly report".into(),
-                    },
-                },
-                RowColumnConditionSpec {
-                    column_name: "Owner".into(),
-                    value: ExpectedValue::Text {
-                        value: "Acme".into(),
-                    },
-                },
-            ],
-        }),
-    }
-}
-
-fn source_object(
-    instance_ref: &ObjectRef,
-    parent: Option<&ObjectRef>,
-    role: &str,
-    frame: Rect,
-    title: Option<&str>,
-    description: Option<&str>,
-    value: Option<UiValue>,
-) -> UiObject {
-    UiObject {
-        instance_ref: instance_ref.clone(),
-        parent: parent.cloned(),
-        window_id: "window-1".into(),
-        role: role.into(),
-        subrole: None,
-        title: title.map(str::to_owned),
-        description: description.map(str::to_owned),
-        value,
-        enabled: true,
-        focused: false,
-        frame,
-        actions: Vec::<AxActionName>::new(),
-        ax_action_names: None,
-        in_view: true,
-        group: None,
-        secure: false,
-        scroll: None,
-        identity_continuity: ObjectIdentityContinuity::ReadScoped,
-    }
-}
 
 fn snapshot(
     sequence: u64,
